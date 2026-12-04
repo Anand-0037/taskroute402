@@ -1,0 +1,49 @@
+{
+  "name": "taskroute402",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "db": "node --import tsx scripts/db-local.ts",
+    "worker": "node --env-file-if-exists=.env.local --env-file-if-exists=.local/testnet-web.env --env-file-if-exists=.local/testnet-seller.env --import tsx scripts/worker.ts",
+    "testnet:pay": "node --env-file-if-exists=.env.local --env-file-if-exists=.local/testnet-buyer.env --import tsx scripts/testnet-pay.ts",
+    "testnet:keys": "node --import tsx scripts/testnet-keys.ts"
+  },
+  "engines": {
+    "node": ">=22.0.0 <23"
+  },
+  "dependencies": {
+    "@fontsource-variable/manrope": "5.3.0",
+    "@hiero-ledger/proto": "2.32.0",
+    "@hiero-ledger/sdk": "2.90.1",
+    "@walletconnect/sign-client": "2.26.1",
+    "@x402/core": "2.33.0",
+    "@x402/hedera": "2.33.0",
+    "next": "16.5.0",
+    "pg": "8.23.1",
+    "qrcode": "1.5.4",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/pg": "^8.23.1",
+    "@types/qrcode": "^1.5.5",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "embedded-postgres": "^19.0.0-beta.20",
+    "eslint": "^9.0.0",
+    "eslint-config-next": "16.5.0",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.0"
+  },
+  "overrides": {
+    "ethers": {
+      "ws": "^8.23.0"
+    }
+  }
+}
