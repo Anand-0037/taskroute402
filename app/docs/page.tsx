@@ -1,23 +1,100 @@
 import Link from "next/link";
+import { apiExamples } from "@/lib/api-examples";
+import { marketAssetNames, marketSnapshot } from "@/lib/capabilities";
+import { pageMetadata } from "@/lib/site";
+
+function EndpointExample({ example }: {
+  example: { request: string; response: string; error: string; retry?: string; settled?: string };
+}) {
+  return (
+    <details className="endpoint-example">
+      <summary>Request and response examples</summary>
+      <h4>Request</h4>
+      <pre><code>{example.request}</code></pre>
+      <h4>Example response</h4>
+      <pre><code>{example.response}</code></pre>
+      {example.retry && <><h4>Submit or resume the same payment</h4><pre><code>{example.retry}</code></pre></>}
+      {example.settled && <><h4>Example order access response</h4><pre><code>{example.settled}</code></pre></>}
+      <h4>If the request fails</h4>
+      {example.error.includes("\n") ? <pre><code>{example.error}</code></pre> : <p>{example.error}</p>}
+    </details>
+  );
+}
+
+export const metadata = pageMetadata(
+  "/docs",
+  "Hedera x402 API documentation | TaskRoute 402",
+  "Integrate TaskRoute on Hedera testnet. Get a fixed quote, sign a native x402 payment or use MetaMask, and retrieve your result and HashScan links.",
+);
 
 export default function DocsPage() {
   return (
-    <main className="section shell">
-      <Link className="text-link" href="/">← Back to TaskRoute</Link>
-      <h1>Order on Hedera testnet</h1>
-      <p>Check the work and price before you connect a wallet. TaskRoute currently delivers a USD market snapshot for one of HBAR, BTC, ETH, SOL, or USDC.</p>
-      <h2>Pay and retrieve your result</h2>
+    <main className="section shell docs-content">
+      <Link className="text-link" href="/">← TaskRoute 402</Link>
+      <h1>TaskRoute 402 API documentation</h1>
+      <p>TaskRoute accepts a task and budget, returns a fixed quote in test HBAR, and buys the supplier input after confirmed payment. The current capability is a <Link href={marketSnapshot.page}>USD market snapshot</Link> for {marketAssetNames} on Hedera testnet.</p>
+      <p><a href="/openapi.json">Download the OpenAPI contract</a> · <a href="/api/capabilities">Read the capabilities response</a> · <a href="/llms.txt">Assistant integration guide</a></p>
+
+      <h2>Order from the website</h2>
       <ol>
-        <li>Describe the task, deadline, and maximum price. Review the fixed quote and when it expires.</li>
-        <li>Choose HashPack or Kabila through WalletConnect, or use the MetaMask browser extension. On desktop, scan the pairing QR or paste the pairing code into WalletConnect in your Hedera wallet. On mobile, choose the installed wallet by name. All payments use test HBAR. MetaMask shows its network fees separately.</li>
-        <li>Open the order to see the result and HashScan links. Download the private order receipt to reopen it later. Keep the file private because it grants access to your order.</li>
+        <li>Describe the task, set a deadline and maximum price, and review the quote before connecting a wallet.</li>
+        <li>Use HashPack or Kabila through WalletConnect, or the MetaMask browser extension. On desktop, scan the pairing QR or paste the pairing code into WalletConnect in your Hedera wallet. On mobile, choose the installed wallet by name. Payments use test HBAR. MetaMask displays network fees separately.</li>
+        <li>Open the order for the result and HashScan links. Save the order receipt privately. Anyone with its access token can read the order.</li>
       </ol>
-      <h2>If payment is still being checked</h2>
-      <p>Resume the original payment from the same browser tab. TaskRoute checks the previous approval or transaction. Failed delivery enters refund review and the order shows the refund once Hedera confirms it.</p>
-      <h2>Call from an agent</h2>
-      <p>Read <a href="/api/capabilities">the capability API</a>. Send a JSON POST to <code>/api/quote</code> with <code>task</code>, <code>deadline</code> (hour, today, or tomorrow), and <code>maxPrice</code> as a decimal HBAR string.</p>
-      <p>POST the numeric Hedera <code>accountId</code> to the returned <code>checkoutPath</code>. Read the native Hedera x402 v2 payment challenge. Bind the transfer memo to <code>taskroute:&lt;quote ID&gt;</code> and send the signed response in <code>PAYMENT-SIGNATURE</code>. Use the same original signature if confirmation is interrupted.</p>
-      <p>Poll <code>GET /api/orders/&lt;order ID&gt;</code> with <code>Authorization: Bearer &lt;accessToken&gt;</code> to read the order, status, and result. Polling does not charge again.</p>
+
+
+      <h2>Order from an agent</h2>
+      <p>Discover the capability, request a quote, and follow its checkout path. Use the same original signed payment if the response is interrupted. Once checkout returns an access token, poll the order with that token.</p>
+      <p>Set <code>TASKROUTE_URL</code> to your TaskRoute origin without a trailing slash. Use IDs and terms from live responses. The response values below are illustrative. Payment submission requires a signed transaction or the reference to a transfer you already sent.</p>
+      <pre><code>{'export TASKROUTE_URL="http://localhost:3000"'}</code></pre>
+      <nav aria-label="API endpoints">
+        <ul>
+          <li><a href="#capabilities">GET /api/capabilities</a></li>
+          <li><a href="#quote">POST /api/quote</a></li>
+          <li><a href="#native-checkout">POST /api/checkout/{"{id}"}</a></li>
+          <li><a href="#metamask">POST /api/checkout/{"{id}"}/evm</a></li>
+          <li><a href="#order">GET /api/orders/{"{id}"}</a></li>
+          <li><a href="#transaction">GET /api/transactions/{"{id}"}</a></li>
+        </ul>
+      </nav>
+
+      <h3 id="capabilities">GET /api/capabilities</h3>
+      <p>Public discovery. Returns <code>network</code>, <code>currency</code>, <code>quoteEndpoint</code>, and <code>capabilities</code>. Each capability has a stable ID, label, description, supported pairs, output format, and a documentation path.</p>
+
+      <EndpointExample example={apiExamples.capabilities} />
+
+      <h3 id="quote">POST /api/quote</h3>
+      <p>Send JSON with an 8–1,500 character <code>task</code>, a positive decimal <code>maxPrice</code> string in HBAR with up to eight decimal places, and <code>deadline</code> set to <code>hour</code>, <code>today</code>, or <code>tomorrow</code>. Those deadline options give the worker 1, 8, or 24 hours from the quote. Requesting a quote does not charge the wallet.</p>
+      <p>A purchasable <code>matched</code> response includes <code>quote.id</code>, <code>amount</code>, <code>currency</code>, <code>network</code>, <code>expiresAt</code>, <code>deliveryDeadline</code>, and <code>checkoutPath</code>. Set <code>QUOTE_ID</code> to <code>quote.id</code> and <code>HEDERA_ACCOUNT_ID</code> to your numeric testnet account. A matched response without <code>quote</code> means checkout is unavailable. HTTP 200 may also contain <code>budget</code> or <code>unavailable</code>. Check <code>kind</code> before continuing. HTTP 400 indicates invalid input, and 503 means a live quote could not be prepared.</p>
+
+      <EndpointExample example={apiExamples.quote} />
+
+      <h3 id="native-checkout">POST /api/checkout/{"{id}"} · native x402</h3>
+      <ol>
+        <li>POST <code>{"{\"accountId\":\"0.0.1234\"}"}</code> using your own numeric Hedera testnet account. HTTP 402 returns the base64 JSON challenge in <code>PAYMENT-REQUIRED</code>.</li>
+        <li>Use the challenge’s native HBAR <code>exact</code> requirements, including its amount, recipient, fee payer, and resource URL. Set the transfer memo to <code>taskroute:&lt;quote ID&gt;</code>. Sign with your wallet and POST the same body with the encoded x402 payload in <code>PAYMENT-SIGNATURE</code>. Use the <a href="https://github.com/x402-foundation/x402/blob/main/specs/schemes/exact/scheme_exact_hedera.md">Hedera exact payment spec</a> to construct the payload.</li>
+        <li>HTTP 200 or 202 returns <code>orderId</code>, <code>status</code>, and <code>accessToken</code>. A fresh confirmed settlement also returns <code>PAYMENT-RESPONSE</code>. On 202, poll the order while settlement is checked.</li>
+      </ol>
+      <p>HTTP 400 means the account or signed payment did not match. A 404 means the quote is unknown. A 409 means a payment attempt already exists or conflicts. A 410 means the unpaid quote expired. A 422 means the facilitator rejected payment. On 503 after an attempted payment, resume with the original signed payload.</p>
+
+      <EndpointExample example={apiExamples.native} />
+
+      <h3 id="metamask">POST /api/checkout/{"{id}"}/evm · MetaMask</h3>
+      <p>The browser sends <code>{"{\"prepare\":true}"}</code> to get the recipient <code>to</code> and hex <code>value</code> in wei. Use Hedera testnet chain ID 296 (<code>0x128</code>). This is an EVM transaction flow with its own proof.</p>
+      <p>Generate a private random 32-byte secret, encoded as 64 lowercase hex characters. The transaction data is <code>0x7461736b726f757465</code> followed by the quote UUID without hyphens, then the lowercase SHA-256 hex digest of the UTF-8 secret string. Pay the quoted recipient and value, then POST JSON with <code>hash</code> and the original <code>secret</code>. Keep the secret private. HTTP 200 returns the order ID, status and access token.</p>
+      <p>HTTP 425 means the Mirror Node has yet to index the transfer. Retry with the same hash and secret. A 400 means malformed proof, 404 an unknown quote, 409 a conflict, 410 an expired or unavailable quote during preparation, 422 an invalid transfer, and 503 a temporary verification or configuration problem.</p>
+
+      <EndpointExample example={apiExamples.metamask} />
+
+      <h3 id="order">GET /api/orders/{"{id}"}</h3>
+      <p>Set <code>ORDER_ID</code> and <code>ORDER_TOKEN</code> from checkout. Send <code>Authorization: Bearer &lt;accessToken&gt;</code>. HTTP 200 returns the order <code>id</code>, <code>status</code>, and any available <code>result</code> or <code>failure</code>. Delivery includes <code>result.kind</code> and <code>result.content</code>. Market snapshots have <code>kind: &quot;text&quot;</code>. Confirmed evidence can include <code>transaction</code>, <code>supplierTransaction</code>, and <code>refundTransaction</code>. The optional <code>amountPaid</code> and <code>amountRefunded</code> are decimal strings in tinybars. One HBAR is 100,000,000 tinybars.</p>
+      <p>Watch for <code>settling</code>, <code>paid</code>, and <code>fulfilling</code> while work is underway. Read the result on <code>delivered</code>. On <code>needs_review</code> or <code>refund_pending</code>, keep checking the same order. A confirmed refund shows <code>refunded</code>. HTTP 404 covers unknown orders and invalid access tokens. Polling does not charge again.</p>
+
+      <EndpointExample example={apiExamples.order} />
+
+      <h3 id="transaction">GET /api/transactions/{"{id}"}</h3>
+      <p>Set <code>TRANSACTION_ID</code> to a URL-encoded Hedera transaction ID from the order. A successful lookup redirects with HTTP 307 to its HashScan testnet record. HTTP 400 means the ID is invalid, 404 means a successful record has not been found, and 503 means the explorer lookup is temporarily unavailable. The transaction records payment evidence. Use the order’s result to inspect what was delivered.</p>
+      <EndpointExample example={apiExamples.transaction} />
     </main>
   );
 }

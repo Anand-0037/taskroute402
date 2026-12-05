@@ -1,10 +1,11 @@
 import type { Metadata } from "next";
+import { indexable, publicOrigin } from "@/lib/site";
 import "@fontsource-variable/manrope";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "TaskRoute 402 · Order work from paid services",
-  description: "Describe the work you need, set your budget, and check compatible x402 services on Hedera.",
+  metadataBase: publicOrigin ? new URL(publicOrigin) : undefined,
+  robots: indexable ? { index: true, follow: true } : { index: false, follow: false },
   icons: { icon: "/taskroute-mark.png" },
 };
 

@@ -277,3 +277,18 @@ textarea::placeholder, .price-field input::placeholder { color: #725e83; opacity
 .quote-terms div { display: flex; flex-wrap: wrap; gap: .25rem .75rem; justify-content: space-between; }
 .quote-terms dt { font-weight: 650; }
 .quote-terms dd { margin: 0; }
+
+.docs-content { max-width: 850px; overflow-wrap: anywhere; }
+.docs-content h1 { font-size: clamp(2rem, 6vw, 3.5rem); line-height: 1.1; margin-block: .6em .35em; }
+.docs-content h2 { font-size: clamp(1.35rem, 4vw, 2rem); margin-block: 1.8em .45em; }
+.docs-content h3 { font-size: 1.1rem; margin-block: 1.55em .4em; scroll-margin-top: 1.5rem; }
+.docs-content p, .docs-content li { line-height: 1.65; }
+.docs-content p { margin-block: .65em; }
+.docs-content ol, .docs-content ul { padding-inline-start: 1.4rem; }
+.docs-content li { margin-block: .35em; }
+.docs-content p a, .docs-content li a { text-decoration: underline; text-underline-offset: .17em; }
+.docs-content pre { overflow: auto; padding: 1rem; background: #f0e9f9; border-radius: .6rem; }
+
+.endpoint-example { border: 1px solid #d9c9e9; border-radius: .75rem; padding: .65rem 1rem; margin-block: 1rem; }
+.endpoint-example summary { cursor: pointer; font-weight: 700; }
+.endpoint-example h4 { margin-block: 1.1rem .35rem; }

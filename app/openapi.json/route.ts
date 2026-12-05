@@ -1,0 +1,194 @@
+import { capabilityResponse, paymentCurrency, paymentNetwork } from "@/lib/capabilities";
+import { evmPreparation, exampleDeliveredOrder, exampleOrderAccess, exampleQuote, nativeInput, quoteInput } from "@/lib/api-examples";
+import { publicOrigin } from "@/lib/site";
+
+const string = { type: "string" };
+const timestamp = { ...string, format: "date-time" };
+const decimal = { ...string, pattern: "^\\d{1,6}(\\.\\d{1,8})?$" };
+const tinybars = { ...string, pattern: "^\\d+$", description: "Decimal tinybars. 100,000,000 tinybars equal 1 HBAR." };
+const accountId = { ...string, pattern: "^0\\.0\\.[1-9]\\d*$" };
+const network = { ...string, const: paymentNetwork };
+const currency = { ...string, const: paymentCurrency };
+const status = {
+  ...string,
+  enum: ["quoted", "settling", "paid", "fulfilling", "delivered", "needs_review", "refund_pending", "refunded"],
+};
+
+type Schema = object;
+const object = (properties: Record<string, Schema>, required = Object.keys(properties)) =>
+  ({ type: "object", properties, required });
+const json = (schema: Schema, example?: object) => ({ "application/json": { schema, example } });
+const body = (schema: Schema, example?: object) => ({ required: true, content: json(schema, example) });
+const message = object({ message: string });
+const reply = (description: string, schema: Schema = message, example?: object) => ({ description, content: json(schema, example) });
+const header = (description: string, required = false) => ({ description, required, schema: string });
+const id = (description: string, schema: Schema = { ...string, format: "uuid" }) =>
+  [{ name: "id", in: "path", required: true, description, schema }];
+
+const quote = object({
+  id: { ...string, format: "uuid" }, amount: decimal, currency, network, expiresAt: timestamp,
+  deliveryDeadline: timestamp, checkoutPath: string,
+});
+const quoteProblem = (kind: "budget" | "unavailable" | "invalid") =>
+  object({ kind: { ...string, const: kind }, message: string });
+const orderAccess = object({ orderId: { ...string, format: "uuid" }, status, accessToken: string });
+const order = object({
+  id: { ...string, format: "uuid" }, status, result: object({ kind: { ...string, enum: ["text", "svg", "image"] }, content: string }), failure: string, transaction: string,
+  supplierTransaction: string, refundTransaction: string, amountPaid: tinybars, amountRefunded: tinybars,
+}, ["id", "status"]);
+
+const spec = {
+  openapi: "3.1.0",
+  info: {
+    title: "TaskRoute 402 API",
+    version: "1.0.0",
+    description: "Quote, purchase and retrieve market price snapshots on Hedera testnet. All payments use test HBAR.",
+  },
+  servers: [{ url: publicOrigin ?? "/" }],
+  externalDocs: { url: (publicOrigin ?? "") + "/docs", description: "TaskRoute integration guide" },
+  paths: {
+    "/api/capabilities": {
+      get: {
+        operationId: "listCapabilities",
+        summary: "List available work and payment network",
+        responses: {
+          "200": {
+            description: "Public capability list",
+            content: {
+              "application/json": {
+                schema: object({ network, currency, quoteEndpoint: string, capabilities: {
+                  type: "array", items: object({ id: string, label: string, description: string, format: string, page: string, exampleTask: string, pairs: { type: "array", items: string } }),
+                } }),
+                example: capabilityResponse,
+              },
+            },
+          },
+        },
+      },
+    },
+    "/api/quote": {
+      post: {
+        operationId: "requestQuote",
+        summary: "Request a fixed test HBAR quote without payment",
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: object({
+                task: { ...string, minLength: 8, maxLength: 1500 },
+                maxPrice: { ...decimal, description: "Positive decimal budget in HBAR." },
+                deadline: { ...string, enum: ["hour", "today", "tomorrow"], description: "1, 8 or 24 hours from the quote." },
+              }),
+              example: quoteInput,
+            },
+          },
+        },
+        responses: {
+          "200": reply("Check kind. A matched response is purchasable only when it includes quote.", { oneOf: [
+            object({
+              kind: { ...string, const: "matched" }, message: string, capability: string,
+              format: string, supplierMinimum: decimal, network, quote,
+            }, ["kind", "message", "capability", "format", "supplierMinimum", "network"]),
+            quoteProblem("budget"),
+            quoteProblem("unavailable"),
+          ] }, exampleQuote),
+          "400": reply("Invalid input", quoteProblem("invalid")),
+          "503": reply("Could not prepare a live quote", quoteProblem("unavailable")),
+        },
+      },
+    },
+    "/api/checkout/{id}": {
+      parameters: id("Quote ID"),
+      post: {
+        operationId: "checkoutNative",
+        summary: "Get or satisfy a native Hedera x402 challenge",
+        description: "Use the exact challenge terms. Bind the transfer memo to taskroute:<quote ID>. Resume with the same signed payload after an interrupted response.",
+        parameters: [{
+          in: "header", name: "PAYMENT-SIGNATURE",
+          ...header("Base64 JSON x402 v2 PaymentPayload. Omit on the first call to request a challenge."),
+        }],
+        requestBody: body(object({ accountId }), nativeInput),
+        responses: {
+          "200": {
+            ...reply("Order and private access token", orderAccess),
+            headers: { "PAYMENT-RESPONSE": header("Base64 JSON settlement response when returned by a fresh settlement.") },
+          },
+          "202": reply("Settlement pending. Poll the order with the returned token.", orderAccess, exampleOrderAccess),
+          "400": reply("Invalid account or payment mismatch"),
+          "402": {
+            ...reply("A signed payment is required"),
+            headers: { "PAYMENT-REQUIRED": header("Base64 JSON x402 v2 challenge. Read its resource and exact native HBAR requirements.", true) },
+          },
+          "404": reply("Quote not found"),
+          "409": reply("An existing payment attempt conflicts, or a challenge was requested after payment began"),
+          "410": reply("Unpaid quote expired"),
+          "422": reply("Facilitator rejected the payment"),
+          "503": reply("Checkout, verification, or order access unavailable"),
+        },
+      },
+    },
+    "/api/checkout/{id}/evm": {
+      parameters: id("Quote ID"),
+      post: {
+        operationId: "checkoutMetaMask",
+        summary: "Prepare or confirm a Hedera testnet EVM payment",
+        description: "Use chain ID 296. See the guide for transaction data and how to resume with the same hash and secret.",
+        requestBody: body({ oneOf: [
+          object({ prepare: { type: "boolean", const: true } }),
+          object({
+            hash: { ...string, pattern: "^0x[0-9a-fA-F]{64}$" },
+            secret: { ...string, pattern: "^[a-f0-9]{64}$", description: "Private random secret. Never disclose it publicly." },
+          }),
+        ] }),
+        responses: {
+          "200": reply("Preparation terms or order access", { oneOf: [
+            object({ to: { ...string, pattern: "^0x[0-9a-fA-F]{40}$" }, value: {
+              ...string, pattern: "^0x[0-9a-f]+$", description: "Transaction value in wei, encoded as hex.",
+            } }),
+            { ...orderAccess, properties: { ...orderAccess.properties, accessToken: { type: ["string", "null"] } } },
+          ] }, evmPreparation),
+          "400": reply("Malformed proof"),
+          "404": reply("Quote not found"),
+          "409": reply("Conflicting payment"),
+          "410": reply("Quote is no longer payable during preparation"),
+          "422": reply("On-chain transfer did not match the expected payment"),
+          "425": reply("Mirror Node is indexing. Retry with the same hash and secret."),
+          "503": reply("Verification unavailable"),
+        },
+      },
+    },
+    "/api/orders/{id}": {
+      parameters: id("Order ID returned by checkout"),
+      get: {
+        operationId: "getOrder",
+        summary: "Read a private order, result or refund",
+        security: [{ OrderToken: [] }],
+        responses: {
+          "200": reply("Current order state and available payment references", order, exampleDeliveredOrder),
+          "404": reply("Order not found or invalid access token"),
+          "503": reply("Order service unavailable"),
+        },
+      },
+    },
+    "/api/transactions/{id}": {
+      parameters: id("URL-encoded Hedera transaction ID from the order", string),
+      get: {
+        operationId: "getTransactionLink",
+        summary: "Open a successful Hedera testnet transaction on HashScan",
+        responses: {
+          "307": { description: "Redirect to the HashScan record", headers: { Location: header("HashScan testnet URL.", true) } },
+          "400": reply("Invalid transaction ID"),
+          "404": reply("No indexed successful transaction found"),
+          "503": reply("Explorer lookup unavailable"),
+        },
+      },
+    },
+  },
+  components: { securitySchemes: { OrderToken: {
+    type: "http", scheme: "bearer", description: "Use the private accessToken returned by checkout.",
+  } } },
+};
+
+export function GET() {
+  return Response.json(spec);
+}

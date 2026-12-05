@@ -1,30 +1,22 @@
+import { marketAssets, marketPairs, paymentNetwork } from "../lib/capabilities";
 import type { PaymentRequired, PaymentRequirements } from "@x402/core/types";
 
 export const supplierAsset = "0.0.0";
-export const supplierNetwork = "hedera:testnet";
+export const supplierNetwork = paymentNetwork;
 export const supplierPriceCap = "1000000";
 export const supplierName = "Oracle7";
 const supplierOrigin = "https://oracle7-production.up.railway.app";
 const supplierPayTo = "0.0.11716440";
 const approvedFeePayer = "0.0.7162784";
 
-const marketPairs = ["HBAR-USD", "BTC-USD", "ETH-USD", "SOL-USD", "USDC-USD"] as const;
 export type MarketPair = (typeof marketPairs)[number];
-
-const assetTerms = [
-  /\b(hbar|hedera)\b/i,
-  /\b(btc|bitcoin)\b/i,
-  /\b(eth|ethereum)\b/i,
-  /\b(sol|solana)\b/i,
-  /\busdc\b/i,
-];
 
 export function pickMarketPair(task: string): MarketPair | null {
   if (!/\b(price|pricing|quote|market|volatility|snapshot)\b/i.test(task)) return null;
   // This route delivers one current, informational USD snapshot with no configurable venue.
   if (/\b(histor(?:y|ical)|yesterday|ago|today's open|open price|closing price|last (?:week|month|year)|from (?!coinbase\b)[\w-]+|kraken|binance|bitstamp|coingecko|coinmarketcap)\b/i.test(task) ||
       /\b(?:19|20)\d{2}\b|\b(?:EUR|GBP|INR|JPY|AUD|CAD|USDT)\b/i.test(task)) return null;
-  const matches = marketPairs.filter((_, index) => assetTerms[index].test(task));
+  const matches = marketPairs.filter((_, index) => marketAssets[index].matches.test(task));
   return matches.length === 1 ? matches[0] : null;
 }
 

@@ -1,3 +1,4 @@
+import { paymentNetwork } from "../lib/capabilities";
 import { createHash } from "node:crypto";
 import { HTTPFacilitatorClient } from "@x402/core/server";
 import type { PaymentPayload, PaymentRequired, PaymentRequirements } from "@x402/core/types";
@@ -5,7 +6,7 @@ import { Transaction, TransferTransaction } from "@hiero-ledger/sdk";
 import type { StoredOrder } from "./orders";
 import { mirrorContainsSupplierTransfer, supplierTransactionKey } from "./worker-supplier";
 
-export const network = "hedera:testnet";
+export const network = paymentNetwork;
 export const asset = "0.0.0";
 export const facilitator = new HTTPFacilitatorClient({ url: "https://api.testnet.blocky402.com" });
 const accountId = /^0\.0\.[1-9]\d*$/;
