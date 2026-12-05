@@ -17,6 +17,7 @@ export function pickMarketPair(task: string): MarketPair | null {
   // This route delivers one current, informational USD snapshot with no configurable venue.
   if (/\b(histor(?:y|ical)|yesterday|ago|today's open|open price|closing price|last (?:week|month|year)|from (?!coinbase\b)[\w-]+|kraken|binance|bitstamp|coingecko|coinmarketcap)\b/i.test(task) ||
       /\b(?:19|20)\d{2}\b|\b(?:EUR|GBP|INR|JPY|AUD|CAD|USDT)\b/i.test(task)) return null;
+  if (/\b(?:news|headlines?|sentiment|forecasts?|predictions?|videos?|captions?|voiceovers?|slides?|decks?)\b/i.test(task)) return null;
   const matches = marketPairs.filter((_, index) => marketAssets[index].matches.test(task));
   return matches.length === 1 ? matches[0] : null;
 }

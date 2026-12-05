@@ -27,7 +27,7 @@ export async function quoteRequest(input: unknown) {
 
   const pair = pickMarketPair(task);
   if (!pair) {
-    return response({ kind: "unavailable", message: "TaskRoute currently supports current USD snapshots for one supported asset. Historical prices, other quote currencies, and other source requirements are unavailable." });
+    return response({ kind: "unavailable", message: "Request one current USD market snapshot. Historical prices, other quote currencies, and extra work such as news sentiment or video are unavailable." });
   }
 
   let stage = "supplier";

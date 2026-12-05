@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { quoteRequest } from "../server/quotes";
 import { getSupplierQuote, marketResult, mirrorContainsSupplierTransfer, pickMarketPair, supplierTransactionKey } from "../server/worker-supplier";
 
 const sample = {
@@ -28,6 +29,25 @@ test("matches one requested market and confirms the response names it", () => {
   assert.match(marketResult("HBAR-USD", { pair: "HBAR-USD", price: 0.057, source: "Oracle data" }), /\$0\.057/);
   assert.throws(() => marketResult("HBAR-USD", { pair: "BTC-USD", price: 1 }), /invalid price/);
   assert.equal(supplierTransactionKey("0.0.123@1796400000.1234"), "0.0.123-1796400000-000001234");
+});
+
+test("a combined market and sentiment request never opens checkout for only the snapshot", async (context) => {
+  const upstream = context.mock.method(globalThis, "fetch", async () => {
+    throw new Error("An unsupported order must not check a supplier");
+  });
+  for (const task of [
+    "Get current BTC/USD price and summarize recent Bitcoin news sentiment",
+    "Get the BTC/USD market snapshot and add tomorrow's price forecast",
+    "Get a market price for ETH and produce a video with captions",
+  ]) {
+    const response = await quoteRequest({ task, maxPrice: "0.05", deadline: "hour" });
+    const result = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(result.kind, "unavailable");
+    assert.equal(result.quote, undefined);
+  }
+  assert.equal(upstream.mock.callCount(), 0);
+  assert.equal(pickMarketPair("Get the current ETH/USD price and tell me the source and time you retrieved it"), "ETH-USD");
 });
 
 test("accepts only the approved native testnet rail within the saved budget", async (context) => {
