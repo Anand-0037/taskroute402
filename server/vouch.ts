@@ -1,5 +1,6 @@
 import type { PaymentRequired, PaymentRequirements } from "@x402/core/types";
 import { readQuoteMetadata } from "./upstream-quote";
+import { vouchMirrorTimeoutMs } from "./worker-timing";
 import { decodeX402Header, marketResult, mirrorTransferAmount, snapshotTimestamp, supplierNetwork, supplierTransactionKey, type SupplierQuote } from "./worker-supplier";
 
 export const vouchAsset = "0.0.429274";
@@ -11,7 +12,7 @@ const mirror = "https://testnet.mirrornode.hedera.com/api/v1";
 const maximumAtomic = 4_000n;
 
 async function mirrorJson(path: string) {
-  const response = await fetch(mirror + path, { cache: "no-store", redirect: "error", signal: AbortSignal.timeout(4500) });
+  const response = await fetch(mirror + path, { cache: "no-store", redirect: "error", signal: AbortSignal.timeout(vouchMirrorTimeoutMs) });
   if (!response.ok) throw Error("Hedera testnet Mirror Node unavailable");
   return response.json();
 }

@@ -1,3 +1,4 @@
+import type { CatalogRequestExample } from "../lib/catalog-listing";
 import { type CapabilityNetwork, paymentNetwork } from "../lib/capabilities";
 
 export type SourceOffer = {
@@ -8,6 +9,8 @@ export type SourceOffer = {
   terms: unknown;
   mimeType?: unknown;
   reportedAt?: unknown;
+  checkedAt?: string;
+  requestExample?: CatalogRequestExample;
 };
 
 export type CatalogSource = {
@@ -97,6 +100,9 @@ function catalogFeed(name: string, url: string, network: CapabilityNetwork): Cat
   };
 }
 
+// Spread publishes these exact GET routes in its UCP profile.
+const spreadGetPaths = new Set(["/signal/divergence", "/signal/regime", "/brief"]);
+
 function operatorManifest(name: string, url: string): CatalogSource {
   return {
     name, url, evidence: "operator-manifest",
@@ -112,8 +118,12 @@ function operatorManifest(name: string, url: string): CatalogSource {
         const service = object(value);
         if (service.name !== "x402" || typeof service.endpoint !== "string" ||
             URL.parse(service.endpoint)?.origin !== trustedOrigin) continue;
-        offers.push({ resource: service.endpoint, method: service.method, operator: manifest.name,
-          description: service.description ?? manifest.description, terms: { ...service, asset: service.asset === "HBAR" ? "0.0.0" : service.asset } });
+        const resourcePath = new URL(service.endpoint);
+        const knownGet = trustedOrigin === "https://spread-agent.vercel.app" &&
+          spreadGetPaths.has(resourcePath.pathname) && !resourcePath.search && !resourcePath.hash;
+        offers.push({ resource: service.endpoint, method: knownGet ? "GET" : service.method, operator: manifest.name,
+          requestExample: knownGet ? { method: "GET" } : undefined,
+          description: service.description ?? manifest.description, reportedAt: service.lastUpdated, terms: { ...service, asset: service.asset === "HBAR" ? "0.0.0" : service.asset } });
       }
       return { offers, complete: true };
     },
@@ -139,11 +149,12 @@ function rhizoChallenge(path: string, label: string, description: string, exampl
       const challenge = object(JSON.parse(Buffer.from(header, "base64").toString("utf8")));
       const resource = object(challenge.resource);
       if (challenge.x402Version !== 2 || resource.url !== url || !Array.isArray(challenge.accepts)) throw Error("Invalid x402 challenge");
+      const checkedAt = new Date().toISOString();
       return {
         offers: challenge.accepts.filter(terms => object(terms).scheme === "exact")
           .map(terms => ({ resource: url, method, operator: "Rhizo",
             description,
-            mimeType: resource.mimeType, terms })),
+            checkedAt, mimeType: resource.mimeType, terms, requestExample: { method, body: JSON.stringify(example) } })),
         complete: true,
       };
     },

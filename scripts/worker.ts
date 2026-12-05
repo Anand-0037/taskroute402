@@ -1,12 +1,13 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { Pool } from "pg";
 import { runSupplierWorkerOnce, workerWallet } from "../server/worker";
-import { recoverStaleFulfillment } from "../server/orders";
+import { recoverStaleFulfillment, redactExpiredChatQuotes } from "../server/orders";
 import { runRefundWorkerOnce } from "../server/refunds";
-import { publishWorkerHeartbeat } from "../server/worker-readiness";
+import { publishWorkerHeartbeat, retireWorkerHeartbeat, runWorkerHeartbeat } from "../server/worker-readiness";
+import { heartbeatIntervalMs, identityMirrorTimeoutMs, orderDbConnectTimeoutMs, orderDbQueryTimeoutMs,
+  orderDbStatementTimeoutMs, workerIdleMs } from "../server/worker-timing";
 
 const identityRecheckMs = 5 * 60_000;
-const heartbeatIntervalMs = 10_000;
 
 async function checkDeployment(wallet: ReturnType<typeof workerWallet>, quoteId: string | undefined) {
   if (!quoteId || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(quoteId)) {
@@ -14,7 +15,12 @@ async function checkDeployment(wallet: ReturnType<typeof workerWallet>, quoteId:
   }
   if (!process.env.DATABASE_URL) throw new Error("Configure the worker database before running its deployment check.");
 
-  const pool = new Pool({ connectionString: process.env.DATABASE_URL, connectionTimeoutMillis: 4000, max: 1 });
+  const pool = new Pool({
+    connectionString: process.env.DATABASE_URL, max: 1,
+    connectionTimeoutMillis: orderDbConnectTimeoutMs,
+    statement_timeout: orderDbStatementTimeoutMs,
+    query_timeout: orderDbQueryTimeoutMs,
+  });
   try {
     const result = await pool.query(
       "SELECT 1 FROM taskroute_orders WHERE id=$1 AND pay_to=$2 AND status='quoted' AND expires_at>statement_timestamp()",
@@ -35,7 +41,7 @@ async function verifyWorkerIdentity(wallet: ReturnType<typeof workerWallet>) {
   const response = await fetch("https://testnet.mirrornode.hedera.com/api/v1/accounts/" + wallet.account, {
     cache: "no-store",
     redirect: "error",
-    signal: AbortSignal.timeout(5000),
+    signal: AbortSignal.timeout(identityMirrorTimeoutMs),
   }).catch(() => null);
   if (!response?.ok) throw new Error("Hedera testnet Mirror Node could not verify the seller account.");
   const account: { account?: unknown; deleted?: unknown; key?: { key?: unknown } } | null =
@@ -54,40 +60,83 @@ async function main() {
     throw new Error("Usage: worker [--once | --check <unpaid-quote-id>]");
   }
   const once = args.includes("--once");
-  let stopping = false;
+  const stop = new AbortController();
   let identityCheckedAt = 0;
-  let lastHeartbeatAt = 0;
-  process.once("SIGINT", () => { stopping = true; });
-  process.once("SIGTERM", () => { stopping = true; });
+  let identityCheck: Promise<void> | undefined;
+  let heartbeat: Promise<void> | undefined;
+  let retiring: Promise<void> | undefined;
+  let queueHealthy = false;
+  let queueProgress: number | null = null;
+  const noteQueueProgress = () => { queueProgress = performance.now(); };
+  let nextPromptCleanup = 0;
+  const shutdown = () => {
+    if (stop.signal.aborted) return;
+    stop.abort();
+    // Wait for a heartbeat already in flight, then withdraw while active work drains.
+    if (heartbeat) retiring = heartbeat.then(() => retireWorkerHeartbeat(wallet.account)).catch(() => undefined);
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
 
-  do {
-    if (Date.now() - identityCheckedAt >= identityRecheckMs) {
+  async function checkIdentity() {
+    if (Date.now() - identityCheckedAt < identityRecheckMs) return;
+    identityCheck ??= verifyWorkerIdentity(wallet)
+      .then(() => { identityCheckedAt = Date.now(); })
+      .finally(() => { identityCheck = undefined; });
+    await identityCheck;
+  }
+
+  const pulse = async () => {
+    const identityReady = await checkIdentity().then(() => true, () => false);
+    if (stop.signal.aborted) return;
+    await publishWorkerHeartbeat(wallet.account, {
+      queueHealthy: queueHealthy && identityReady,
+      queueProgressAgeMs: queueProgress === null ? null : Math.max(0, performance.now() - queueProgress),
+    });
+  };
+  const pause = (ms: number) => delay(ms, undefined, { signal: stop.signal }).catch(() => undefined);
+  try {
+    do {
       try {
-        await verifyWorkerIdentity(wallet);
-        identityCheckedAt = Date.now();
+        await checkIdentity();
       } catch (error) {
         if (once) throw error;
+        queueHealthy = false;
         console.error(error instanceof Error ? error.message : "Could not verify the testnet seller account.");
-        if (!stopping) await delay(5000);
+        await pause(5000);
         continue;
       }
-    }
-    try {
-      await recoverStaleFulfillment(wallet.account);
-      if (await runSupplierWorkerOnce(wallet)) console.info("Processed one confirmed testnet order.");
-      if (!stopping && await runRefundWorkerOnce(wallet)) console.info("Processed one testnet refund or reconciliation.");
-      // A one-shot worker will not be online to fulfill the next payment.
-      if (!once && !stopping && Date.now() - lastHeartbeatAt >= heartbeatIntervalMs) {
-        await publishWorkerHeartbeat(wallet.account);
-        lastHeartbeatAt = Date.now();
+      if (stop.signal.aborted) break;
+      try {
+        if (performance.now() >= nextPromptCleanup) {
+          await redactExpiredChatQuotes(wallet.account);
+          nextPromptCleanup = performance.now() + 60_000;
+        }
+        await recoverStaleFulfillment(wallet.account);
+        noteQueueProgress();
+        // A first successful queue read establishes that this worker shares the order database.
+        if (!once && !heartbeat && !stop.signal.aborted) {
+          queueHealthy = true;
+          heartbeat = runWorkerHeartbeat(pulse, stop.signal, heartbeatIntervalMs,
+            () => console.error("Could not publish the worker heartbeat."));
+        }
+        if (!stop.signal.aborted && await runSupplierWorkerOnce(wallet, noteQueueProgress)) console.info("Processed one confirmed testnet order.");
+        noteQueueProgress();
+        if (!stop.signal.aborted && await runRefundWorkerOnce(wallet, noteQueueProgress)) console.info("Processed one testnet refund or reconciliation.");
+        noteQueueProgress();
+        queueHealthy = true;
+      } catch {
+        if (once) throw new Error("Could not process the testnet order. Check local order storage.");
+        queueHealthy = false;
+        console.error("Order storage could not complete the worker pass. Waiting before checking the queue again.");
+        await pause(4000);
       }
-    } catch {
-      if (once) throw new Error("Could not process the testnet order. Check local order storage.");
-      console.error("Order storage could not complete the worker pass. Waiting before checking the queue again.");
-      if (!stopping) await delay(4000);
-    }
-    if (!once && !stopping) await delay(2000);
-  } while (!once && !stopping);
+      if (!once && !stop.signal.aborted) await pause(workerIdleMs);
+    } while (!once && !stop.signal.aborted);
+  } finally {
+    shutdown();
+    await retiring;
+  }
 }
 
 main().catch((error: unknown) => {

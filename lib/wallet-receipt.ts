@@ -66,3 +66,50 @@ export function restoreCheckout(storage: Pick<Storage, "getItem">) {
     attempt: payment(pendingNativeKey, true) ?? payment(evmAttemptKey, false),
   };
 }
+
+// Opt-in, same-origin recovery. Keep each order separate if the buyer has multiple tabs open.
+const backupPrefix = "taskroute-testnet-recovery:v1:";
+const recoveryLifetime = 24 * 60 * 60 * 1000;
+export type PaymentAttempt = { path: string; body: string; header: string };
+type Recovery = { access: OrderAccess | null; attempt: PaymentAttempt | null };
+
+export function backupCheckout(storage: Storage, id: string, recovery: Recovery, now = Date.now()) {
+  if (!orderIdPattern.test(id)) throw Error("Invalid recovery order.");
+  storage.setItem(backupPrefix + id, JSON.stringify({ ...recovery, expires: now + recoveryLifetime }));
+}
+
+export function forgetCheckout(storage: Storage, id: string) {
+  if (orderIdPattern.test(id)) storage.removeItem(backupPrefix + id);
+}
+
+export function restoreBackup(storage: Storage, now = Date.now()): Recovery | null {
+  let latest: { recovery: Recovery; priority: number } | null = null;
+  for (let index = storage.length - 1; index >= 0; index--) {
+    const key = storage.key(index);
+    if (!key?.startsWith(backupPrefix)) continue;
+    try {
+      const id = key.slice(backupPrefix.length);
+      const record = JSON.parse(storage.getItem(key) ?? "null");
+      if (!orderIdPattern.test(id) || !Number.isFinite(record?.expires) || record.expires <= now ||
+          record.expires > now + recoveryLifetime) throw Error();
+      const saved = restoreCheckout({ getItem: name => JSON.stringify(name === orderAccessKey ? record.access : record.attempt) });
+      if (saved.access?.orderId !== id && saved.attempt?.path !== "/api/checkout/" + id &&
+          saved.attempt?.path !== "/api/checkout/" + id + "/evm") throw Error();
+      if (saved.access && saved.attempt) throw Error();
+      const priority = record.expires + (saved.attempt ? recoveryLifetime : 0);
+      if (!latest || priority > latest.priority) latest = { recovery: saved, priority };
+    } catch {
+      storage.removeItem(key);
+    }
+  }
+  return latest?.recovery ?? null;
+}
+
+export function receiptPollDelay(failures: number, background: boolean) {
+  return Math.max(background ? 30_000 : 4000, Math.min(60_000, 4000 * 2 ** Math.min(4, failures)));
+}
+
+export function remainingQuoteSeconds(expiresAt: string, now = Date.now()) {
+  const expiry = Date.parse(expiresAt);
+  return Number.isFinite(expiry) ? Math.max(0, Math.ceil((expiry - now) / 1000)) : 0;
+}

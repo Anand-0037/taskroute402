@@ -1,14 +1,20 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
 import { OrderReceipt, type OrderStatus } from "./order-receipt";
+import { CatalogFilter, CatalogListings, CatalogResultActions } from "./catalog-results";
+import type { CatalogListing } from "@/lib/catalog-listing";
 import { openWallet, useWallet } from "@/lib/wallet-session";
-import { payWithMetaMask } from "@/lib/metamask";
+import { estimateMetaMaskTotal, payWithMetaMask } from "@/lib/metamask";
 import { evmHash } from "@/lib/evm-checkout";
 import { signCheckout, type FixedQuote } from "@/lib/wallet-payment";
-import { evmAttemptKey, maxReceiptBytes, orderAccess, orderAccessKey, parseOrderReceipt, pendingNativeKey, restoreCheckout, type OrderAccess } from "@/lib/wallet-receipt";
+import { backupCheckout, forgetCheckout, receiptPollDelay, remainingQuoteSeconds, restoreBackup, evmAttemptKey, maxReceiptBytes, orderAccess, orderAccessKey, parseOrderReceipt, pendingNativeKey, restoreCheckout, type OrderAccess } from "@/lib/wallet-receipt";
 
-import { isCapabilityNetwork, paymentNetwork, type CapabilityNetwork } from "@/lib/capabilities";
+import { isCapabilityNetwork, marketPairs, paymentNetwork, type CapabilityNetwork } from "@/lib/capabilities";
+import { marketBriefPair } from "@/lib/market-brief";
+import { isTextDraft, passageTask } from "@/lib/text-task";
+import { isRhizoRequest, mayNeedOrderBudget, requestKind, requestNetworkHint } from "@/lib/request-kind";
 
 type Result = {
   network?: CapabilityNetwork;
@@ -17,17 +23,22 @@ type Result = {
   source?: string;
   supplier?: string;
   supplierPrice?: string;
+  supplierPricingNote?: string;
   inputSharing?: string;
+  freshnessNote?: string;
   buyerCap?: string;
+  estimatedTotal?: string;
+  alternatives?: Array<{ label: string; task: string }>;
   work?: { deliverable: string; steps: string[] };
   procurement?: { selected: "oracle7" | "vouch" | null; candidates: Array<{
     provider: "oracle7" | "vouch"; status: string; costTinybars?: string;
   }> };
   estimate?: { operatingCost: string; operatingCostConfigured?: boolean; refundLoss: string; contribution: string };
-  kind: "matched" | "unavailable" | "invalid" | "budget" | "catalog" | "catalog-search" | "exchange-rate";
+  kind: "matched" | "clarify" | "unavailable" | "invalid" | "budget" | "catalog" | "catalog-search" | "exchange-rate";
   csv?: string;
   query?: string;
-  listings?: Array<{ endpoint: string; description: string; asset: string; amountAtomic: string; method: string; priceEvidence: string }>;
+  listings?: CatalogListing[];
+  offers?: number;
   message: string;
   capability?: string;
   format?: string;
@@ -50,15 +61,33 @@ function fetchOrder(handle: OrderAccess, signal: AbortSignal) {
 
 type OpenedReceipt = { access: OrderAccess; order: OrderStatus };
 
-export function RequestForm({ heroCopy, checkoutReady, reservePaused, initialTask, initialNetwork = paymentNetwork }: {
+export function RequestForm({ heroCopy, snapshotReady, rhizoReady, refreshCheckout, checkoutChecking = false, reservePaused, facilitatorPaused, initialTask, initialNetwork = paymentNetwork }: {
   heroCopy: ReactNode;
-  checkoutReady: boolean;
+  snapshotReady: boolean;
+  rhizoReady: boolean;
+  refreshCheckout?: () => void;
+  checkoutChecking?: boolean;
   reservePaused: boolean;
+  facilitatorPaused: boolean;
   initialTask?: string;
   initialNetwork?: CapabilityNetwork;
 }) {
   const [network, setNetwork] = useState<CapabilityNetwork>(initialNetwork);
-  const isTestnet = network === paymentNetwork;
+  const [task, setTask] = useState(initialTask ?? "");
+  const [orderLimit, setOrderLimit] = useState("");
+  const kind = requestKind(task);
+  const isFreeLookup = kind === "catalog" || kind === "exchange-rate";
+  const namedNetwork = requestNetworkHint(task);
+  const networkFromTask = isCapabilityNetwork(namedNetwork) ? namedNetwork : undefined;
+  const requestNetwork = networkFromTask ?? (isFreeLookup ? network : paymentNetwork);
+  const catalogExport = kind === "catalog" && /\bcsv\b/i.test(task);
+  const catalogSearch = kind === "catalog" && !catalogExport;
+  const showPaidFields = mayNeedOrderBudget(task);
+  const needsTextSupplier = isRhizoRequest(task) || isTextDraft(task) || !!passageTask(task) || !!marketBriefPair(task);
+  const checkoutReady = needsTextSupplier ? rhizoReady : snapshotReady;
+  const submitLabel = catalogExport ? "Export CSV" : catalogSearch ? "Search listings" :
+    kind === "exchange-rate" ? "Look up network rate" : showPaidFields && checkoutReady && orderLimit ? "Check quote" :
+    showPaidFields ? "Preview price" : "Check availability";
   const { accountId, mode } = useWallet();
   const [result, setResult] = useState<Result | null>(null);
   const [pending, setPending] = useState(false);
@@ -71,6 +100,43 @@ export function RequestForm({ heroCopy, checkoutReady, reservePaused, initialTas
   const [receiptMessage, setReceiptMessage] = useState("");
   const [readingReceipt, setReadingReceipt] = useState(false);
   const [receiptCandidate, setReceiptCandidate] = useState<OpenedReceipt | null>(null);
+  const formRef = useRef<HTMLFormElement>(null);
+  const resultRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const panel = resultRef.current;
+    if (!result || !panel || document.hidden) return;
+    const active = document.activeElement;
+    if (active === document.body || formRef.current?.contains(active)) {
+      panel.focus({ preventScroll: true });
+      panel.scrollIntoView({ block: "nearest" });
+    }
+  }, [result]);
+  const [rememberCheckout, setRememberCheckout] = useState(false);
+  const [savedOnDevice, setSavedOnDevice] = useState(false);
+  const [receiptCheck, setReceiptCheck] = useState<{ time?: string; state: "checking" | "current" | "retrying" | "unavailable" }>({ state: "checking" });
+  const [refreshCount, setRefreshCount] = useState(0);
+  const [secondsLeft, setSecondsLeft] = useState<number | null>(null);
+  const [walletEstimate, setWalletEstimate] = useState<{ id: string; account: string; fee?: string; total?: string; error?: string } | null>(null);
+  const activeQuote = result?.quote;
+  useEffect(() => {
+    if (!activeQuote) return;
+    const tick = () => setSecondsLeft(remainingQuoteSeconds(activeQuote.expiresAt));
+    const timer = setInterval(tick, 1000);
+    window.addEventListener("focus", tick);
+    return () => { clearInterval(timer); window.removeEventListener("focus", tick); };
+  }, [activeQuote]);
+
+  useEffect(() => {
+    if (!activeQuote || !accountId || mode !== "metamask") return;
+    let current = true;
+    estimateMetaMaskTotal(activeQuote, accountId).then(
+      values => { if (current) setWalletEstimate({ id: activeQuote.id, account: accountId, ...values }); },
+      error => { if (current) setWalletEstimate({ id: activeQuote.id, account: accountId,
+        error: error instanceof Error ? error.message : "Fee estimate unavailable." }); },
+    );
+    return () => { current = false; };
+  }, [activeQuote, accountId, mode]);
+  const fee = walletEstimate?.id === activeQuote?.id && walletEstimate?.account === accountId ? walletEstimate : null;
   const latestInput = useRef(0);
   const busy = useRef(false);
   const revealOrder = useRef(false);
@@ -81,7 +147,14 @@ export function RequestForm({ heroCopy, checkoutReady, reservePaused, initialTas
     void Promise.resolve().then(() => {
       if (!mounted) return;
       try {
-        const saved = restoreCheckout(sessionStorage);
+        let session: ReturnType<typeof restoreCheckout> = { access: null, attempt: null };
+        try { session = restoreCheckout(sessionStorage); } catch { /* Try the opted-in device copy. */ }
+        let backup: ReturnType<typeof restoreBackup> = null;
+        try { backup = restoreBackup(localStorage); } catch { /* Session recovery still works. */ }
+        const saved = session.attempt ? session : backup?.attempt ? backup : session.access ? session : backup;
+        if (!saved) return;
+        if (saved.attempt && saved.attempt.path === backup?.attempt?.path) setRememberCheckout(true);
+        if (saved.access && saved.access.orderId === backup?.access?.orderId) setSavedOnDevice(true);
         if (saved.access) setAccess((current) => current ?? saved.access);
         attempt.current = saved.attempt;
         if (attempt.current) {
@@ -105,38 +178,52 @@ export function RequestForm({ heroCopy, checkoutReady, reservePaused, initialTas
     const controller = new AbortController();
     let next: ReturnType<typeof setTimeout> | undefined;
 
-    async function checkOrder(handle: OrderAccess) {
+    let failures = 0;
+    let active = false;
+    let stopped = false;
+    const handle = access;
+    async function checkOrder() {
+      if (active || stopped || controller.signal.aborted) return;
+      if (next) clearTimeout(next);
+      active = true;
       try {
         const response = await fetchOrder(handle, AbortSignal.any([controller.signal, AbortSignal.timeout(9000)]));
         if (controller.signal.aborted) return;
-        if (response.status === 404 || response.status === 401 || response.status === 403) {
-          setPaymentMessage("This order is unavailable. Keep its order ID if you need to recover it.");
+        if ([404, 401, 403].includes(response.status)) {
+          setReceiptCheck({ time: new Date().toISOString(), state: "unavailable" });
+          stopped = true;
           return;
         }
-        if (!response.ok) throw new Error("Status unavailable");
+        if (!response.ok) throw Error("Status unavailable");
         const update: OrderStatus = await response.json();
         if (controller.signal.aborted) return;
-        if (typeof update.status !== "string") throw new Error("Invalid order status");
+        if (update.id !== handle.orderId || typeof update.status !== "string") throw Error("Invalid order status");
+        failures = 0;
         setOrder(update);
-        if (update.result || ["delivered", "completed", "refunded", "failed", "cancelled"].includes(update.status)) return;
+        setReceiptCheck({ time: new Date().toISOString(), state: "current" });
+        stopped = ["delivered", "completed", "refunded", "failed", "cancelled"].includes(update.status);
       } catch {
         if (controller.signal.aborted) return;
-      }
-      next = setTimeout(() => void checkOrder(handle), 4000);
+        failures++;
+        setReceiptCheck({ time: new Date().toISOString(), state: "retrying" });
+      } finally { active = false; }
+      if (!stopped && !controller.signal.aborted) next = setTimeout(checkOrder, receiptPollDelay(failures, document.hidden));
     }
-
-    void checkOrder(access);
+    function foreground() { if (!document.hidden) void checkOrder(); }
+    void checkOrder();
+    window.addEventListener("online", foreground);
+    document.addEventListener("visibilitychange", foreground);
     return () => {
       controller.abort();
       if (next) clearTimeout(next);
+      window.removeEventListener("online", foreground);
+      document.removeEventListener("visibilitychange", foreground);
     };
-  }, [access]);
+  }, [access, refreshCount]);
 
-  async function findServices(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function checkRequest(fields: Record<string, FormDataEntryValue>, selectedNetwork: CapabilityNetwork) {
     if (busy.current || attempt.current) return;
     const current = ++latestInput.current;
-    const fields = new FormData(event.currentTarget);
     setResult(null);
     setPaymentMessage("");
     setPending(true);
@@ -144,12 +231,15 @@ export function RequestForm({ heroCopy, checkoutReady, reservePaused, initialTas
       const response = await fetch("/api/quote", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...Object.fromEntries(fields), network }),
+        body: JSON.stringify({ ...fields, network: selectedNetwork }),
         redirect: "error",
         signal: AbortSignal.timeout(20000),
       });
       const next: Result = await response.json();
-      if (current === latestInput.current) setResult(next);
+      if (current === latestInput.current) {
+        setSecondsLeft(next.quote ? remainingQuoteSeconds(next.quote.expiresAt) : null);
+        setResult(next);
+      }
     } catch {
       if (current === latestInput.current) {
         setResult({ kind: "unavailable", message: "Could not check services. Try again in a moment." });
@@ -157,6 +247,23 @@ export function RequestForm({ heroCopy, checkoutReady, reservePaused, initialTas
     } finally {
       if (current === latestInput.current) setPending(false);
     }
+  }
+
+  function findServices(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void checkRequest(Object.fromEntries(new FormData(event.currentTarget)), requestNetwork);
+  }
+
+  function chooseFollowup(nextTask: string) {
+    if (busy.current || attempt.current) return;
+    const hint = requestNetworkHint(nextTask);
+    const nextKind = requestKind(nextTask);
+    const selected = isCapabilityNetwork(hint) ? hint
+      : nextKind === "order" ? paymentNetwork : networkFromTask ?? network;
+    setNetwork(selected);
+    setTask(nextTask);
+    // A changed scope always starts with a free check, even when the previous brief included a budget.
+    void checkRequest({ task: nextTask }, selected);
   }
 
   function clearResult() {
@@ -169,17 +276,23 @@ export function RequestForm({ heroCopy, checkoutReady, reservePaused, initialTas
     }
   }
 
-  function showOrder(handle: OrderAccess, status: OrderStatus) {
+  function showOrder(handle: OrderAccess, status: OrderStatus, remember = false) {
     let receiptSaved = false;
     try {
       sessionStorage.setItem(orderAccessKey, JSON.stringify({ orderId: handle.orderId, accessToken: handle.accessToken }));
       receiptSaved = true;
     } catch { /* In-memory order tracking still works. */ }
+    let durable = false;
+    if (remember) {
+      try { backupCheckout(localStorage, handle.orderId, { access: handle, attempt: null }); durable = true; } catch { /* Keep any earlier recovery record. */ }
+    }
+    setSavedOnDevice(durable);
+    setReceiptCheck({ state: "checking" });
     revealOrder.current = true;
     setOrder(status);
     setAccess(handle);
     setPaymentMessage("");
-    return receiptSaved;
+    return receiptSaved || durable;
   }
 
   async function importReceipt(event: ChangeEvent<HTMLInputElement>) {
@@ -231,6 +344,11 @@ export function RequestForm({ heroCopy, checkoutReady, reservePaused, initialTas
 
   async function pay() {
     if (busy.current) return;
+    if (!attempt.current && result?.quote && Date.now() >= Date.parse(result.quote.expiresAt)) {
+      setSecondsLeft(0);
+      setPaymentMessage("This quote expired. Refresh it to check the current price.");
+      return;
+    }
     if (!attempt.current && !accountId) {
       await openWallet();
       return;
@@ -242,7 +360,11 @@ export function RequestForm({ heroCopy, checkoutReady, reservePaused, initialTas
       if (!attempt.current) {
         if (!result?.quote || !accountId) return;
         setPayment("signing");
-        attempt.current = mode === "metamask" ? await payWithMetaMask(result.quote, accountId) : await signCheckout(result.quote, accountId);
+        const quote = result.quote;
+        attempt.current = mode === "metamask" ? await payWithMetaMask(quote, accountId, rememberCheckout ? saved => {
+          if (saved) backupCheckout(localStorage, quote.id, { access: null, attempt: saved });
+          else forgetCheckout(localStorage, quote.id);
+        } : undefined) : await signCheckout(quote, accountId);
         if (attempt.current.header) {
           try { sessionStorage.setItem(pendingNativeKey, JSON.stringify(attempt.current)); } catch { /* Retry remains available on this page. */ }
         }
@@ -257,6 +379,8 @@ export function RequestForm({ heroCopy, checkoutReady, reservePaused, initialTas
         setMetaMaskRecovery("recorded");
         try { sessionStorage.setItem(evmAttemptKey, JSON.stringify(submitted)); } catch { /* The original commitment remains saved. */ }
       }
+      const orderId = submitted.path.split("/")[3];
+      if (rememberCheckout) backupCheckout(localStorage, orderId, { access: null, attempt: submitted });
       setPayment("submitting");
       const submit = () => fetch(submitted.path, {
         method: "POST",
@@ -274,6 +398,7 @@ export function RequestForm({ heroCopy, checkoutReady, reservePaused, initialTas
       const next: unknown = await response.json();
       if (response.status === 425 && !submitted.header) throw Error("Hedera is still indexing the payment.");
       if (response.status === 410 && submitted.header) {
+        try { forgetCheckout(localStorage, orderId); } catch { /* Storage is optional. */ }
         try { sessionStorage.removeItem(pendingNativeKey); } catch { /* Storage is optional. */ }
         attempt.current = null;
         setResult(null);
@@ -282,6 +407,7 @@ export function RequestForm({ heroCopy, checkoutReady, reservePaused, initialTas
       if (!submitted.header && response.status === 409 && next && typeof next === "object" &&
           "kind" in next && next.kind === "unmatched" && "transaction" in next && typeof next.transaction === "string") {
         attempt.current = null;
+        try { forgetCheckout(localStorage, orderId); } catch { /* Storage is optional. */ }
         try { sessionStorage.removeItem(evmAttemptKey); } catch { /* The transfer remains recorded on the server. */ }
         setResult(null);
         setPayment("idle");
@@ -296,15 +422,22 @@ export function RequestForm({ heroCopy, checkoutReady, reservePaused, initialTas
       }
       const status = "status" in next && typeof next.status === "string" ? next.status : "processing";
       attempt.current = null;
-      const saved = showOrder({ orderId: next.orderId, accessToken: next.accessToken }, { id: next.orderId, status });
+      const saved = showOrder({ orderId: next.orderId, accessToken: next.accessToken }, { id: next.orderId, status }, rememberCheckout);
       if (saved) {
         try { sessionStorage.removeItem(submitted.header ? pendingNativeKey : evmAttemptKey); } catch { /* The receipt is saved. */ }
       }
       setPayment("idle");
+      setRememberCheckout(false);
       setResult(null);
     } catch (error) {
       if (!attempt.current && mode === "metamask") {
-        try { attempt.current = restoreCheckout(sessionStorage).attempt; } catch { /* No saved payment. */ }
+        try { attempt.current = restoreCheckout(sessionStorage).attempt; } catch { /* Try the device copy. */ }
+        if (!attempt.current && rememberCheckout && result?.quote) {
+          try {
+            const saved = restoreBackup(localStorage)?.attempt;
+            if (saved?.path === result.quote.checkoutPath + "/evm") attempt.current = saved;
+          } catch { /* No available recovery copy. */ }
+        }
       }
       if (attempt.current) {
         setPayment("unknown");
@@ -333,85 +466,95 @@ export function RequestForm({ heroCopy, checkoutReady, reservePaused, initialTas
             <div className="request-heading">
               <div>
                 <h2>New request</h2>
-                <p>{isTestnet
-                  ? checkoutReady ? "Check your price before connecting a wallet."
-                    : reservePaused ? "Quote preview · the seller cannot currently cover fulfillment and refunds."
-                    : "Quote preview · checkout is unavailable here."
-                  : "Browse live mainnet data for free."}</p>
+                <p>{isFreeLookup ? "Free lookup. No wallet needed." : "Check a price before connecting a wallet."}</p>
               </div>
             </div>
-            <form onSubmit={findServices} onChange={clearResult}>
-              <div className="order-fields">
+            <form ref={formRef} onSubmit={findServices} onChange={clearResult}>
+              {isFreeLookup && <div className="order-fields">
                 <label htmlFor="request-network">Hedera network
-                  <select id="request-network" value={network} disabled={fieldsLocked} onChange={(event) => {
+                  <select id="request-network" value={requestNetwork} disabled={fieldsLocked || Boolean(networkFromTask)} onChange={(event) => {
                     const selected = event.target.value;
                     if (busy.current || attempt.current || !isCapabilityNetwork(selected)) return;
-                    clearResult();
                     setNetwork(selected);
                   }}>
                     <option value="hedera:testnet">Testnet</option>
                     <option value="hedera:mainnet">Mainnet</option>
                   </select>
+                  {networkFromTask && <span className="form-hint">Network from your request</span>}
                 </label>
-              </div>
-              <label className="task-label" htmlFor="task">What do you need done?</label>
-              <textarea id="task" name="task" defaultValue={initialTask} placeholder="Describe the result you want…" aria-describedby="task-hint" required minLength={8} maxLength={1500} rows={4} disabled={fieldsLocked} />
-              <p className="form-hint" id="task-hint">{isTestnet
-                ? "Request paid work, search x402 supplier listings by task or domain, or look up the Hedera network exchange rate."
-                : "Search x402 suppliers or look up the Hedera network exchange rate. Paid checkout uses testnet."}</p>
-              {isTestnet && <div className="order-fields">
+              </div>}
+              <label className="task-label" htmlFor="task">{catalogSearch ? "Search Hedera x402 listings" : "What do you need done?"}</label>
+              {!isFreeLookup && !result?.alternatives?.length && <div className="pair-picker" role="group" aria-label="Prefill a market snapshot request">
+                {marketPairs.map(pair => <button key={pair} type="button" disabled={fieldsLocked}
+                  onClick={() => {
+                    if (busy.current || attempt.current) return;
+                    clearResult();
+                    setTask("Get a current " + pair.replace("-", "/") + " market snapshot");
+                    formRef.current?.querySelector("textarea")?.focus();
+                  }}>{pair.replace("-", "/")}</button>)}
+              </div>}
+              <textarea id="task" name="task" value={task} onChange={(event) => setTask(event.target.value)} placeholder="Describe the result you need" aria-describedby="task-hint" required minLength={2} maxLength={1500} rows={4} disabled={fieldsLocked} />
+              <p className="form-hint" id="task-hint">{catalogSearch
+                ? "A domain query matches endpoint hosts in the x402 catalogs."
+                : catalogExport ? "Export the advertised payment terms and pricing evidence as a CSV."
+                : kind === "exchange-rate" ? "See the HBAR-to-USD conversion Hedera uses for network fees."
+                : isTextDraft(task) || isRhizoRequest(task) || passageTask(task) ? "Short text on Hedera testnet. Your prompt goes to the supplier after payment."
+                : showPaidFields ? "Leave the order limit blank to preview the price."
+                : "Describe the outcome in your own words. If a detail is missing, TaskRoute will ask."}</p>
+              <div className="order-fields" hidden={!showPaidFields}>
                 <label htmlFor="deadline">Delivery deadline
-                  <select id="deadline" name="deadline" defaultValue="asap" disabled={fieldsLocked}>
-                    <option value="asap">As soon as possible</option>
+                  <select id="deadline" name="deadline" defaultValue="asap" disabled={fieldsLocked || !showPaidFields}>
+                    <option value="asap">Within 15 minutes</option>
                     <option value="hour">Within an hour</option>
+                    <option value="today">Within 8 hours</option>
+                    <option value="tomorrow">Within 24 hours</option>
                   </select>
                 </label>
-                <label htmlFor="maxPrice">Maximum price
+                <label htmlFor="maxPrice">Order limit, excluding wallet fees
                   <span className="price-field">
-                    <input id="maxPrice" name="maxPrice" type="number" min="0.00000001" max="999999" step="0.00000001" placeholder="Paid jobs only" inputMode="decimal" disabled={fieldsLocked} />
+                    <input id="maxPrice" name="maxPrice" type="number" value={orderLimit} onChange={event => setOrderLimit(event.target.value)} min="0.00000001" max="999999" step="0.00000001" placeholder="Your HBAR limit" inputMode="decimal" disabled={fieldsLocked || !showPaidFields} />
                     <span>HBAR</span>
                   </span>
                 </label>
-              </div>}
+              </div>
+              {showPaidFields && <p className="form-hint">MetaMask adds its network fee separately.</p>}
+              {showPaidFields && checkoutChecking && <p className="form-hint" role="status">Checking payment availability…</p>}
+              {showPaidFields && !checkoutChecking && !checkoutReady && <p className="form-hint checkout-notice">
+                <strong>Quote preview</strong> · {reservePaused ? "The seller’s fulfillment and refund reserve is unavailable."
+                  : facilitatorPaused ? "The Hedera payment facilitator is temporarily unavailable."
+                    : needsTextSupplier && snapshotReady ? "The text supplier is unavailable for checkout." : "Hedera testnet checkout is unavailable."}
+                {refreshCheckout && <> <button className="text-link" type="button" onClick={refreshCheckout}>Refresh status</button></>}
+              </p>}
               <button className="primary-button find-button" type="submit" disabled={pending || fieldsLocked || readingReceipt}>
-                {pending ? "Checking services…" : "Find services"}
+                {pending ? "Checking…" : submitLabel}
                 <span aria-hidden="true">{pending ? "…" : "→"}</span>
               </button>
             </form>
-            <details className="receipt-import">
-              <summary>Open order receipt</summary>
-              <label htmlFor="order-receipt">Choose an order receipt from your checkout</label>
-              <input id="order-receipt" type="file" accept=".json,application/json" onChange={importReceipt} disabled={fieldsLocked || readingReceipt} />
-              <p role="status">{receiptMessage}</p>
-              {receiptCandidate && <div>
-                <button className="outline-button" type="button" disabled={fieldsLocked || readingReceipt} onClick={() => {
-                  if (busy.current || attempt.current) return;
-                  showOrder(receiptCandidate.access, receiptCandidate.order);
-                  setReceiptCandidate(null);
-                  setReceiptMessage("Order opened.");
-                }}>Switch to imported order</button>
-                <button className="outline-button" type="button" onClick={() => {
-                  setReceiptCandidate(null);
-                  setReceiptMessage("Current order kept.");
-                }}>Keep current order</button>
-              </div>}
-            </details>
             <div aria-live="polite">
-              {result && <div className="result">
+              {result && <div className="result" ref={resultRef} tabIndex={-1} role="region" aria-label="Request result">
                 {result.work && <strong>{result.work.deliverable}</strong>}
                 {!result.work && result.kind === "matched" && <strong>{result.capability}{result.format && " · " + result.format}</strong>}
                 {result.inputSharing && <p>{result.inputSharing}</p>}
+                {result.supplierPricingNote && <p>{result.supplierPricingNote}</p>}
+                {result.freshnessNote && <p><strong>Data freshness</strong> {result.freshnessNote}</p>}
                 {result.quote && <>
                   <p>Fixed price <strong>{result.quote.amount} testnet HBAR</strong>{mode === "metamask" && " plus MetaMask network fees"}.</p>
                   <dl className="quote-terms">
                     {result.supplierPrice && <div><dt>Input · {result.supplier}</dt><dd>{result.supplierPrice}</dd></div>}
-                    {result.buyerCap && <div><dt>Your cap</dt><dd>{result.buyerCap} test HBAR</dd></div>}
-                    <div><dt>Wallet fee</dt><dd>{mode === "metamask" ? "Shown by MetaMask" : "Sponsored for native checkout"}</dd></div>
-                    <div><dt>Quote expires</dt><dd><time dateTime={result.quote.expiresAt}>{readableTime(result.quote.expiresAt)}</time></dd></div>
+                    {result.buyerCap && <div><dt>Order limit, excluding wallet fees</dt><dd>{result.buyerCap} test HBAR</dd></div>}
+                    <div><dt>Wallet fee</dt><dd>{mode === "metamask" ? fee?.fee ? fee.fee + " test HBAR (estimate)" : fee?.error ?? "Estimating…" : mode === "native" ? "Sponsored for native checkout" : "Native checkout is sponsored. MetaMask adds a network fee."}</dd></div>
+                    {fee?.total && mode === "metamask" && <div><dt>Estimated wallet total</dt><dd>{fee.total} test HBAR. Confirm the final fee in MetaMask.</dd></div>}
+                    <div><dt>Quote expires</dt><dd><time dateTime={result.quote.expiresAt}>{readableTime(result.quote.expiresAt)}</time>{secondsLeft !== null && <span aria-live="off">{secondsLeft > 0 ? " (" + secondsLeft + "s remaining)" : " · Expired"}</span>}</dd></div>
                     <div><dt>Delivery deadline</dt><dd><time dateTime={result.quote.deliveryDeadline}>{readableTime(result.quote.deliveryDeadline)}</time></dd></div>
                   </dl>
+                  {!fieldsLocked && secondsLeft !== 0 && <label className="form-hint"><input type="checkbox" checked={rememberCheckout}
+                    onChange={e => setRememberCheckout(e.target.checked)} /> Recover this checkout for 24 hours after closing the tab, using this browser profile and site.</label>}
+                  {!fieldsLocked && secondsLeft !== 0 && <p className="form-hint">{rememberCheckout
+                    ? "Use a private browser profile. Anyone with access to it can resume this payment or open the receipt."
+                    : "Keep this tab open through payment. Download the private receipt once your order opens."}</p>}
                   <p>Failed delivery is reviewed for a refund to the paying account.</p>
                 </>}
+                {!result.quote && result.estimatedTotal && <p>Estimated order total <strong>{result.estimatedTotal} test HBAR</strong>.</p>}
                 {!result.quote && result.supplierPrice && <p>Supplier input · {result.supplier}: {result.supplierPrice}</p>}
                 {!result.quote && !result.supplierPrice && result.supplierMinimum !== undefined &&
                   <p>Supplier price from {result.supplierMinimum} HBAR.</p>}
@@ -439,21 +582,19 @@ export function RequestForm({ heroCopy, checkoutReady, reservePaused, initialTas
                     {result.estimate.operatingCostConfigured ? " after configured costs: " : " before operating costs: "}
                     {result.estimate.contribution} test HBAR.</p>}
                 </details>}
-                {result.kind === "matched" && !result.quote && <p>Price preview only. Your result is delivered after paid checkout.</p>}
                 {(result.kind === "catalog" || result.kind === "catalog-search" || result.kind === "exchange-rate") && <p>Free lookup. No wallet or payment required.</p>}
-                <p>{result.message}</p>
+                {result.kind === "clarify" ? <strong>{result.message}</strong> : <p>{result.message}</p>}
+                {!!result.alternatives?.length && <div className="quote-alternatives" aria-label="Free follow-up checks">
+                  {result.alternatives.map(({ label, task }) => <button className="outline-button" type="button" key={task}
+                    disabled={fieldsLocked || readingReceipt} onClick={() => chooseFollowup(task)}>{label}</button>)}
+                </div>}
                 {result.kind === "catalog-search" && <>
-                  {!!result.listings?.length && <ul className="catalog-search-results">{result.listings.map((listing, index) =>
-                    <li key={listing.endpoint + ":" + index}>
-                      <strong>{new URL(listing.endpoint).hostname}</strong> {listing.description}
-                      <p>{listing.amountAtomic} atomic units of {listing.asset} · {listing.priceEvidence === "live-challenge"
-                        ? "Unsigned 402 checked" : "Advertised terms"}</p>
-                    </li>)}</ul>}
-                  <a className="text-link" href={"/capabilities/x402-directory?" +
-                    new URLSearchParams({ network: result.network ?? network, q: result.query ?? "" })}>Open full supplier search</a>
+                  <CatalogResultActions network={result.network ?? requestNetwork} query={result.query ?? ""} total={result.offers ?? 0}
+                    shown={result.listings?.length ?? 0} preview />
+                  <CatalogFilter network={result.network ?? requestNetwork} query={result.query ?? ""} />
+                  <CatalogListings listings={result.listings ?? []} />
                 </>}
-                {result.kind === "unavailable" && <a className="text-link" href={"/capabilities/x402-directory?" +
-                  new URLSearchParams({ network })}>Browse suppliers on this network</a>}
+                {result.kind === "unavailable" && <Link className="text-link" href="/capabilities">Browse supported capabilities</Link>}
                 {result.kind === "catalog" && result.csv && <button className="outline-button" type="button" onClick={() => {
                   const url = URL.createObjectURL(new Blob([result.csv!], { type: "text/csv;charset=utf-8" }));
                   const link = document.createElement("a");
@@ -462,7 +603,9 @@ export function RequestForm({ heroCopy, checkoutReady, reservePaused, initialTas
                   link.click();
                   setTimeout(() => URL.revokeObjectURL(url), 1000);
                 }}>Download CSV</button>}
-                {result.quote && <button className="outline-button" type="button" onClick={pay} disabled={processing || readingReceipt}>
+                {result.quote && secondsLeft === 0 && !fieldsLocked
+                  ? <button type="button" className="outline-button" onClick={() => formRef.current?.requestSubmit()}>Refresh quote</button>
+                  : result.quote && <button className="outline-button" type="button" onClick={pay} disabled={processing || readingReceipt}>
                   {payment === "signing" ? "Review the payment in your wallet…" :
                     payment === "submitting" ? "Confirming payment…" :
                     payment === "unknown" ? "Retry the same payment" :
@@ -487,10 +630,37 @@ export function RequestForm({ heroCopy, checkoutReady, reservePaused, initialTas
                 }}>Edit transaction hash</button>}
               {paymentMessage && <p role="status">{paymentMessage}</p>}
             </div>
+            <nav className="request-tools" aria-label="Free Hedera tools">
+              <Link href="/capabilities/x402-directory#catalog-search-title">Search supplier listings</Link>
+              <Link href="/?capability=network-exchange-rate#request">Look up network rate</Link>
+            </nav>
+            <details className="receipt-import">
+              <summary>Open order receipt</summary>
+              <label htmlFor="order-receipt">Choose an order receipt from your checkout</label>
+              <input id="order-receipt" type="file" accept=".json,application/json" onChange={importReceipt} disabled={fieldsLocked || readingReceipt} />
+              <p role="status">{receiptMessage}</p>
+              {receiptCandidate && <div>
+                <button className="outline-button" type="button" disabled={fieldsLocked || readingReceipt} onClick={() => {
+                  if (busy.current || attempt.current) return;
+                  showOrder(receiptCandidate.access, receiptCandidate.order);
+                  setReceiptCandidate(null);
+                  setReceiptMessage("Order opened.");
+                }}>Switch to imported order</button>
+                <button className="outline-button" type="button" onClick={() => {
+                  setReceiptCandidate(null);
+                  setReceiptMessage("Current order kept.");
+                }}>Keep current order</button>
+              </div>}
+            </details>
           </div>
         </div>
       </section>
-      {access && <OrderReceipt access={access} order={order} />}
+      {access && <OrderReceipt access={access} order={order} check={receiptCheck} onRefresh={() => {
+        setReceiptCheck(previous => ({ ...previous, state: "checking" }));
+        setRefreshCount(count => count + 1);
+      }} onForget={savedOnDevice ? () => {
+        try { forgetCheckout(localStorage, access.orderId); setSavedOnDevice(false); } catch { /* Browser storage unavailable. */ }
+      } : undefined} />}
     </>
   );
 }

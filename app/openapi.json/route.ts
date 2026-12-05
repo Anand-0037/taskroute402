@@ -3,6 +3,7 @@ import { evmPreparation, exampleDeliveredOrder, exampleOrderAccess, exampleQuote
 import { publicOrigin } from "@/lib/site";
 
 const string = { type: "string" };
+const commitSha = { type: ["string", "null"], pattern: "^[a-f0-9]{40}$" };
 const timestamp = { ...string, format: "date-time" };
 const decimal = { ...string, pattern: "^\\d{1,6}(\\.\\d{1,8})?$" };
 const tinybars = { ...string, pattern: "^\\d+$", description: "Decimal tinybars. 100,000,000 tinybars equal 1 HBAR." };
@@ -35,17 +36,42 @@ const discoverySources = { type: "array", items: object({
 }) };
 const discoveryListings = { type: "array", items: object({
   endpoint: string, method: string, network: string, asset: string, amountAtomic: string, description: string,
-  scheme: string, payTo: string, operator: string, mimeType: string, reportedAt: timestamp,
+  scheme: string, payTo: string, operator: string, mimeType: string, reportedAt: timestamp, checkedAt: timestamp, priceSource: string,
+  sponsoredTransfer: { type: "boolean" }, maxTimeoutSeconds: { type: "integer" },
+  order: { oneOf: [
+    object({ capability: { const: "market-snapshot" }, pair: string }),
+    object({ capability: { const: "rhizo-chat" } }),
+  ] },
+  requestExample: object({ method: { ...string, enum: ["GET", "POST"] }, body: string }, ["method"]),
   priceEvidence: { ...string, enum: ["directory", "operator-manifest", "live-challenge"] },
   sources: { type: "array", items: object({ name: string, url: string, evidence: string }) },
 }, ["endpoint", "method", "network", "asset", "amountAtomic", "description", "priceEvidence", "sources"]) };
 const coverage = { sources: discoverySources, partial: { type: "boolean" }, observedAt: timestamp };
-const quoteProblem = (kind: "budget" | "unavailable" | "invalid") =>
-  object({ kind: { ...string, const: kind }, message: string });
+const freshnessNote = { ...string, description: "Pre-payment limits on verifying the age of the market price." };
+const quoteTerms = {
+  capability: string, capabilityId: string,
+  format: string, supplierMinimum: decimal, estimatedTotal: decimal, network, buyerCap: decimal, supplier: string,
+  supplierPrice: string, inputSharing: string, supplierPricingNote: string, freshnessNote,
+  work: object({ deliverable: string, steps: { type: "array", items: string } }),
+  procurement: object({
+    strategy: string, selected: { type: ["string", "null"] },
+    candidates: { type: "array", items: object({ provider: string, status: string,
+      costTinybars: tinybars, amount: tinybars, asset: string }, ["provider", "status"]) },
+  }),
+  estimate: object({ operatingCost: decimal, operatingCostConfigured: { type: "boolean" }, refundLoss: decimal, contribution: decimal }),
+};
+const quoteProblem = (kind: "budget" | "unavailable" | "invalid" | "clarify") =>
+  object({ kind: { ...string, const: kind }, message: string,
+    alternatives: { type: "array", items: object({ label: string, task: string }) },
+    ...quoteTerms }, ["kind", "message"]);
 const orderAccess = object({ orderId: { ...string, format: "uuid" }, status, accessToken: string });
 const order = object({
-  id: { ...string, format: "uuid" }, status, result: object({ kind: { ...string, enum: ["text", "svg", "image"] }, content: string }), failure: string, transaction: string,
+  id: { ...string, format: "uuid" }, status, capabilityId: string, result: object({ kind: { ...string, enum: ["text", "svg", "image"] }, content: string }), failure: string, transaction: string,
   supplierTransaction: string, refundTransaction: string, amountPaid: tinybars, amountRefunded: tinybars,
+  subcontractSteps: { type: "array", items: object({
+    position: { type: "integer", enum: [1, 2] }, budget: tinybars, status: string,
+    amount: { type: ["string", "null"] }, transaction: { type: ["string", "null"] },
+  }) },
 }, ["id", "status"]);
 
 const spec = {
@@ -68,9 +94,13 @@ const spec = {
             content: {
               "application/json": {
                 schema: object({ network, currency, networks: { type: "array", items: { ...string, enum: capabilityNetworks } }, quoteEndpoint: string, capabilities: {
-                  type: "array", items: object({ id: string, label: string, description: string, format: string, page: string, exampleTask: string, pairs: { type: "array", items: string }, requiresPayment: { type: "boolean" }, networks: { type: "array", items: { ...string, enum: capabilityNetworks } } }, ["id", "label", "description", "format", "page", "exampleTask", "requiresPayment", "networks"]),
+                  type: "array", items: object({ id: string, label: string, description: string, format: string, page: string, exampleTask: string, pairs: { type: "array", items: string }, requiresPayment: { type: "boolean" },
+                    availability: { ...string, enum: ["checkout_ready", "preview_only", "free_lookup"] },
+                    networks: { type: "array", items: { ...string, enum: capabilityNetworks } } }, ["id", "label", "description", "format", "page", "exampleTask", "requiresPayment", "availability", "networks"]),
                 } }),
-                example: capabilityResponse,
+                example: { ...capabilityResponse, capabilities: capabilityResponse.capabilities.map((entry) => ({
+                  ...entry, availability: entry.requiresPayment ? "preview_only" : "free_lookup",
+                })) },
               },
             },
           },
@@ -82,13 +112,35 @@ const spec = {
         operationId: "getReadiness",
         summary: "Check configuration, worker presence, seller reserve and catalog freshness",
         responses: { "200": reply("This check does not reserve funds or prepare a quote.", object({
-          version: { type: ["string", "null"] },
+          version: commitSha,
+          release: object({ webSha: commitSha, checkoutSha: commitSha, requiredWorkerProtocol: { type: "integer" },
+            checkoutWorkerProtocol: { type: ["integer", "null"] },
+            workerProtocols: { type: "array", items: { type: "integer" } },
+            acceptingWorkerShas: { type: "array", items: commitSha } }),
+          dependencies: object({
+            database: { enum: ["unconfigured", "reachable", "unreachable"] },
+            catalogStorage: { enum: ["not_checked", "readable", "unavailable"] },
+            worker: { enum: ["not_checked", "unverified", "ready", "stalled", "incompatible", "stale", "missing"] },
+            sellerReserve: { enum: ["not_checked", "sufficient", "insufficient", "unverified"] },
+            facilitator: { enum: ["not_checked", "ready", "unavailable", "invalid_fee_payer"] },
+          }),
+          workerHeartbeatAt: object({ testnet: { type: ["string", "null"], format: "date-time" },
+            mainnet: { type: "null" } }),
           databaseReady: { type: "boolean" },
           catalogFresh: object({ testnet: { type: "boolean" }, mainnet: { type: "boolean" } }),
+          catalogAvailability: object({
+            testnet: { ...string, enum: ["observed", "unknown"] }, mainnet: { ...string, enum: ["observed", "unknown"] },
+          }),
+          workerLive: object({ testnet: { type: "boolean" }, mainnet: { type: "boolean", const: false } }),
+          workerQueueProgressAt: object({
+            testnet: { type: ["string", "null"], format: "date-time" }, mainnet: { type: "null" },
+          }),
           workerReady: object({ testnet: { type: "boolean" }, mainnet: { type: "boolean", const: false } }),
           checkoutAvailable: object({ testnet: { type: "boolean" }, mainnet: { type: "boolean", const: false } }),
-          testnetCheckoutBlocker: { enum: ["configuration", "worker", "reserve", "reserve_unverified", null] },
-        })) },
+          rhizoCheckoutAvailable: object({ testnet: { type: "boolean" }, mainnet: { type: "boolean", const: false } }),
+          testnetCheckoutBlocker: { enum: ["configuration", "worker", "reserve", "reserve_unverified", "facilitator", null] },
+        }, ["version", "release", "databaseReady", "catalogFresh", "catalogAvailability", "workerLive",
+          "workerQueueProgressAt", "workerReady", "checkoutAvailable", "rhizoCheckoutAvailable", "testnetCheckoutBlocker"])) },
       },
     },
     "/api/catalog": {
@@ -98,12 +150,14 @@ const spec = {
         parameters: [
           { in: "query", name: "network", schema: { ...string, enum: capabilityNetworks, default: paymentNetwork } },
           { in: "query", name: "q", schema: { ...string, maxLength: 120 } },
+          { in: "query", name: "format", schema: { ...string, enum: ["json", "csv"], default: "json" } },
         ],
         responses: {
-          "200": reply("Free search across connected x402 sources. Price evidence describes the strongest observed claim.", object({
-            network: string, query: string, ...coverage, paymentRequired: { type: "boolean", const: false },
-            listings: discoveryListings,
-          })),
+          "200": { description: "Matching listings on the selected network. CSV downloads preserve the current filters.", content: {
+            ...json(object({ network: string, query: string, ...coverage, paymentRequired: { type: "boolean", const: false },
+              listings: discoveryListings })),
+            "text/csv": { schema: string },
+          } },
           "400": reply("Invalid filters", object({ message: string })),
           "503": reply("Catalog unavailable", object({ message: string })),
         },
@@ -112,16 +166,16 @@ const spec = {
     "/api/quote": {
       post: {
         operationId: "requestQuote",
-        summary: "Request a market snapshot quote, a catalog export, or a network exchange rate",
+        summary: "Describe a task to get a clarification, a free lookup, or a price for supported work",
         requestBody: {
           required: true,
           content: {
             "application/json": {
               schema: object({
-                task: { ...string, minLength: 8, maxLength: 1500 },
+                task: { ...string, minLength: 2, maxLength: 1500 },
                 network: { ...string, enum: capabilityNetworks, default: paymentNetwork },
-                maxPrice: { ...decimal, description: "Positive decimal budget in HBAR, required for market snapshots." },
-                deadline: { ...string, enum: ["asap", "hour", "today", "tomorrow"], description: "Required for market snapshots. 15 minutes, 1 hour, 8 hours or 24 hours." },
+                maxPrice: { ...decimal, description: "Positive decimal budget in HBAR. Omit it for a non-payable estimate or free lookup." },
+                deadline: { ...string, enum: ["asap", "hour", "today", "tomorrow"], description: "Required for payable quotes. 15 minutes, 1 hour, 8 hours or 24 hours." },
               }, ["task"]),
               example: quoteInput,
             },
@@ -130,16 +184,9 @@ const spec = {
         responses: {
           "200": reply("Check kind. A matched response is purchasable only when it includes quote.", { oneOf: [
             object({
-              kind: { ...string, const: "matched" }, message: string, capability: string,
-              format: string, supplierMinimum: decimal, network, quote, inputSharing: string,
-              work: object({ deliverable: string, steps: { type: "array", items: string } }),
-              procurement: object({
-                strategy: string, selected: { type: ["string", "null"] },
-                candidates: { type: "array", items: object({ provider: string, status: string,
-                  costTinybars: tinybars, amount: tinybars, asset: string }, ["provider", "status"]) },
-              }),
-              estimate: object({ operatingCost: decimal, operatingCostConfigured: { type: "boolean" }, refundLoss: decimal, contribution: decimal }),
-            }, ["kind", "message", "capability", "format", "supplierMinimum", "network"]),
+              kind: { ...string, const: "matched" }, message: string,
+              ...quoteTerms, quote,
+            }, ["kind", "message", "capability", "capabilityId", "format", "supplierMinimum", "network"]),
             object({ kind: { ...string, const: "catalog" }, message: string, csv: string,
               offers: { type: "integer", minimum: 0 }, network: { ...string, enum: capabilityNetworks }, ...coverage }),
             object({ kind: { ...string, const: "catalog-search" }, message: string, query: string,
@@ -148,6 +195,7 @@ const spec = {
             object({ kind: { ...string, const: "exchange-rate" }, message: string,
               network: { ...string, enum: capabilityNetworks }, usdPerHbar: decimal, expiresAt: { ...string, format: "date-time" },
               source: { ...string, format: "uri" } }),
+            quoteProblem("clarify"),
             quoteProblem("budget"),
             quoteProblem("unavailable"),
           ] }, exampleQuote),
@@ -188,6 +236,19 @@ const spec = {
     },
     "/api/checkout/{id}/evm": {
       parameters: id("Quote ID"),
+      get: {
+        operationId: "previewMetaMaskPayment",
+        summary: "Read the testnet recipient and value to estimate the fee before preparation",
+        responses: {
+          "200": reply("Payment terms without a treasury reservation", object({
+            to: { ...string, pattern: "^0x[0-9a-fA-F]{40}$" },
+            value: { ...string, pattern: "^0x[0-9a-f]+$", description: "Transaction value in wei, encoded as hex." },
+          })),
+          "404": reply("Quote not found"),
+          "410": reply("Quote is no longer payable"),
+          "503": reply("Fulfillment or payment terms unavailable"),
+        },
+      },
       post: {
         operationId: "checkoutMetaMask",
         summary: "Prepare or confirm a Hedera testnet EVM payment",

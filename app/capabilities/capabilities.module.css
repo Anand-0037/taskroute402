@@ -1,0 +1,27 @@
+/* Generated using AppDeploy UI skill */
+.shell { width: min(1180px, calc(100% - 48px)); margin-inline: auto; }
+.masthead { background: var(--lavender); border-bottom: 1px solid var(--line); padding-block: 16px 38px; }
+.masthead a { display: inline-flex; align-items: center; min-height: 44px; }
+.masthead h1 { margin-top: 12px; font-size: clamp(2.3rem, 6vw, 4.4rem); line-height: 1.06; letter-spacing: -.065em; }
+.masthead p { max-width: 55ch; margin-top: 12px; color: var(--muted); font-size: 1.08rem; }
+.cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; padding-top: 32px; }
+.card { min-width: 0; display: flex; flex-direction: column; padding: clamp(16px, 2vw, 25px); background: var(--surface); border: 1px solid var(--line); border-radius: 12px; overflow-wrap: anywhere; }
+.card h2 { margin-block: 10px 8px; font-size: 1.35rem; line-height: 1.25; letter-spacing: -.045em; color: var(--purple); }
+.card h2 a:hover, .detailsLink:hover { text-decoration: underline; text-underline-offset: .2em; }
+.card > p:not(.access) { color: var(--muted); }
+.access { align-self: flex-start; padding: 3px 8px; border-radius: 5px; background: var(--lavender); color: var(--purple); font-size: .79rem; font-weight: 850; }
+.access[data-free="true"] { background: #e9f6d1; color: #304512; }
+.card dl { display: grid; grid-template-columns: 2fr 1fr; gap: 12px; margin-block: 16px 10px; padding-block: 10px; border-block: 1px solid var(--line); }
+.card dt, .example span { color: var(--muted); font-size: .76rem; font-weight: 800; }
+.card dd { margin: 2px 0 0; font-size: .88rem; font-weight: 750; }
+.inputs { margin-bottom: 14px; font-size: .91rem; }
+.example { margin-top: auto; padding: 10px 12px; border-radius: 6px; background: var(--canvas); }
+.example p { margin-top: 2px; line-height: 1.45; font-size: .9rem; font-weight: 750; }
+.detailsLink { display: inline-flex; align-items: center; gap: 6px; align-self: flex-start; min-height: 44px; margin-top: 7px; color: var(--purple); font-size: .91rem; font-weight: 850; }
+.docs { margin-block: 20px 48px; }
+.docs a { display: inline-flex; align-items: center; min-height: 44px; }
+@media (max-width: 900px) { .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 580px) {
+  .shell { width: calc(100% - 32px); }
+  .cards { grid-template-columns: minmax(0, 1fr); padding-top: 18px; }
+}

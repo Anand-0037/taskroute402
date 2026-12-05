@@ -1,0 +1,56 @@
+.filter {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 0.65rem 0.9rem;
+}
+.filter label {
+  display: grid;
+  gap: 0.3rem;
+  min-width: 0;
+}
+.filter input, .filter select {
+  background: var(--surface, white);
+  border: 1px solid #d8cee6;
+  border-radius: 0.5rem;
+  color: inherit;
+  font: inherit;
+  padding: 0.5rem 0.6rem;
+  width: 100%;
+}
+.filter .hint { grid-column: 1 / -1; margin: 0; color: var(--muted); }
+.list {
+  display: grid;
+  gap: 0.7rem;
+  list-style: none;
+  padding: 0;
+}
+.list > li {
+  min-width: 0;
+  border: 1px solid #ded4eb;
+  border-radius: 0.7rem;
+  background: var(--surface, white);
+  padding: 0.8rem 0.95rem;
+}
+.list a { overflow-wrap: anywhere; }
+.list p { margin: 0.35rem 0; }
+.list details { margin-top: 0.45rem; }
+.list summary { cursor: pointer; font-size: 0.9rem; }
+.operator { display: block; font-weight: 700; }
+.evidence { color: var(--muted); font-size: 0.86rem; }
+.summary { display: flex; gap: 0.25rem 0.75rem; flex-wrap: wrap; }
+.example { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.8rem; }
+
+@media (max-width: 650px) {
+  .filter { grid-template-columns: minmax(0, 1fr); }
+  .filter button { justify-self: start; }
+}
+
+.actions {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.1rem;
+  margin: 0.9rem 0;
+}
+.actions [role="status"] { margin-inline-end: auto; }

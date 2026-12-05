@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { PrivateKey, Transaction } from "@x402/hedera";
 import { Pool } from "pg";
 import { GET as readOrder } from "../app/api/orders/[id]/route";
-import { accessToken, claimPayment, findOrder, issueQuote } from "../server/orders";
+import { accessToken, claimBuyerReconciliation, claimPayment, findOrder, issueQuote, reconcileNativePayment, redactExpiredChatQuotes } from "../server/orders";
 import { runSupplierWorkerOnce } from "../server/worker";
 import { supplierPayTo, supplierTransactionKey } from "../server/worker-supplier";
 
@@ -29,6 +29,9 @@ test("worker completes a settled order after checkout disconnects, with one sign
   const offer = await issueQuote(quote);
   const wrongAmountTransaction = feePayer + "-1796400000-000000002";
   const buyerTransaction = feePayer + "-1796400000-000000001";
+  const failedTransaction = feePayer + "-1796400000-000000003";
+  let rejectedOrderId: string | undefined;
+  let exactUnderpaidOrderId: string | undefined;
   await claimPayment(offer.id, buyer, buyerTransaction, "fixture-buyer-signed-payment");
   assert.equal((await findOrder(offer.id))?.status, "settling");
   const oracle = "https://oracle7-production.up.railway.app/quote/ETH-USD";
@@ -52,7 +55,16 @@ test("worker completes a settled order after checkout disconnects, with one sign
     }
     if (url === mirror + wrongAmountTransaction) {
       wrongAmountReads++;
-      return mirrorResult(wrongAmountTransaction, buyer, seller, 1999999);
+      return exactUnderpaidOrderId
+        ? mirrorResult(wrongAmountTransaction, buyer, seller, 2000000, exactUnderpaidOrderId)
+        : mirrorResult(wrongAmountTransaction, buyer, seller, 1999999);
+    }
+    if (url === mirror + failedTransaction) {
+      return Response.json({ transactions: [{ transaction_id: failedTransaction, name: "CRYPTOTRANSFER",
+        result: "INSUFFICIENT_ACCOUNT_BALANCE", nonce: 0, scheduled: false,
+        memo_base64: Buffer.from("taskroute:" + rejectedOrderId).toString("base64"),
+        token_transfers: [], nft_transfers: [], transfers: [],
+      }] });
     }
     if (supplierTransaction && url === mirror + supplierTransaction) {
       return mirrorResult(supplierTransaction, seller, supplierPayTo, 1000000);
@@ -74,6 +86,31 @@ test("worker completes a settled order after checkout disconnects, with one sign
   });
 
   try {
+    const expired = new Date(Date.now() - 60_000);
+    const chat = { ...quote, task: "Ask Rhizo: test retention", pair: "RHIZO-CHAT",
+      supplierProvider: "rhizo" as const, supplierRequestHash: "retention-fixture" };
+    const unclaimed = await issueQuote({ ...chat, expiresAt: expired });
+    const active = await issueQuote(chat);
+    const prepared = await issueQuote({ ...chat, expiresAt: expired });
+    const deadlinePassed = await issueQuote({ ...chat, expiresAt: expired, deadlineAt: expired });
+    const claimed = await issueQuote(chat);
+    await claimPayment(claimed.id, buyer, feePayer + "-1796400000-000000009", "fixture-chat-retention");
+    await database.query("UPDATE " + schema + ".taskroute_orders SET treasury_method='evm' WHERE id=ANY($1::uuid[])",
+      [[prepared.id, deadlinePassed.id]]);
+    await database.query("UPDATE " + schema + ".taskroute_orders SET expires_at=$2 WHERE id=$1", [claimed.id, expired]);
+    assert.equal(await redactExpiredChatQuotes(seller), 2);
+    for (const order of [unclaimed, deadlinePassed]) {
+      const redacted = await findOrder(order.id);
+      assert.equal(redacted?.task, "");
+      assert.equal(redacted?.supplier_request_hash, null);
+    }
+    for (const order of [active, prepared, claimed]) {
+      assert.equal((await findOrder(order.id))?.task, chat.task);
+    }
+    assert.equal(await redactExpiredChatQuotes(seller), 0);
+    // Keep the separate retention fixture out of the payment recovery fixture below.
+    await database.query("UPDATE " + schema + ".taskroute_orders SET buyer_payment_resolution='operator_review' WHERE id=$1", [claimed.id]);
+
     const wallet = { account: seller, key: PrivateKey.generateED25519() };
     const performed = await Promise.all([runSupplierWorkerOnce(wallet), runSupplierWorkerOnce(wallet)]);
     assert.equal(performed.filter(Boolean).length, 1, "A worker must recover and execute a buyerless settling order");
@@ -99,6 +136,29 @@ test("worker completes a settled order after checkout disconnects, with one sign
     assert.equal(wrongAmountReads, 1, "Back off before rechecking an unverified payment");
     assert.equal((await findOrder(underpaid.id))?.status, "settling");
     assert.equal(signedSupplierRequests, 1, "An underpayment cannot authorize supplier spending");
+
+    await database.query("UPDATE " + schema + ".taskroute_orders SET payment_claimed_at=now()-interval '6 minutes', " +
+      "payment_checked_at=now()-interval '31 seconds' WHERE id=$1", [underpaid.id]);
+    assert.equal(await runSupplierWorkerOnce(wallet), false);
+    const operatorReview = (await findOrder(underpaid.id))!;
+    assert.equal(operatorReview.status, "needs_review");
+    assert.equal(operatorReview.buyer_payment_resolution, "operator_review");
+    assert.equal(operatorReview.settlement_verified, false);
+    assert.equal(await claimBuyerReconciliation(seller), null);
+    exactUnderpaidOrderId = underpaid.id;
+    assert.equal((await reconcileNativePayment(operatorReview)).buyer_payment_resolution, "operator_review");
+    assert.equal((await reconcileNativePayment(operatorReview, true)).status, "paid");
+
+    const rejected = await issueQuote(quote);
+    rejectedOrderId = rejected.id;
+    await claimPayment(rejected.id, buyer, failedTransaction, "fixture-rejected-order");
+    const pending = (await findOrder(rejected.id))!;
+    const finished = await reconcileNativePayment(pending);
+    assert.equal(finished.status, "needs_review");
+    assert.equal(finished.buyer_payment_resolution, "failed");
+    assert.equal(finished.settlement_verified, false);
+    assert.equal(await claimBuyerReconciliation(seller), null);
+    assert.equal(signedSupplierRequests, 1);
   } finally {
     await database.query("DROP SCHEMA " + schema + " CASCADE");
     await database.end();

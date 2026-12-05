@@ -1,6 +1,8 @@
+import { isTextDraft, passageTask } from "../lib/text-task";
 import { createHash } from "node:crypto";
 import type { PaymentRequired } from "@x402/core/types";
 import { decodeX402Header, supplierAsset, supplierNetwork } from "./worker-supplier";
+import { rhizoQuoteTimeoutMs } from "./worker-timing";
 
 const endpoint = "https://api.rhizo.reza.dev/v1/chat/completions";
 const model = "nvidia/nemotron-3-super-120b";
@@ -10,6 +12,7 @@ export const rhizoSpendCap = 8_000_000n;
 export const rhizoProbe = "Write a short welcome for a community meetup.";
 
 export function rhizoPrompt(task: string) {
+  if (isTextDraft(task) || passageTask(task)?.hasSource) return task.trim();
   const prompt = /^\s*(?:ask rhizo|rhizo chat)\s*:\s*([\s\S]+)$/i.exec(task)?.[1].trim();
   return prompt && prompt.length <= 1000 ? prompt : null;
 }
@@ -27,7 +30,7 @@ export async function readRhizoQuote(prompt: string, cap = rhizoSpendCap) {
   const request = { method: "POST" as const, body: rhizoRequest(prompt) };
   const beforeRequest = Date.now();
   const reply = await fetch(endpoint, { ...request, headers: { Accept: "application/json", "Content-Type": "application/json" },
-    signal: AbortSignal.timeout(8000), redirect: "error", cache: "no-store" });
+    signal: AbortSignal.timeout(rhizoQuoteTimeoutMs), redirect: "error", cache: "no-store" });
   const header = reply.headers.get("payment-required");
   await reply.body?.cancel();
   if (reply.status !== 402 || !header) throw Error("Rhizo did not return an unsigned x402 challenge.");

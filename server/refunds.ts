@@ -1,4 +1,6 @@
 import { maximumRefundFee } from "./treasury";
+import { refundRequestTimeoutMs, refundMirrorTimeoutMs, refundRetryBackoffMs } from "./worker-timing";
+import { storeFailedRefund, type FailedRefundEvidence } from "./refund-failures";
 import { Client, Hbar, TransactionId, TransferTransaction, type PrivateKey } from "@x402/hedera";
 import {
   beginRefundAttempt,
@@ -6,6 +8,7 @@ import {
   claimRefundRecovery,
   claimSupplierReconciliationForRefund,
   finishRefundAttempt,
+  findOrder,
   flagExhaustedSupplierProbes,
   holdRefundAttempt,
   recordReconciledSupplierDebit,
@@ -27,7 +30,10 @@ type Wallet = { account: string; key: PrivateKey };
 type RefundOrder = NonNullable<Awaited<ReturnType<typeof claimRefundOrder>>>;
 type RefundReceipt =
   | { status: "confirmed"; fee: string }
-  | { status: "unseen" | "failed" | "mismatch" };
+  | ({ status: "failed" } & FailedRefundEvidence)
+  | { status: "unseen" | "mismatch" };
+
+const replaceableRefundFailures = new Set(["INSUFFICIENT_ACCOUNT_BALANCE", "INSUFFICIENT_PAYER_BALANCE", "TRANSACTION_EXPIRED"]);
 
 export function refundReceipt(
   payload: unknown,
@@ -44,24 +50,32 @@ export function refundReceipt(
   const rows = (payload as { transactions?: unknown }).transactions;
   if (!Array.isArray(rows)) return { status: "unseen" };
 
-  let matchedStatus: RefundReceipt = { status: "unseen" };
-  for (const value of rows) {
-    if (typeof value !== "object" || value === null) continue;
+  const matching = rows.filter((value): value is Record<string, unknown> => {
+    if (!value || typeof value !== "object") return false;
     const row = value as Record<string, unknown>;
-    if (row.scheduled === true || Number(row.nonce ?? 0) !== 0 || typeof row.transaction_id !== "string" ||
-      supplierTransactionKey(row.transaction_id) !== transaction) continue;
-    if (row.result !== "SUCCESS") {
-      if (matchedStatus.status === "unseen") matchedStatus = { status: "failed" };
-      continue;
-    }
-    const fee = mirrorTransferAmount(row.charged_tx_fee);
-    if (row.name === "CRYPTOTRANSFER" && fee !== null && fee >= 0n && Array.isArray(row.transfers) &&
-      mirrorAccountNet(row.transfers, seller) === -expected - fee && mirrorAccountNet(row.transfers, buyer) === expected) {
-      return { status: "confirmed", fee: fee.toString() };
-    }
-    matchedStatus = { status: "mismatch" };
+    return row.scheduled !== true && (row.nonce === undefined || row.nonce === 0) &&
+      typeof row.transaction_id === "string" && supplierTransactionKey(row.transaction_id) === transaction;
+  });
+  const primary = matching.filter(row => row.result !== "DUPLICATE_TRANSACTION");
+  if (!primary.length) return { status: "unseen" };
+  if (primary.length !== 1) return { status: "mismatch" };
+  const [row] = primary;
+  const fee = mirrorTransferAmount(row.charged_tx_fee);
+  if (row.name !== "CRYPTOTRANSFER" || fee === null || fee < 0n || !Array.isArray(row.transfers)) {
+    return { status: "mismatch" };
   }
-  return matchedStatus;
+  const sellerNet = mirrorAccountNet(row.transfers, seller);
+  const buyerNet = mirrorAccountNet(row.transfers, buyer);
+  if (row.result === "SUCCESS" && sellerNet === -expected - fee && buyerNet === expected) {
+    return { status: "confirmed", fee: fee.toString() };
+  }
+  if (matching.length !== 1 || row.scheduled !== false || row.nonce !== 0 ||
+      typeof row.result !== "string" || !replaceableRefundFailures.has(row.result) ||
+      typeof row.consensus_timestamp !== "string" || !/^\d{9,12}\.\d{9}$/.test(row.consensus_timestamp) ||
+      !Array.isArray(row.token_transfers) || row.token_transfers.length !== 0 ||
+      !Array.isArray(row.nft_transfers) || row.nft_transfers.length !== 0 ||
+      sellerNet !== -fee || buyerNet !== 0n) return { status: "mismatch" };
+  return { status: "failed", fee: fee.toString(), consensusTimestamp: row.consensus_timestamp, failureCode: row.result };
 }
 
 export function supplierTransferFailed(payload: unknown, transaction: string, seller: string, recipient: string): boolean {
@@ -88,7 +102,7 @@ async function readTestnetRecord(transaction: string): Promise<unknown> {
     const response = await fetch(mirrorEndpoint + key, {
       cache: "no-store",
       redirect: "error",
-      signal: AbortSignal.timeout(4500),
+      signal: AbortSignal.timeout(refundMirrorTimeoutMs),
     });
     return response.ok ? await response.json() : null;
   } catch {
@@ -108,48 +122,85 @@ async function reconcileRefund(order: RefundOrder, seller: string, transaction: 
   const receipt = refundReceipt(record, transaction, seller, order.buyer_account, order.amount);
   if (receipt.status === "confirmed") {
     await finishRefundAttempt(order.id, seller, transaction, receipt.fee);
+  } else if (receipt.status === "failed") {
+    await storeFailedRefund(order.id, seller, transaction, receipt);
   } else if (receipt.status !== "unseen" || observationExpired(transaction)) {
-    await holdRefundAttempt(order.id, seller, transaction, receipt.status === "failed"
-      ? "The recorded testnet refund transaction failed. Review the transaction before any further action."
-      : "The exact testnet refund is not confirmed. The original transaction ID is retained for reconciliation.");
+    await holdRefundAttempt(order.id, seller, transaction,
+      "The exact testnet refund is not confirmed. The original transaction ID is retained for reconciliation.");
   }
 }
 
-async function signAndSendRefund(order: RefundOrder, wallet: Wallet) {
+type Replacement = { transaction: string; failure: FailedRefundEvidence };
+
+async function inspectRefund(orderId: string, seller: string) {
+  const order = await findOrder(orderId);
+  if (!order?.refund_tx || !order.buyer_account || order.pay_to !== seller || !order.settlement_verified ||
+      order.refund_amount !== "0" || !["needs_review", "refund_pending"].includes(order.status)) {
+    throw Error("No unresolved refund was found for this seller and order.");
+  }
+  const candidate = { id: order.id, buyer_account: order.buyer_account, amount: order.amount, refund_tx: order.refund_tx };
+  const receipt = refundReceipt(await readTestnetRecord(order.refund_tx), order.refund_tx, seller, order.buyer_account, order.amount);
+  return { candidate, receipt };
+}
+
+export async function inspectRefundEvidence(orderId: string, seller: string) {
+  const { candidate, receipt } = await inspectRefund(orderId, seller);
+  return { orderId, transaction: candidate.refund_tx, observation: receipt };
+}
+
+export async function replaceFailedRefund(orderId: string, wallet: Wallet) {
+  const { candidate, receipt } = await inspectRefund(orderId, wallet.account);
+  if (receipt.status !== "failed") throw Error("Replacement requires an exact indexed failure with no principal transfer.");
+  const transaction = await signAndSendRefund(candidate, wallet, { transaction: candidate.refund_tx, failure: receipt });
+  if (!transaction) throw Error("No replacement was recorded. Check the prior failure, existing replacement and fee cap.");
+  return { orderId, transaction };
+}
+
+async function signAndSendRefund(order: RefundOrder, wallet: Wallet, replacement?: Replacement, progress = () => {}) {
   const buyer = order.buyer_account;
   const amount = mirrorTransferAmount(order.amount);
   if (!accountPattern.test(buyer) || buyer === wallet.account || amount === null || amount <= 0n) {
-    await holdRefundAttempt(order.id, wallet.account, null, "The refund recipient or amount is invalid.");
-    return;
+    if (!replacement) await holdRefundAttempt(order.id, wallet.account, null, "The refund recipient or amount is invalid.");
+    return null;
   }
 
-  const client = Client.forTestnet().setRequestTimeout(12000).setMaxAttempts(1);
+  const client = Client.forTestnet().setRequestTimeout(refundRequestTimeoutMs).setGrpcDeadline(refundRequestTimeoutMs - refundRetryBackoffMs)
+    .setMinBackoff(refundRetryBackoffMs).setMaxBackoff(refundRetryBackoffMs).setMaxAttempts(1).setMirrorNetwork([]);
   let transaction: string | null = null;
   try {
+    const transactionId = TransactionId.generate(wallet.account);
+    const id = supplierTransactionKey(transactionId.toString());
+    if (!id) throw new Error("Could not read the refund transaction ID");
+    let feeCap = maximumRefundFee;
+    if (replacement) {
+      const approval = await storeFailedRefund(order.id, wallet.account, replacement.transaction, replacement.failure, id);
+      if (!approval) return null;
+      feeCap = approval.availableFee;
+      transaction = id;
+    }
+
     const refund = new TransferTransaction()
-      .setTransactionId(TransactionId.generate(wallet.account))
+      .setTransactionId(transactionId)
       .setTransactionValidDuration(refundTransactionDuration)
       .setRegenerateTransactionId(false)
-      .setMaxTransactionFee(Hbar.fromTinybars(maximumRefundFee.toString()))
+      .setMaxTransactionFee(Hbar.fromTinybars(feeCap.toString()))
       .addHbarTransfer(wallet.account, Hbar.fromTinybars((-amount).toString()))
       .addHbarTransfer(buyer, Hbar.fromTinybars(amount.toString()))
       .freezeWith(client);
     const signed = await refund.sign(wallet.key);
-    const id = supplierTransactionKey(signed.transactionId?.toString() ?? "");
-    if (!id) throw new Error("Could not read the signed refund transaction ID");
-    if (!await beginRefundAttempt(order.id, wallet.account, buyer, amount.toString(), id)) return;
-    transaction = id;
-
-    try {
-      const result = await signed.execute(client);
-      if (supplierTransactionKey(result.transactionId.toString()) === transaction) {
-        await result.getReceipt(client);
-      }
-    } catch {
-      // Submission may have completed before an error reached this process.
+    if (supplierTransactionKey(signed.transactionId?.toString() ?? "") !== id) {
+      throw Error("The signed refund transaction ID changed.");
     }
+    if (!replacement) {
+      if (!await beginRefundAttempt(order.id, wallet.account, buyer, amount.toString(), id)) return null;
+      transaction = id;
+    }
+
+    progress();
+    // Broadcast at most once. Mirror evidence, rather than the SDK submission result, confirms settlement.
+    await signed.execute(client);
   } catch {
-    if (!transaction) {
+    if (!transaction && !replacement) {
       await holdRefundAttempt(order.id, wallet.account, null, "Could not prepare the testnet refund before submission.");
     }
   } finally {
@@ -157,26 +208,40 @@ async function signAndSendRefund(order: RefundOrder, wallet: Wallet) {
   }
 
   if (transaction) await reconcileRefund(order, wallet.account, transaction);
+  return transaction;
 }
 
-export async function runRefundWorkerOnce(wallet: Wallet): Promise<boolean> {
-  const recovery = await claimRefundRecovery(wallet.account);
-  if (recovery?.refund_tx) {
-    await reconcileRefund(recovery, wallet.account, recovery.refund_tx);
+const refundLanes: ((wallet: Wallet, progress: () => void) => Promise<boolean>)[] = [
+  async (wallet: Wallet) => {
+    const order = await claimRefundRecovery(wallet.account);
+    if (!order?.refund_tx) return false;
+    await reconcileRefund(order, wallet.account, order.refund_tx);
     return true;
-  }
-
-  const eligible = await claimRefundOrder(wallet.account);
-  if (eligible) {
-    await signAndSendRefund(eligible, wallet);
+  },
+  async (wallet, progress) => {
+    const order = await claimRefundOrder(wallet.account);
+    if (!order) return false;
+    await signAndSendRefund(order, wallet, undefined, progress);
     return true;
-  }
+  },
+  async (wallet: Wallet) => {
+    await flagExhaustedSupplierProbes(wallet.account);
+    const order = await claimSupplierReconciliationForRefund(wallet.account);
+    if (!order) return false;
+    await reconcileSupplierReview(wallet.account, order);
+    return true;
+  },
+];
+let nextRefundLane = 0;
 
-  await flagExhaustedSupplierProbes(wallet.account);
-  const unresolved = await claimSupplierReconciliationForRefund(wallet.account);
-  if (!unresolved) return false;
-  await reconcileSupplierReview(wallet.account, unresolved);
-  return true;
+export async function runRefundWorkerOnce(wallet: Wallet, progress = () => {}): Promise<boolean> {
+  for (let checked = 0; checked < refundLanes.length; checked++) {
+    const process = refundLanes[nextRefundLane];
+    nextRefundLane = (nextRefundLane + 1) % refundLanes.length;
+    if (await process(wallet, progress)) return true;
+    progress();
+  }
+  return false;
 }
 
 export async function reconcileSupplierReview(seller: string, unresolved: UnreconciledSupplier) {

@@ -107,6 +107,8 @@ test("searches the selected directory while excluding mismatched networks and un
   assert.equal(response.status, 200);
   const data = await response.json();
   assert.equal(data.paymentRequired, false);
+  assert.equal(data.listings[0].method, "");
+  assert.equal(data.listings[0].requestExample, undefined);
   assert.deepEqual(data.listings.map(({ endpoint, network, amountAtomic }: Record<string, string>) =>
     ({ endpoint, network, amountAtomic })),
   [{ endpoint: "https://example.org/feed", network: "hedera:mainnet", amountAtomic: "200" }]);
@@ -146,10 +148,14 @@ test("combines source evidence, skips mismatched offers, and confirms a live quo
   assert.equal(search.partial, true);
   assert.equal(search.listings[0].amountAtomic, "7");
   assert.equal(search.listings[0].priceEvidence, "live-challenge");
+  assert.equal(search.listings[0].requestExample.method, "POST");
+  assert.equal(JSON.parse(search.listings[0].requestExample.body).model, "nvidia/nemotron-3-super-120b");
   assert.deepEqual(search.listings[0].sources.map((source: { name: string }) => source.name), ["Blocky402", "Rhizo chat quote"]);
   const spread = await (await quoteRequest({ task: "Find x402 volatility services", network: "hedera:testnet" })).json();
   assert.equal(spread.offers, 1);
   assert.equal(spread.listings[0].priceEvidence, "operator-manifest");
+  assert.equal(spread.listings[0].method, "GET");
+  assert.deepEqual(spread.listings[0].requestExample, { method: "GET" });
 });
 
 test("scopes a domain search to its hosts and the selected Hedera network without probing it", async context => {
@@ -182,6 +188,19 @@ test("scopes a domain search to its hosts and the selected Hedera network withou
   assert.equal(api.paymentRequired, false);
   assert.equal(api.listings.length, 1);
   assert.equal(fetcher.mock.calls.some(call => new URL(String(call.arguments[0])).hostname.endsWith("0xpay.fun")), false);
+});
+
+test("general web research is explicit and does not ask for payment or supplier fetches", async context => {
+  const fetcher = context.mock.method(globalThis, "fetch", async () => { throw Error("Unexpected request"); });
+  for (const network of ["hedera:testnet", "hedera:mainnet"]) {
+    const response = await quoteRequest({ task: "Search the web for 0xpay.fun using x402", network });
+    const result = await response.json();
+    assert.match(result.message, /General web search is unavailable/);
+    assert.equal(result.quote, undefined);
+  }
+  const unsupported = await (await quoteRequest({ task: "Create an animated commercial for my company" })).json();
+  assert.equal(unsupported.kind, "unavailable");
+  assert.equal(fetcher.mock.callCount(), 0);
 });
 
 test("stops repeated catalog pages and preserves earlier findings", async context => {

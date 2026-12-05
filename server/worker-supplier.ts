@@ -12,13 +12,20 @@ const approvedFeePayer = "0.0.7162784";
 
 export type MarketPair = (typeof marketPairs)[number];
 
+export function requestedMarketPairs(task: string): MarketPair[] {
+  return marketPairs.filter((_, index) => index === 0
+    ? /\bhbar\b|\bhedera(?:\s*[/-]\s*usd|\s+(?:market )?price)\b/i.test(task)
+    : marketAssets[index].matches.test(task));
+}
+
 export function pickMarketPair(task: string): MarketPair | null {
-  if (!/\b(price|pricing|quote|market|volatility|snapshot)\b/i.test(task)) return null;
+  const explicitUsdPair = /^[a-z]+\s*[/-]\s*usd[.!?]?$/i.test(task.trim());
+  if (!explicitUsdPair && !/\b(price|pricing|quote|market|volatility|snapshot)\b/i.test(task)) return null;
   // This route delivers one current, informational USD snapshot with no configurable venue.
   if (/\b(histor(?:y|ical)|yesterday|ago|today's open|open price|closing price|last (?:week|month|year)|from (?!coinbase\b)[\w-]+|kraken|binance|bitstamp|coingecko|coinmarketcap)\b/i.test(task) ||
       /\b(?:19|20)\d{2}\b|\b(?:EUR|GBP|INR|JPY|AUD|CAD|USDT)\b/i.test(task)) return null;
   if (/\b(?:news|headlines?|sentiment|forecasts?|predictions?|videos?|captions?|voiceovers?|slides?|decks?)\b/i.test(task)) return null;
-  const matches = marketPairs.filter((_, index) => marketAssets[index].matches.test(task));
+  const matches = requestedMarketPairs(task);
   return matches.length === 1 ? matches[0] : null;
 }
 
@@ -92,7 +99,10 @@ export async function getSupplierQuote(pair: string, maximumAmount = supplierPri
   };
 }
 
-export function marketResult(pair: MarketPair, input: unknown, name = supplierName): string {
+export const marketFreshnessWindowMs = 120_000;
+
+export function marketResult(pair: MarketPair, input: unknown, name = supplierName,
+  earliestObservation = Date.now() - marketFreshnessWindowMs): string {
   if (typeof input !== "object" || input === null) throw new Error("Supplier returned no market snapshot");
   const data = input as Record<string, unknown>;
   const price = data.price;
@@ -113,7 +123,11 @@ export function marketResult(pair: MarketPair, input: unknown, name = supplierNa
   const source = typeof data.source === "string" ? data.source.replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 120) : "";
   lines.push("Supplier: " + name + (source ? " (" + source + ")" : ""));
   const observedAt = snapshotTimestamp(data.observedAt);
+  if (data.observedAt != null && (!observedAt || Date.parse(observedAt) < earliestObservation)) {
+    throw Error("Supplier returned an invalid or stale market observation");
+  }
   if (observedAt) lines.push("Observed: " + observedAt);
+  else lines.push("Source observation time was unavailable.");
   lines.push("Retrieved: " + new Date().toISOString());
   lines.push("Paid on Hedera testnet. Supplier data is informational.");
   return lines.join("\n");

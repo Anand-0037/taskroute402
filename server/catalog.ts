@@ -1,19 +1,27 @@
 import { isIP } from "node:net";
-import { paymentNetwork, type CapabilityNetwork } from "../lib/capabilities";
-import { catalogSources, type CatalogSource, type SourceOffer } from "./catalog-sources";
+import { marketPairs, paymentNetwork, type CapabilityNetwork } from "../lib/capabilities";
+import { catalogSources, type SourceOffer } from "./catalog-sources";
+import type { CatalogListing, CatalogOrder, SourceReference } from "../lib/catalog-listing";
 import { database } from "./orders";
+import { catalogDomain, requestKind } from "../lib/request-kind";
 
-const columns = ["endpoint", "method", "network", "asset", "amount_atomic", "description", "price_evidence", "sources"] as const;
+import { supplierAsset, supplierPayTo, supplierPriceCap } from "./worker-supplier";
+import { rhizoPayTo, rhizoSpendCap } from "./rhizo";
+import { vouchAsset, vouchRecipient } from "./vouch";
+
+const columns = ["endpoint", "method", "network", "asset", "amount_atomic", "description", "price_evidence", "sources", "source_reported_at", "unsigned_402_checked_at", "price_source"] as const;
 
 export function catalogTaskQuery(task: string) {
-  if (!/\bx\s*402\b|\bx\s*four\s*zero\s*two\b/i.test(task) ||
-      !/\b(list|export|find|search|browse|catalog|directory|discover|show)\b/i.test(task)) return null;
-  const domain = domainIn(task);
+  if (requestKind(task) !== "catalog") return null;
+  const domain = catalogDomain(task);
+  const contextDomain = domain && !domain[0].toLowerCase().startsWith("site:") && /\bfor\s*$/i.test(task.slice(0, domain.index));
   const query = (domain ? task.replace(domain[0], " ") : task)
+    .replace(/^\s*(?:search (?:the )?web for|search for|search)\b/i, " ")
+    .replace(/^\s*(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?(?:check(?:\s+(?:whether|if))?|tell\s+me\s+(?:whether|if))\b/i, " ")
     .replace(/\bx\s*402\b|\bx\s*four\s*zero\s*two\b/gi, " ")
-    .replace(/\b(list|export|find|search|browse|catalog|directory|discover|show|me|all|of|the|that|as|a|an|and|on|in|for|at|about|under|from|site|web|website|domain|available|hedera|testnet|mainnet|endpoints?|apis?|services?|listings?|accepts?|payments?|csv|please)\b/gi, " ");
+    .replace(/\b(list|export|find|browse|catalog|directory|discover|show|me|all|of|the|that|as|a|an|and|on|in|for|at|about|under|from|site|website|domain|available|hedera|testnet|mainnet|endpoints?|apis?|services?|suppliers?|providers?|listings?|accept(?:s|ing|ed)?|payments?|using|support(?:s|ing)?|which|what|where|who|do|does|is|are|there|can|could|would|you|i|want|need|would like|any|paid|has|have|offers?|offering|provides?|providing|hosts?|exposes?|serves?|give|format|csv|please)\b/gi, " ");
   const terms = query.replace(/[^\p{L}\p{N}]+/gu, " ").trim().replace(/\s+/g, " ");
-  return { query: [domain?.[1]?.toLowerCase(), terms].filter(Boolean).join(" ").slice(0, 120),
+  return { query: [contextDomain && terms ? "" : domain?.[1]?.toLowerCase(), terms].filter(Boolean).join(" ").slice(0, 120),
     csv: /\bcsv\b/i.test(task) };
 }
 
@@ -23,12 +31,6 @@ function cell(value: string) {
   return '"' + safe.replaceAll('"', '""') + '"';
 }
 
-type SourceReference = Pick<CatalogSource, "name" | "url" | "evidence">;
-type CatalogListing = {
-  endpoint: string; method: string; network: CapabilityNetwork; asset: string; amountAtomic: string; description: string;
-  scheme?: string; payTo?: string; operator?: string; mimeType?: string; reportedAt?: string;
-  priceEvidence: SourceReference["evidence"]; sources: SourceReference[];
-};
 type SourceReport = SourceReference & { status: "ok" | "partial" | "unavailable"; offers: number };
 
 function label(value: unknown, maxLength: number) {
@@ -46,14 +48,21 @@ function listingFor(offer: SourceOffer, network: CapabilityNetwork, source: Sour
   const payment = terms as Record<string, unknown>;
   if (payment.network !== network || typeof payment.asset !== "string" || !/^0\.0\.\d{1,16}$/.test(payment.asset) ||
       typeof payment.amount !== "string" || !/^\d{1,24}$/.test(payment.amount)) return null;
+  const extra = payment.extra as Record<string, unknown> | null | undefined;
   const reportedAt = label(offer.reportedAt, 45);
+  const observedMethod = label(offer.method, 24).toUpperCase();
+  const method = /^(GET|POST|HEAD|PUT|PATCH|DELETE|OPTIONS)$/.test(observedMethod) ? observedMethod : "";
   return {
-    endpoint: endpoint.href, method: label(offer.method, 24).toUpperCase(), network, asset: payment.asset,
+    endpoint: endpoint.href, method, network, asset: payment.asset,
+    requestExample: offer.requestExample?.method === method ? offer.requestExample : undefined,
     amountAtomic: BigInt(payment.amount).toString(), description: label(offer.description, 500),
     operator: label(offer.operator, 120) || undefined, mimeType: label(offer.mimeType, 120) || undefined,
+    sponsoredTransfer: extra?.feePayer === "0.0.7162784" && (extra.assetTransferMethod === undefined || extra.assetTransferMethod === "cryptoTransfer"),
+    maxTimeoutSeconds: typeof payment.maxTimeoutSeconds === "number" && Number.isSafeInteger(payment.maxTimeoutSeconds) ? payment.maxTimeoutSeconds : undefined,
     scheme: label(payment.scheme, 24) || undefined, payTo: /^0\.0\.\d{1,16}$/.test(label(payment.payTo, 24)) ? label(payment.payTo, 24) : undefined,
-    reportedAt: reportedAt && Number.isFinite(Date.parse(reportedAt)) ? new Date(reportedAt).toISOString() : undefined,
-    priceEvidence: source.evidence, sources: [source],
+    checkedAt: source.evidence === "live-challenge" ? offer.checkedAt : undefined,
+    reportedAt: reportedAt && Date.parse(reportedAt) <= Date.now() ? new Date(reportedAt).toISOString() : undefined,
+    priceEvidence: source.evidence, priceSource: source.name, sources: [source],
   };
 }
 
@@ -64,19 +73,27 @@ const searchAliases: Record<string, string[]> = {
   price: ["quote", "market", "divergence"],
 };
 
-function domainIn(query: string) {
-  return /(?<![a-z0-9_.-])(?:https?:\/\/|site:)?((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})(?![a-z0-9_-])(?:[/?#][^\s]*)?/i.exec(query);
-}
-
 function matches(listing: CatalogListing, query: string) {
-  const domain = domainIn(query);
+  const domain = catalogDomain(query);
   if (domain) {
     const requestedHost = domain[1].toLowerCase();
     const offerHost = new URL(listing.endpoint).hostname.toLowerCase().replace(/\.$/, "");
     if (offerHost !== requestedHost && !offerHost.endsWith("." + requestedHost)) return false;
   }
   const text = [listing.endpoint, listing.method, listing.operator, listing.description, listing.mimeType].join(" ").toLowerCase();
-  const words = (domain ? query.replace(domain[0], " ") : query).toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+  let remaining = domain ? query.replace(domain[0], " ") : query;
+  // Keep the two directions distinct even when a listing uses a short name.
+  const speechTasks = [
+    /\b(?:speech[\s-]+to[\s-]+text|stt|transcription)\b/i,
+    /\b(?:text[\s-]+to[\s-]+speech|tts|voiceover)\b/i,
+  ];
+  for (const phrase of speechTasks) {
+    if (phrase.test(remaining)) {
+      if (!phrase.test(text)) return false;
+      remaining = remaining.replace(phrase, " ");
+    }
+  }
+  const words = remaining.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
   return words.every(word => text.includes(word) || searchAliases[word]?.some(alias => text.includes(alias)));
 }
 
@@ -105,7 +122,7 @@ async function collectCatalog(network: CapabilityNetwork) {
       }
       const winner = evidenceRank[row.priceEvidence] > evidenceRank[existing.priceEvidence] ? row : existing;
       const sources = [...existing.sources, ...row.sources.filter(source => !existing.sources.some(old => old.url === source.url))];
-      listings.set(compatibleKey, { ...winner, sources });
+      listings.set(compatibleKey, { ...winner, requestExample: winner.requestExample ?? existing.requestExample ?? row.requestExample, sources });
     }
   }
   const sources = sourceData.map(({ report }) => report);
@@ -120,12 +137,23 @@ async function collectCatalog(network: CapabilityNetwork) {
 type Snapshot = Awaited<ReturnType<typeof collectCatalog>>;
 const inFlightRefreshes = new Map<CapabilityNetwork, Promise<Snapshot>>();
 const hostedSnapshots = new Map<CapabilityNetwork, Snapshot>();
+const lastAvailable = new Map<CapabilityNetwork, { observedAt: string; partial: boolean }>();
+
+export function catalogRecentlyAvailable(network: CapabilityNetwork): boolean {
+  const observed = lastAvailable.get(network);
+  if (!observed) return false;
+  const age = Date.now() - Date.parse(observed.observedAt);
+  return age >= 0 && age < (observed.partial ? 15_000 : 60_000);
+}
 
 export async function refreshCatalog(network: CapabilityNetwork) {
   const pending = inFlightRefreshes.get(network);
   if (pending) return pending;
   const refresh = (async () => {
     const result = await collectCatalog(network);
+    if (result.available) {
+      lastAvailable.set(network, { observedAt: result.observedAt, partial: result.partial });
+    }
     if (result.available && process.env.NODE_ENV === "production") hostedSnapshots.set(network, result);
     if (result.available && process.env.DATABASE_URL) {
       try {
@@ -160,14 +188,31 @@ async function recentCatalog(network: CapabilityNetwork) {
   }
 }
 
+// Link only supported tasks. The order flow checks fresh terms before quoting.
+export function catalogOrder(listing: CatalogListing): CatalogOrder | undefined {
+  if (listing.network !== paymentNetwork || listing.scheme !== "exact" || !listing.sponsoredTransfer || listing.mimeType !== "application/json" ||
+      !listing.maxTimeoutSeconds || listing.maxTimeoutSeconds < 30 || listing.maxTimeoutSeconds > 300 || !/^[1-9]\d{0,23}$/.test(listing.amountAtomic)) return;
+  const amount = BigInt(listing.amountAtomic);
+  if (listing.method === "POST" && process.env.TASKROUTE_RHIZO_TESTNET === "true" &&
+      listing.endpoint === "https://api.rhizo.reza.dev/v1/chat/completions" &&
+      listing.payTo === rhizoPayTo && listing.maxTimeoutSeconds === 300 && listing.asset === supplierAsset && amount <= rhizoSpendCap) return { capability: "rhizo-chat" };
+  if (listing.method !== "GET") return;
+  if (listing.payTo === supplierPayTo && listing.maxTimeoutSeconds <= 120 && listing.asset === supplierAsset && amount <= BigInt(supplierPriceCap)) {
+    const pair = marketPairs.find(pair => listing.endpoint === "https://oracle7-production.up.railway.app/quote/" + pair);
+    if (pair) return { capability: "market-snapshot", pair };
+  }
+  if (process.env.TASKROUTE_VOUCH_FALLBACK === "true" && listing.endpoint === "https://usevouch.fly.dev/v1/price?pair=BTC-USD" &&
+      listing.payTo === vouchRecipient && listing.asset === vouchAsset && amount <= 4_000n) return { capability: "market-snapshot", pair: "BTC-USD" };
+}
+
 export async function searchCatalog(network: CapabilityNetwork, query = "") {
   const result = await recentCatalog(network) ?? await refreshCatalog(network);
-  return { ...result, listings: result.listings.filter(listing => matches(listing, query)) };
+  return { ...result, listings: result.listings.filter(listing => matches(listing, query)).map(listing => ({ ...listing, order: catalogOrder(listing) })) };
 }
 
 export async function catalogCsv(network: CapabilityNetwork = paymentNetwork, query = "") {
   const { listings, ...coverage } = await searchCatalog(network, query);
   const rows = listings.map(listing => [listing.endpoint, listing.method, listing.network, listing.asset, listing.amountAtomic,
-    listing.description, listing.priceEvidence, listing.sources.map(source => source.name).join(" / ")].map(cell).join(","));
+    listing.description, listing.priceEvidence, listing.sources.map(source => source.name).join(" / "), listing.reportedAt ?? "", listing.checkedAt ?? "", listing.priceSource ?? ""].map(cell).join(","));
   return { csv: [columns.join(","), ...rows].join("\r\n") + "\r\n", offers: rows.length, ...coverage };
 }

@@ -4,9 +4,10 @@ import { test } from "node:test";
 import { Wallet } from "ethers";
 import { Pool } from "pg";
 import { evmChain, evmIntentMessage, evmPaymentData } from "../lib/evm-checkout";
-import { evmCheckout, validEvmPreparation } from "../server/evm-checkout";
+import { ensureMetaMaskPaymentBalance } from "../lib/metamask";
+import { evmCheckout, evmPaymentTerms, validEvmPreparation } from "../server/evm-checkout";
 import { claimRefundOrder, findEvmIntent, issueQuote, reserveCheckout, treasuryCanQuote } from "../server/orders";
-import { publishWorkerHeartbeat } from "../server/worker-readiness";
+import { publishWorkerHeartbeat, retireWorkerHeartbeat } from "../server/worker-readiness";
 
 const secret = "1".repeat(64);
 const proof = createHash("sha256").update(secret).digest("hex");
@@ -32,6 +33,31 @@ test("MetaMask preparation binds the quote, budget, proof and wallet", async () 
   assert.equal(validEvmPreparation(id, amount, { ...payload, from: to }), null);
   assert.equal(validEvmPreparation(id, amount, { ...payload, proof: "b".repeat(64) }), null);
   assert.equal(validEvmPreparation(id, amount, { prepare: true }), null);
+});
+
+test("MetaMask preflight includes estimated gas in the balance needed for the exact payment", async () => {
+  const value = 20_000_000_000_000_000n;
+  const gasPrice = 10_000_000_000n;
+  const gasLimit = 22_000n;
+  const payment = { from, to, value: "0x" + value.toString(16), data: "0x1234" };
+  const needed = value + gasLimit * gasPrice;
+  const methods: string[] = [];
+  let balance = value;
+  const provider = { async request({ method, params }: { method: string; params?: unknown[] }) {
+    methods.push(method);
+    if (method === "eth_getBalance") return "0x" + balance.toString(16);
+    if (method === "eth_gasPrice") return "0x" + gasPrice.toString(16);
+    assert.equal(method, "eth_estimateGas");
+    assert.deepEqual(params, [payment]);
+    return "0x" + gasLimit.toString(16);
+  } };
+  await assert.rejects(ensureMetaMaskPaymentBalance(provider, payment), /need at least 0.02021000 test HBAR/);
+  assert.ok(!methods.includes("eth_estimateGas"));
+  balance = needed - 1n;
+  await assert.rejects(ensureMetaMaskPaymentBalance(provider, payment), /need at least 0.02022000 test HBAR/);
+  balance = needed;
+  assert.deepEqual(await ensureMetaMaskPaymentBalance(provider, payment), { fee: "0.00022", total: "0.02022" });
+  assert.deepEqual([...new Set(methods)], ["eth_getBalance", "eth_gasPrice", "eth_estimateGas"]);
 });
 
 const databaseUrl = process.env.TASKROUTE_TEST_DATABASE_URL;
@@ -97,7 +123,12 @@ test("EVM checkout bounds reserve, preserves interrupted payments, and records l
     const firstIntent = await preparation(first.id);
     assert.equal(await reserveCheckout(first, "evm"), false);
     assert.equal((await call(first.id, firstIntent)).status, 503);
+    assert.equal((await evmPaymentTerms(first.id)).status, 503);
     await publishWorkerHeartbeat(seller);
+    const terms = await evmPaymentTerms(first.id);
+    assert.equal(terms.status, 200);
+    assert.deepEqual(await terms.json(), { to, value: "0x" + (BigInt(amount) * 10_000_000_000n).toString(16) });
+    assert.equal((await findEvmIntent(first.id))?.treasury_hold_until, null);
     buyerBalance = 0;
     assert.equal((await call(first.id, firstIntent)).status, 409);
     buyerBalance = 30_000_000;
@@ -105,8 +136,13 @@ test("EVM checkout bounds reserve, preserves interrupted payments, and records l
     assert.equal(prepared.status, 200);
     const lease = await prepared.json();
     assert.ok(Date.parse(lease.expiresAt) < first.deadline_at.getTime());
-    assert.ok(Date.parse(lease.expiresAt) <= Date.now() + 120_000);
-    assert.equal((await (await call(first.id, firstIntent)).json()).expiresAt, lease.expiresAt);
+    const expected = await admin.query("SELECT LEAST(expires_at,evm_prepared_at+interval '2 minutes') AS expires " +
+      "FROM " + schema + ".taskroute_orders WHERE id=$1", [first.id]);
+    assert.equal(lease.expiresAt, expected.rows[0].expires.toISOString());
+    const resumedPreparation = await call(first.id, firstIntent);
+    const resumedLease = await resumedPreparation.json();
+    assert.equal(resumedPreparation.status, 200, JSON.stringify(resumedLease));
+    assert.equal(resumedLease.expiresAt, lease.expiresAt);
     assert.equal((await call(second.id, await preparation(second.id))).status, 409);
     assert.equal((await call(first.id, { hash: primary, secret })).status, 425);
 
@@ -115,8 +151,12 @@ test("EVM checkout bounds reserve, preserves interrupted payments, and records l
     assert.equal((await call(first.id, { hash: wrongWallet, secret })).status, 422);
 
     // The worker going offline must not block recording funds already transferred.
-    await admin.query("UPDATE " + schema + ".taskroute_worker_heartbeats SET observed_at=now()-interval '5 minutes'");
-    payments.set(primary, { order: first.id, timestamp: now, from });
+    await retireWorkerHeartbeat(seller);
+    const timely = await admin.query("UPDATE " + schema + ".taskroute_orders SET evm_prepared_at=now()-interval '3 minutes', " +
+      "treasury_hold_until=now()-interval '1 second' WHERE id=$1 " +
+      "RETURNING EXTRACT(EPOCH FROM now()-interval '1 minute')::numeric(20,9)::text AS consensus", [first.id]);
+    // Consensus was during the hold even though Mirror Node did not index it until after expiry.
+    payments.set(primary, { order: first.id, timestamp: timely.rows[0].consensus, from });
     const paid = await call(first.id, { hash: primary, secret });
     assert.equal(paid.status, 200);
     const receipt = await paid.json();
@@ -147,8 +187,9 @@ test("EVM checkout bounds reserve, preserves interrupted payments, and records l
     await publishWorkerHeartbeat(seller);
     assert.equal((await call(second.id, await preparation(second.id))).status, 200);
     assert.equal((await findEvmIntent(second.id))?.evm_buyer, from);
-    await admin.query("UPDATE " + schema + ".taskroute_orders SET treasury_hold_until=now()-interval '1 second' WHERE id=$1", [second.id]);
-    payments.set(late, { order: second.id, timestamp: futureSeconds(Date.now() + 600), from });
+    const expired = await admin.query("UPDATE " + schema + ".taskroute_orders SET treasury_hold_until=now()-interval '1 second' WHERE id=$1 " +
+      "RETURNING EXTRACT(EPOCH FROM now())::numeric(20,9)::text AS consensus", [second.id]);
+    payments.set(late, { order: second.id, timestamp: expired.rows[0].consensus, from });
     const lateResponse = await call(second.id, { hash: late, secret });
     assert.equal(lateResponse.status, 200);
     assert.equal((await lateResponse.json()).status, "needs_review");

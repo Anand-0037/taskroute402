@@ -5,10 +5,6 @@ const mirrors: Record<CapabilityNetwork, string> = {
   "hedera:mainnet": "https://mainnet-public.mirrornode.hedera.com",
 };
 
-export function isNetworkExchangeRateTask(task: string) {
-  return /\b(?:hedera|hbar)\b/i.test(task) && /\b(?:network exchange rate|fee conversion)\b/i.test(task);
-}
-
 export async function networkExchangeRate(network: CapabilityNetwork) {
   const source = mirrors[network] + "/api/v1/network/exchangerate";
   const response = await fetch(source, {

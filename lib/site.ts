@@ -4,7 +4,7 @@ import { capabilities } from "./capabilities";
 
 export const siteName = "TaskRoute 402";
 export const homeDescription = "TaskRoute 402 is a subcontracting agent on Hedera. It quotes a fixed price, pays x402 suppliers from its own account, and delivers the finished work.";
-export const publicPages = ["/", ...capabilities.map(({ page }) => page), "/docs"] as const;
+export const publicPages = ["/", "/capabilities", ...capabilities.map(({ page }) => page), "/docs"] as const;
 
 function getPublicOrigin() {
   try {

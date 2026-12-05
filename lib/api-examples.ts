@@ -28,6 +28,7 @@ export const exampleQuote = {
   capability: "ETH-USD market snapshot",
   format: "Text",
   supplierMinimum: "0.01",
+  capabilityId: "market-snapshot",
   message: "Fixed testnet quote. The worker checks the supplier again before purchase.",
   network: paymentNetwork,
   quote: {
@@ -37,7 +38,7 @@ export const exampleQuote = {
   },
 };
 export const exampleDeliveredOrder = {
-  id: quoteId, status: "delivered",
+  id: quoteId, status: "delivered", capabilityId: "market-snapshot",
   result: { kind: "text", content: "ETH-USD market snapshot\nReported price: $1,500.00\nSupplier: Oracle7\nRetrieved: 2026-12-05T12:00:30.000Z\nPaid on Hedera testnet. Supplier data is informational." },
   transaction: buyerTransaction, supplierTransaction, amountPaid: "2000000",
 };

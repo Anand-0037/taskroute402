@@ -3,6 +3,7 @@ import type { PaymentRequired, PaymentRequirements } from "@x402/core/types";
 import { createClientHederaSigner, PrivateKey, Transaction, TransferTransaction } from "@x402/hedera";
 import { ExactHederaScheme } from "@x402/hedera/exact/client";
 import { decodeX402Header, supplierAsset, supplierNetwork, supplierTransactionKey } from "../worker-supplier";
+import { supplierPurchaseTimeoutMs } from "../worker-timing";
 
 export type WorkerWallet = { account: string; key: PrivateKey };
 type SupplierPayment = {
@@ -52,7 +53,7 @@ export async function prepareSupplierPayment(wallet: WorkerWallet, quote: Suppli
         ...request, headers: { Accept: "application/json",
           ...(request.method === "POST" && { "Content-Type": "application/json" }),
           ...client.encodePaymentSignatureHeader(payment) },
-        cache: "no-store", redirect: "error", signal: AbortSignal.timeout(18000),
+        cache: "no-store", redirect: "error", signal: AbortSignal.timeout(supplierPurchaseTimeoutMs),
       });
       const receipt = reply.headers.get("payment-response");
       if (!reply.ok || !receipt || !settlementMatches(decodeX402Header(receipt), id)) {

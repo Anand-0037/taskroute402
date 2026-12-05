@@ -60,6 +60,7 @@ test("Rhizo quote never forwards customer text, then one verified order uses one
   const seller = "0.0.1234";
   const buyer = "0.0.4321";
   const buyerRef = rhizoFeePayer + "-1796400000-000000042";
+  const promptCost = "7500000";
   const prompt = "Write a tagline for a community tech meetup.";
   let supplierRef = "";
   let paidOrderId = "";
@@ -74,8 +75,8 @@ test("Rhizo quote never forwards customer text, then one verified order uses one
   });
   context.mock.method(globalThis, "fetch", async (target: RequestInfo | URL, init?: RequestInit) => {
     const url = String(target);
-    if (url === mirror + buyerRef) return evidence(buyerRef, buyer, seller, "9000000");
-    if (supplierRef && url === mirror + supplierRef) return evidence(supplierRef, seller, rhizoPayTo, amount);
+    if (url === mirror + buyerRef) return evidence(buyerRef, buyer, seller, "9600000");
+    if (supplierRef && url === mirror + supplierRef) return evidence(supplierRef, seller, rhizoPayTo, promptCost);
     assert.equal(url, endpoint);
     assert.equal(init?.method, "POST");
     assert.equal(init?.redirect, "error");
@@ -88,7 +89,7 @@ test("Rhizo quote never forwards customer text, then one verified order uses one
         assert.equal(init?.body, rhizoRequest(prompt));
         workerChallenge = String(init?.body);
       }
-      return challenge();
+      return workerChallenge ? challenge({ amount: promptCost }) : challenge();
     }
     assert.equal(init?.body, workerChallenge);
     calls++;
@@ -106,9 +107,12 @@ test("Rhizo quote never forwards customer text, then one verified order uses one
     assert.equal(quote.kind, "matched");
     assert.equal(quote.result, undefined);
     assert.match(quote.inputSharing, /After payment/);
+    assert.equal(quote.supplierMinimum, "0.0690153");
+    assert.equal(quote.supplierPrice, "Up to 0.08 test HBAR");
+    assert.equal(quote.estimatedTotal, "0.096");
     assert.equal(quotedSample, true);
     assert.equal(calls, 0);
-    const order = await issueQuote({ task, pair: "RHIZO-CHAT", amount: "9000000", supplierBudget: amount,
+    const order = await issueQuote({ task, pair: "RHIZO-CHAT", amount: "9600000", supplierBudget: "8000000",
       supplierProvider: "rhizo", supplierRequestHash: rhizoCommitment(prompt), payTo: seller, feePayer: rhizoFeePayer,
       deadlineAt: new Date(Date.now() + 600_000), expiresAt: new Date(Date.now() + 60_000) });
     paidOrderId = order.id;
@@ -120,6 +124,7 @@ test("Rhizo quote never forwards customer text, then one verified order uses one
     assert.equal(calls, 1);
     const saved = (await findOrder(order.id))!;
     assert.equal(saved.status, "delivered");
+    assert.equal(saved.supplier_cost, promptCost);
     const path = "http://localhost/api/orders/" + order.id;
     const args = { params: Promise.resolve({ id: order.id }) };
     assert.equal((await readOrder(new Request(path), args)).status, 404);

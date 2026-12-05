@@ -63,8 +63,19 @@ export const rhizoChat = {
   exampleTask: "Ask Rhizo: Write a two-sentence welcome for a community meetup.",
 } as const;
 
+export const marketBrief = {
+  id: "market-brief", label: "Market brief", page: "/capabilities/market-brief",
+  description: "Buy a sourced market snapshot and a short explanation in one order.",
+  format: "Text", networks: [paymentNetwork], requiresPayment: true, pairs: marketPairs,
+  exampleTask: "Get a BTC/USD market brief",
+} as const;
+
+export function needsRhizoWorker(capability: string | undefined) {
+  return capability === rhizoChat.id || capability === marketBrief.id;
+}
+
 const rhizoEnabled = process.env.TASKROUTE_RHIZO_TESTNET === "true";
-export const capabilities = [marketSnapshot, directoryExport, networkExchangeRate, ...(rhizoEnabled ? [rhizoChat] : [])] as const;
+export const capabilities = [marketSnapshot, directoryExport, networkExchangeRate, ...(rhizoEnabled ? [rhizoChat, marketBrief] : [])] as const;
 export const capabilityResponse = {
   network: paymentNetwork,
   currency: paymentCurrency,
@@ -79,7 +90,7 @@ export const capabilityGuides = [{
   searchTitle: "Crypto USD snapshots on Hedera testnet | TaskRoute 402",
   searchDescription: `Request a USD market snapshot for ${marketAssetNames}. Get a live quote in test HBAR and retrieve the result with transaction links.`,
   inputs: `Request one of ${marketPairNames}. Historical prices, other quote currencies, and requests for a specific data source are outside this capability.`,
-  output: "TaskRoute returns a text result with the pair, USD price, supplier and retrieval time. The result can include a reported source, hourly change or volatility. Retrieval time tells you when TaskRoute received the data. The source may omit the market observation time.",
+  output: "TaskRoute returns a text result with the pair, USD price, supplier and retrieval time. The result can include a reported source, hourly change or volatility. Retrieval time tells you when TaskRoute received the data. The result labels unavailable observation times. An explicitly stale or invalid observation is rejected.",
 }, {
   capability: directoryExport,
   title: directoryExport.label,
@@ -99,6 +110,13 @@ export const capabilityGuides = [{
   title: rhizoChat.label,
   searchTitle: "Rhizo chat on Hedera testnet | TaskRoute 402",
   searchDescription: rhizoChat.description,
-  inputs: "Start with Ask Rhizo: and enter a non-sensitive prompt of up to 1,000 characters. Once payment is confirmed, TaskRoute shares that prompt with Rhizo.",
+  inputs: "Describe a short writing job, paste a passage of up to 450 characters for a summary or translation, or start with Ask Rhizo: for another text prompt. Use up to 1,000 characters of non-sensitive text. TaskRoute shares your prompt with Rhizo after payment.",
   output: "A short text answer and the buyer and supplier transaction references. One response with up to 128 output tokens.",
+}, {
+  capability: marketBrief,
+  title: "Market brief on Hedera testnet",
+  searchTitle: "Order a market brief on Hedera testnet | TaskRoute 402",
+  searchDescription: marketBrief.description,
+  inputs: "Ask for a USD market brief for one supported pair. TaskRoute quotes one price for the result.",
+  output: "One sourced Oracle7 snapshot, a separately labeled Rhizo explanation, and both supplier transaction references. The explanation uses a few checked public market facts.",
 }] : [])] as const;

@@ -89,7 +89,7 @@ test("native fulfillment waits for a uniquely indexed transfer with the exact or
       body: JSON.stringify({ accountId: buyer }) });
     const params = { params: Promise.resolve({ id: quoted.id }) };
     const accepted = await checkout(request(), params);
-    assert.equal(accepted.status, 202);
+    assert.equal(accepted.status, 202, await accepted.clone().text());
     assert.equal(accepted.headers.has("payment-response"), false);
     assert.equal((await accepted.json()).status, "settling");
     assert.equal(await claimPaidOrder(seller), null);

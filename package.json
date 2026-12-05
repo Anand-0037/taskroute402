@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "test": "node --test-force-exit --import tsx --test \"scripts/*.test.ts\"",
+    "test": "node --test-concurrency=4 --test-force-exit --import tsx --test \"scripts/*.test.ts\"",
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
@@ -16,7 +16,8 @@
     "demo:ledger": "node --env-file-if-exists=.env.local --env-file-if-exists=.local/testnet-web.env --import tsx scripts/export-demo-ledger.ts",
     "agent:buy": "node --env-file-if-exists=.local/agent-buyer.env --import tsx scripts/agent-buy.ts",
     "testnet:pay": "node --env-file-if-exists=.env.local --env-file-if-exists=.local/testnet-buyer.env --import tsx scripts/testnet-pay.ts",
-    "testnet:keys": "node --import tsx scripts/testnet-keys.ts"
+    "testnet:keys": "node --import tsx scripts/testnet-keys.ts",
+    "test:browser": "playwright test"
   },
   "engines": {
     "node": ">=22.0.0 <23"
@@ -33,9 +34,11 @@
     "pg": "8.23.1",
     "qrcode": "1.5.4",
     "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "react-dom": "19.3.1",
+    "react-markdown": "10.1.0"
   },
   "devDependencies": {
+    "@playwright/test": "1.65.2",
     "@types/node": "^22.0.0",
     "@types/pg": "^8.23.1",
     "@types/qrcode": "^1.5.5",

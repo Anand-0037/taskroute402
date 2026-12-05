@@ -1,0 +1,164 @@
+import { randomUUID } from "node:crypto";
+import { database, type Delivery } from "./orders";
+
+export type BriefStep = {
+  id: string; claim: string; pair: string; position: 1 | 2; budget: string; snapshot: string | null;
+};
+
+export type BriefReconciliation = {
+  id: string; transaction: string; position: 1 | 2; amount: string;
+};
+
+export async function recoverExpiredBriefs(seller: string) {
+  await (await database()).query(
+    "UPDATE taskroute_orders o SET status=CASE WHEN EXISTS (" +
+    "SELECT 1 FROM taskroute_subcontracts s JOIN taskroute_supplier_attempts a ON a.transaction_id=s.transaction_id " +
+    "WHERE s.order_id=o.id AND a.status='pending') THEN 'subcontract_review' " +
+    "WHEN o.deadline_at>clock_timestamp() THEN 'subcontract_paid' ELSE 'needs_review' END," +
+    "subcontract_claim=NULL,failure='A market brief was interrupted. TaskRoute is checking the saved supplier work.',updated_at=now() " +
+    "WHERE o.id IN (SELECT id FROM taskroute_orders WHERE pay_to=$1 AND subcontract_kind='market_brief' " +
+    "AND settlement_verified AND ((status='subcontract_fulfilling' AND updated_at<now()-interval '3 minutes') " +
+    "OR (status='subcontract_paid' AND deadline_at<=clock_timestamp())) " +
+    "ORDER BY updated_at FOR UPDATE SKIP LOCKED LIMIT 30)", [seller],
+  );
+}
+
+export async function claimBriefStep(seller: string) {
+  const { rows } = await (await database()).query<BriefStep>(
+    "WITH candidate AS (SELECT o.id, s.position,s.budget_tinybars AS budget, input.validated_result->>'content' AS snapshot " +
+      "FROM taskroute_orders o JOIN taskroute_subcontracts s ON s.order_id=o.id " +
+      "LEFT JOIN taskroute_subcontracts snapshot ON snapshot.order_id=o.id AND snapshot.position=1 " +
+      "LEFT JOIN taskroute_supplier_attempts input ON input.transaction_id=snapshot.transaction_id " +
+      "WHERE o.pay_to=$1 AND o.subcontract_kind='market_brief' AND o.status='subcontract_paid' " +
+      "AND o.settlement_verified AND o.deadline_at>clock_timestamp() AND s.transaction_id IS NULL " +
+      "AND (s.position=1 OR (input.status='confirmed' AND input.validated_result IS NOT NULL)) " +
+      "ORDER BY o.updated_at,o.id,s.position FOR UPDATE OF o SKIP LOCKED LIMIT 1) " +
+    "UPDATE taskroute_orders o SET status='subcontract_fulfilling',subcontract_claim=$2,failure=NULL,updated_at=now() " +
+    'FROM candidate c WHERE o.id=c.id RETURNING o.id,o.pair,o.subcontract_claim AS claim,c.position,c.budget,c.snapshot',
+    [seller, randomUUID()],
+  );
+  return rows[0] ?? null;
+}
+
+export async function beginBriefPayment(step: BriefStep, seller: string, transaction: string, amount: string) {
+  const { rowCount } = await (await database()).query(
+    "WITH locked_order AS (UPDATE taskroute_orders SET updated_at=now() WHERE id=$1 AND pay_to=$2 " +
+      "AND status='subcontract_fulfilling' AND settlement_verified AND deadline_at>clock_timestamp() " +
+      "AND subcontract_kind='market_brief' AND subcontract_claim=$3 AND refund_tx IS NULL RETURNING id), " +
+    "authorized AS (INSERT INTO taskroute_supplier_attempts (transaction_id,order_id,provider,budgeted_tinybars,status,subcontract_position) " +
+      "SELECT $5,o.id,CASE WHEN s.position=1 THEN 'oracle7' ELSE 'rhizo' END,$6::bigint,'pending',s.position " +
+      "FROM locked_order o JOIN taskroute_subcontracts s ON s.order_id=o.id AND s.position=$4::smallint " +
+      "WHERE s.transaction_id IS NULL AND $6::bigint BETWEEN 1 AND s.budget_tinybars AND (s.position=1 OR EXISTS (" +
+      "SELECT 1 FROM taskroute_subcontracts snapshot JOIN taskroute_supplier_attempts a ON a.transaction_id=snapshot.transaction_id " +
+      "WHERE snapshot.order_id=o.id AND snapshot.position=1 AND a.status='confirmed' AND a.validated_result IS NOT NULL)) " +
+      "ON CONFLICT DO NOTHING RETURNING transaction_id,order_id) " +
+    "UPDATE taskroute_subcontracts s SET transaction_id=a.transaction_id FROM authorized a " +
+    "WHERE s.order_id=a.order_id AND s.position=$4::smallint",
+    [step.id, seller, step.claim, step.position, transaction, amount],
+  );
+  return rowCount === 1;
+}
+
+export async function saveBriefOutput(step: BriefStep, transaction: string, content: string) {
+  const result: Delivery = { kind: "text", content };
+  await (await database()).query(
+    "UPDATE taskroute_supplier_attempts a SET validated_result=$4::jsonb,updated_at=now() " +
+    "FROM taskroute_subcontracts s WHERE a.transaction_id=$3 AND a.transaction_id=s.transaction_id AND a.order_id=$1 " +
+    "AND s.position=$2 AND s.order_id=$1 AND a.status='pending' AND a.validated_result IS NULL",
+    [step.id, step.position, transaction, JSON.stringify(result)],
+  );
+}
+
+export async function parkBriefStep(step: BriefStep, reason: string) {
+  await (await database()).query(
+    "UPDATE taskroute_orders o SET status=CASE WHEN EXISTS (" +
+      "SELECT 1 FROM taskroute_subcontracts s JOIN taskroute_supplier_attempts a ON a.transaction_id=s.transaction_id " +
+      "WHERE s.order_id=o.id AND a.status='pending') THEN 'subcontract_review' ELSE 'needs_review' END, " +
+    "subcontract_claim=NULL,failure=$3,updated_at=now() WHERE o.id=$1 AND o.subcontract_claim=$2 AND o.status='subcontract_fulfilling'",
+    [step.id, step.claim, reason],
+  );
+}
+
+export async function claimBriefReconciliation(seller: string) {
+  const { rows } = await (await database()).query<BriefReconciliation>(
+    "WITH candidate AS (SELECT s.order_id,s.position,s.transaction_id,a.budgeted_tinybars AS amount " +
+    "FROM taskroute_subcontracts s JOIN taskroute_supplier_attempts a ON a.transaction_id=s.transaction_id " +
+    "JOIN taskroute_orders o ON o.id=s.order_id WHERE o.pay_to=$1 AND o.status='subcontract_review' " +
+    "AND a.status='pending' AND s.probe_count<12 AND (s.checked_at IS NULL OR s.checked_at<now()-interval '30 seconds') " +
+    "ORDER BY s.checked_at NULLS FIRST,o.updated_at FOR UPDATE OF s SKIP LOCKED LIMIT 1) " +
+    "UPDATE taskroute_subcontracts s SET checked_at=now(),probe_count=probe_count+1 FROM candidate c " +
+    'WHERE s.order_id=c.order_id AND s.position=c.position RETURNING s.order_id AS id,s.transaction_id AS transaction,s.position,c.amount',
+    [seller],
+  );
+  return rows[0] ?? null;
+}
+
+export async function recordBriefSettlement(seller: string, id: string, transaction: string, confirmed: boolean) {
+  const db = await database();
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows: [order] } = await client.query<{ status: string }>(
+      "SELECT status FROM taskroute_orders WHERE id=$1 AND pay_to=$2 AND subcontract_kind='market_brief' " +
+      "AND status IN ('subcontract_fulfilling','subcontract_review') AND settlement_verified AND refund_tx IS NULL FOR UPDATE", [id, seller],
+    );
+    if (order) {
+      const attempt = await client.query<{ position: number; valid: boolean }>(
+        "UPDATE taskroute_supplier_attempts a SET status=$3,updated_at=now() FROM taskroute_subcontracts s " +
+        "WHERE s.order_id=$1 AND s.transaction_id=$2 AND a.transaction_id=s.transaction_id AND a.order_id=s.order_id " +
+        "AND a.status='pending' RETURNING s.position,a.validated_result IS NOT NULL AS valid",
+        [id, transaction, confirmed ? "confirmed" : "failed"],
+      );
+      const match = attempt.rows[0];
+      if (match) {
+        await client.query(
+          "WITH costs AS (SELECT COALESCE(SUM(a.budgeted_tinybars) FILTER (WHERE a.status='confirmed'),0) AS paid," +
+          " count(*) FILTER (WHERE a.status='confirmed' AND a.validated_result IS NOT NULL) AS complete," +
+          " max(a.validated_result->>'content') FILTER (WHERE s.position=1 AND a.status='confirmed') AS snapshot," +
+          " max(a.validated_result->>'content') FILTER (WHERE s.position=2 AND a.status='confirmed') AS brief " +
+          "FROM taskroute_subcontracts s LEFT JOIN taskroute_supplier_attempts a ON a.transaction_id=s.transaction_id WHERE s.order_id=$1)," +
+          "outcome AS (SELECT costs.*,CASE WHEN $2::boolean AND o.deadline_at>clock_timestamp() " +
+          "THEN CASE WHEN costs.complete=2 THEN 'delivered' WHEN $3::smallint=1 AND costs.complete=1 THEN 'subcontract_paid' " +
+          "ELSE 'needs_review' END ELSE 'needs_review' END AS next FROM taskroute_orders o CROSS JOIN costs WHERE o.id=$1) " +
+          "UPDATE taskroute_orders o SET status=outcome.next,supplier_cost=outcome.paid,subcontract_claim=NULL," +
+          "result=CASE WHEN outcome.next='delivered' THEN jsonb_build_object('kind','text','content'," +
+          "outcome.snapshot || E'\\n\\nAI explanation (Rhizo): ' || outcome.brief) ELSE o.result END," +
+          "delivered_at=CASE WHEN outcome.next='delivered' THEN clock_timestamp() ELSE o.delivered_at END," +
+          "failure=CASE WHEN outcome.next='needs_review' THEN 'The complete market brief could not be delivered. The order is eligible for refund review.' END," +
+          "updated_at=now() FROM outcome WHERE o.id=$1",
+          [id, confirmed && match.valid, match.position],
+        );
+      }
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function listBriefReviews(seller: string, id?: string) {
+  const { rows } = await (await database()).query<BriefReconciliation>(
+    "SELECT s.order_id AS id,s.position,s.transaction_id AS transaction,a.budgeted_tinybars AS amount " +
+    "FROM taskroute_subcontracts s JOIN taskroute_supplier_attempts a ON a.transaction_id=s.transaction_id " +
+    "JOIN taskroute_orders o ON o.id=s.order_id WHERE o.pay_to=$1 AND o.status='subcontract_review' " +
+    "AND a.status='pending' AND ($2::uuid IS NULL OR s.order_id=$2) ORDER BY s.checked_at NULLS FIRST LIMIT 100",
+    [seller, id ?? null],
+  );
+  return rows;
+}
+
+export async function readBriefSteps(id: string) {
+  const { rows } = await (await database()).query<{
+    position: 1 | 2; budget: string; status: string; amount: string | null; transaction: string | null;
+  }>(
+    "SELECT s.position,s.budget_tinybars AS budget,COALESCE(a.status,'queued') AS status," +
+    "CASE WHEN a.status='confirmed' THEN a.budgeted_tinybars END AS amount," +
+    "CASE WHEN a.status='confirmed' THEN a.transaction_id END AS transaction " +
+    "FROM taskroute_subcontracts s LEFT JOIN taskroute_supplier_attempts a ON a.transaction_id=s.transaction_id " +
+    "WHERE s.order_id=$1 ORDER BY s.position", [id],
+  );
+  return rows;
+}

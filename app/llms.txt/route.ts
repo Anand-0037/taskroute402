@@ -10,6 +10,7 @@ export function GET() {
     "",
     "## Start here",
     "",
+    `- [Browse capabilities](${url("/capabilities")}): Supported requests, outputs, and networks.`,
     ...capabilities.map(({ label, page, description, exampleTask }) =>
       `- [${label}](${url(page)}): ${description} Example task: ${exampleTask}.`),
     `- [Endpoint guide](${url("/docs")}): Copyable requests, example responses and errors, plus recovery steps.`,

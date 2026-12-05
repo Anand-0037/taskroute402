@@ -1,19 +1,46 @@
+import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { Pool } from "pg";
+import { releaseCommit, reportReadinessError } from "./readiness-observations";
+import { orderDbConnectTimeoutMs, orderDbQueryTimeoutMs, orderDbStatementTimeoutMs, workerQueueProgressSeconds } from "./worker-timing";
 
-export const workerProtocolVersion = 3;
+export const workerProtocolVersion = 5;
 export const workerHeartbeatSeconds = 60;
 const network = "hedera:testnet";
 const sellerId = /^0\.0\.[1-9]\d*$/;
+const processInstance = randomUUID();
 let pool: Pool | undefined;
 let schema: Promise<void> | undefined;
+
+type HeartbeatState = {
+  instanceId?: string;
+  rhizoEnabled?: boolean;
+  queueHealthy?: boolean;
+  queueProgressAgeMs?: number | null;
+};
+
+export type WorkerHealth = {
+  live: boolean;
+  accepting: boolean;
+  rhizoReady: boolean;
+  queueProgressAt: Date | null;
+  heartbeatAt: Date | null;
+  liveProtocols: number[];
+  acceptingBuilds: (string | null)[];
+  observed: boolean;
+};
+const offline: WorkerHealth = {
+  live: false, accepting: false, rhizoReady: false, queueProgressAt: null, heartbeatAt: null,
+  liveProtocols: [], acceptingBuilds: [], observed: false,
+};
 
 function database() {
   if (!process.env.DATABASE_URL) throw Error("Worker heartbeat database is unavailable.");
   pool ??= new Pool({
     connectionString: process.env.DATABASE_URL,
-    connectionTimeoutMillis: 3000,
-    statement_timeout: 3000,
-    query_timeout: 4000,
+    connectionTimeoutMillis: orderDbConnectTimeoutMs,
+    statement_timeout: orderDbStatementTimeoutMs,
+    query_timeout: orderDbQueryTimeoutMs,
     max: 2,
   });
   return pool;
@@ -26,11 +53,12 @@ async function ensureSchema(db: Pool) {
       await client.query("BEGIN");
       await client.query("SELECT pg_advisory_xact_lock(402046)");
       await client.query(
-        "CREATE TABLE IF NOT EXISTS taskroute_worker_heartbeats (" +
-        "seller text NOT NULL, network text NOT NULL, protocol_version integer NOT NULL, " +
-        "observed_at timestamptz NOT NULL, PRIMARY KEY (seller, network, protocol_version))",
+        "CREATE TABLE IF NOT EXISTS taskroute_worker_instances (" +
+        "seller text NOT NULL, network text NOT NULL, protocol_version integer NOT NULL, instance_id uuid NOT NULL, " +
+        "observed_at timestamptz NOT NULL, queue_progress_at timestamptz, queue_healthy boolean NOT NULL, " +
+        "rhizo_enabled boolean NOT NULL, PRIMARY KEY (seller, network, protocol_version, instance_id))",
       );
-      await client.query("ALTER TABLE taskroute_worker_heartbeats ADD COLUMN IF NOT EXISTS rhizo_enabled boolean NOT NULL DEFAULT false");
+      await client.query("ALTER TABLE taskroute_worker_instances ADD COLUMN IF NOT EXISTS build_sha text");
       await client.query("COMMIT");
     } catch (error) {
       await client.query("ROLLBACK");
@@ -45,31 +73,81 @@ async function ensureSchema(db: Pool) {
   await schema;
 }
 
-export async function publishWorkerHeartbeat(seller: string) {
+export async function publishWorkerHeartbeat(seller: string, {
+  instanceId = processInstance,
+  rhizoEnabled = process.env.TASKROUTE_RHIZO_TESTNET === "true",
+  queueHealthy = true,
+  queueProgressAgeMs = 0,
+}: HeartbeatState = {}) {
   if (!sellerId.test(seller)) throw Error("A valid testnet seller is required for the worker heartbeat.");
   const db = database();
   await ensureSchema(db);
   await db.query(
-    "INSERT INTO taskroute_worker_heartbeats (seller, network, protocol_version, observed_at, rhizo_enabled) " +
-    "VALUES ($1, $2, $3, statement_timestamp(), $4) " +
-    "ON CONFLICT (seller, network, protocol_version) DO UPDATE SET observed_at = EXCLUDED.observed_at, rhizo_enabled = EXCLUDED.rhizo_enabled",
-    [seller, network, workerProtocolVersion, process.env.TASKROUTE_RHIZO_TESTNET === "true"],
+    "INSERT INTO taskroute_worker_instances " +
+    "(seller,network,protocol_version,instance_id,observed_at,queue_progress_at,queue_healthy,rhizo_enabled,build_sha) " +
+    "VALUES ($1,$2,$3,$4,statement_timestamp(),statement_timestamp()-make_interval(secs => $5::double precision / 1000),$6,$7,$8) " +
+    "ON CONFLICT (seller,network,protocol_version,instance_id) DO UPDATE SET observed_at=EXCLUDED.observed_at, " +
+    "queue_progress_at=EXCLUDED.queue_progress_at,queue_healthy=EXCLUDED.queue_healthy,rhizo_enabled=EXCLUDED.rhizo_enabled,build_sha=EXCLUDED.build_sha",
+    [seller, network, workerProtocolVersion, instanceId, queueProgressAgeMs, queueHealthy, rhizoEnabled, releaseCommit()],
   );
 }
 
-export async function workerReady(seller: string, requiresRhizo = false): Promise<boolean> {
+export async function workerHealth(seller: string): Promise<WorkerHealth> {
   if (!sellerId.test(seller) || seller !== process.env.HEDERA_SELLER_ACCOUNT_ID ||
-      !process.env.DATABASE_URL) return false;
+      !process.env.DATABASE_URL) return offline;
   try {
-    const result = await database().query(
-      "SELECT 1 FROM taskroute_worker_heartbeats " +
-      "WHERE seller = $1 AND network = $2 AND protocol_version = $3 " +
-      "AND observed_at BETWEEN statement_timestamp() - make_interval(secs => $4) AND statement_timestamp() " +
-      "AND (NOT $5::boolean OR rhizo_enabled)",
-      [seller, network, workerProtocolVersion, workerHeartbeatSeconds, requiresRhizo],
+    // Reading optional build_sha through JSON also supports workers started before this column existed.
+    const { rows } = await database().query<WorkerHealth>(
+      `WITH observations AS (
+        SELECT protocol_version, observed_at, queue_progress_at, rhizo_enabled, queue_healthy,
+          to_jsonb(i)->>'build_sha' AS sha,
+          observed_at BETWEEN statement_timestamp()-make_interval(secs => $4) AND statement_timestamp() AS fresh
+        FROM taskroute_worker_instances i WHERE seller=$1 AND network=$2
+      ), workers AS (
+        SELECT *, fresh AND protocol_version=$3 AS compatible,
+          fresh AND protocol_version=$3 AND queue_healthy AND
+          queue_progress_at BETWEEN statement_timestamp()-make_interval(secs => $5) AND statement_timestamp() AS ready
+        FROM observations
+      )
+      SELECT true AS observed, COALESCE(bool_or(compatible), false) AS live,
+        COALESCE(bool_or(ready), false) AS accepting,
+        COALESCE(bool_or(ready AND rhizo_enabled), false) AS "rhizoReady",
+        max(queue_progress_at) FILTER (WHERE compatible) AS "queueProgressAt",
+        max(observed_at) AS "heartbeatAt",
+        ARRAY(SELECT DISTINCT protocol_version FROM workers WHERE fresh ORDER BY protocol_version) AS "liveProtocols",
+        ARRAY(SELECT DISTINCT CASE WHEN sha ~ '^[0-9a-f]{40}$' THEN sha END FROM workers WHERE ready) AS "acceptingBuilds"
+      FROM workers`,
+      [seller, network, workerProtocolVersion, workerHeartbeatSeconds, workerQueueProgressSeconds],
     );
-    return result.rowCount === 1;
-  } catch {
-    return false;
+    return rows[0] ?? offline;
+  } catch (error) {
+    if ((error as { code?: string })?.code === "42P01") return { ...offline, observed: true };
+    reportReadinessError("worker-heartbeat", error);
+    return offline;
+  }
+}
+
+export async function workerReady(seller: string, requiresRhizo = false): Promise<boolean> {
+  const health = await workerHealth(seller);
+  return requiresRhizo ? health.rhizoReady : health.accepting;
+}
+
+export async function retireWorkerHeartbeat(seller: string) {
+  await database().query(
+    "DELETE FROM taskroute_worker_instances WHERE seller=$1 AND network=$2 AND protocol_version=$3 AND instance_id=$4",
+    [seller, network, workerProtocolVersion, processInstance],
+  );
+}
+
+export async function runWorkerHeartbeat(
+  publish: () => Promise<void>, signal: AbortSignal, intervalMs: number, reportError: () => void,
+) {
+  while (!signal.aborted) {
+    try {
+      await publish();
+    } catch {
+      reportError();
+    }
+    if (!signal.aborted) await delay(intervalMs, undefined, { signal }).catch(() => undefined);
   }
 }

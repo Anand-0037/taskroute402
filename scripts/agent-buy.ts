@@ -4,16 +4,19 @@ import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { AccountId, Hbar, PrivateKey, TransactionId, TransferTransaction } from "@hiero-ledger/sdk";
 import { x402Client, x402HTTPClient } from "@x402/core/client";
+import { isCapabilityNetwork, marketBrief, marketSnapshot, rhizoChat } from "../lib/capabilities";
 import { saveOrderReceipt } from "./order-receipt";
 
 const network = "hedera:testnet";
 const accountPattern = /^0\.0\.[1-9]\d*$/;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const orderToken = /^[A-Za-z0-9_-]{43}$/;
+const debitReference = /^0\.0\.[1-9]\d*-\d{9,12}-\d{9}$/;
+const positiveAtomic = /^[1-9]\d{0,17}$/;
 const http = new x402HTTPClient(new x402Client());
 
 type PaymentAttempt = {
-  origin: string; quoteId: string; task: string; buyer: string; signature: string; amount: string;
+  origin: string; quoteId: string; task: string; capability?: string; buyer: string; signature: string; amount: string;
 };
 
 function tinybars(hbar: string) {
@@ -62,7 +65,20 @@ async function readPrivateFile(path: string) {
   }
 }
 
-async function poll(origin: URL, id: string, token: string) {
+type SubcontractStep = { position: number; status?: string; amount?: string; budget?: string; transaction?: string };
+
+function readSubcontractSteps(input: unknown): SubcontractStep[] | undefined {
+  if (!Array.isArray(input)) return undefined;
+  return input.filter(step => step?.position === 1 || step?.position === 2).map(step => ({
+    position: step.position,
+    status: typeof step.status === "string" ? step.status : undefined,
+    amount: typeof step.amount === "string" && positiveAtomic.test(step.amount) ? step.amount : undefined,
+    budget: typeof step.budget === "string" && positiveAtomic.test(step.budget) ? step.budget : undefined,
+    transaction: typeof step.transaction === "string" && debitReference.test(step.transaction) ? step.transaction : undefined,
+  }));
+}
+
+async function poll(origin: URL, id: string, token: string, expectedCapability?: string) {
   if (typeof id !== "string" || !uuid.test(id) || typeof token !== "string" || !orderToken.test(token)) {
     throw Error("Invalid order receipt.");
   }
@@ -70,13 +86,26 @@ async function poll(origin: URL, id: string, token: string) {
   for (let attempt = 0; attempt < 24; attempt++) {
     const order = await result(await request(url, { headers: { Authorization: "Bearer " + token } }), "Order lookup");
     if (order.id !== id) throw Error("Order lookup returned a different ID.");
+    if (expectedCapability && order.capabilityId && order.capabilityId !== expectedCapability) {
+      throw Error("The order receipt does not match the requested capability.");
+    }
+    const subcontractSteps = readSubcontractSteps(order.subcontractSteps);
+    if (order.status === "delivered" && (order.capabilityId === marketBrief.id || expectedCapability === marketBrief.id || subcontractSteps)) {
+      const complete = subcontractSteps?.filter(step => step.status === "confirmed" && step.transaction &&
+        step.amount && step.budget && BigInt(step.amount) <= BigInt(step.budget));
+      if (complete?.length !== 2 || subcontractSteps?.length !== 2 ||
+          new Set(complete.map(step => step.position)).size !== 2 || new Set(complete.map(step => step.transaction)).size !== 2) {
+        throw Error("The delivered market brief is missing distinct confirmed supplier payments.");
+      }
+    }
     if (order.status === "delivered" &&
         (!["text", "svg", "image"].includes(order.result?.kind) || typeof order.result?.content !== "string")) {
       throw Error("The delivered order is missing its result.");
     }
     if (["delivered", "refunded", "needs_review"].includes(order.status)) {
       console.log(JSON.stringify({
-        id, status: order.status, result: order.result, failure: order.failure, amountPaid: order.amountPaid,
+        id, status: order.status, capabilityId: order.capabilityId, result: order.result, failure: order.failure,
+        amountPaid: order.amountPaid, subcontractSteps,
         transaction: order.transaction, supplierTransaction: order.supplierTransaction,
         refundTransaction: order.refundTransaction, amountRefunded: order.amountRefunded,
       }, null, 2));
@@ -99,12 +128,12 @@ async function submit(origin: URL, attempt: PaymentAttempt, paymentFile: string)
   if (accepted.orderId !== attempt.quoteId || typeof accepted.accessToken !== "string" ||
       !orderToken.test(accepted.accessToken)) throw Error("No valid order access returned. Keep the payment file and reconcile this attempt.");
   console.log("Saved private order receipt: " + await saveOrderReceipt(accepted.orderId, accepted.accessToken, origin.origin));
-  await poll(origin, accepted.orderId, accepted.accessToken);
+  await poll(origin, accepted.orderId, accepted.accessToken, attempt.capability);
 }
 
 async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
-    url: { type: "string" }, capability: { type: "string", default: "market-snapshot" },
+    url: { type: "string" }, capability: { type: "string", default: "market-snapshot" }, network: { type: "string" },
     "max-hbar": { type: "string" }, challenge: { type: "boolean" }, pay: { type: "boolean" },
     "payment-file": { type: "string" }, receipt: { type: "string" },
   } });
@@ -113,7 +142,10 @@ async function main() {
       (origin.protocol !== "https:" && !(origin.protocol === "http:" && ["127.0.0.1", "localhost"].includes(origin.hostname)))) {
     throw Error("Use an HTTPS origin or an HTTP loopback origin.");
   }
+  const requestedNetwork = values.network ?? network;
+  if (!isCapabilityNetwork(requestedNetwork)) throw Error("Choose hedera:testnet or hedera:mainnet.");
   if (values.receipt) {
+    if (requestedNetwork !== network) throw Error("Order receipts use Hedera testnet.");
     if (values.pay || values.challenge || positionals.length) throw Error("Use --receipt by itself to resume read-only polling.");
     const receipt = await readPrivateFile(values.receipt);
     if (receipt?.version !== 1 || receipt.network !== network) throw Error("A valid Hedera testnet order receipt is required.");
@@ -125,8 +157,15 @@ async function main() {
     return;
   }
   const task = positionals.join(" ");
-  if (!task || !values["max-hbar"]) throw Error("Provide --max-hbar and a quoted task string.");
-  const cap = tinybars(values["max-hbar"]);
+  const capability = values.capability;
+  const free = capability === "x402-directory" || capability === "network-exchange-rate";
+  if (!task) throw Error("Provide a quoted task string.");
+  if (free && (values.pay || values.challenge || values["payment-file"])) {
+    throw Error("Free discovery does not use --pay, --challenge, or --payment-file.");
+  }
+  if (!free && requestedNetwork !== network) throw Error("Paid checkout uses Hedera testnet.");
+  if (!free && !values["max-hbar"]) throw Error("Paid requests require --max-hbar.");
+  const cap = free ? 0n : tinybars(values["max-hbar"]!);
   const buyer = process.env.HEDERA_BUYER_ACCOUNT_ID ?? "";
   const seller = process.env.HEDERA_SELLER_ACCOUNT_ID ?? "";
   const feePayer = process.env.HEDERA_X402_FEE_PAYER_ACCOUNT_ID ?? "";
@@ -138,7 +177,8 @@ async function main() {
   if (values.pay && paymentFile) {
     const saved = await readPrivateFile(paymentFile);
     if (saved !== null) {
-      if (saved.origin !== origin.origin || saved.task !== task || saved.buyer !== buyer ||
+      if (saved.origin !== origin.origin || saved.task !== task || (saved.capability ?? marketSnapshot.id) !== capability ||
+          saved.buyer !== buyer ||
           saved.seller !== seller || saved.feePayer !== feePayer ||
           typeof saved.amount !== "string" || !/^[1-9]\d{0,13}$/.test(saved.amount) || BigInt(saved.amount) > cap ||
           typeof saved.signature !== "string" || !/^[A-Za-z0-9+/]{1,12000}={0,2}$/.test(saved.signature)) {
@@ -158,21 +198,50 @@ async function main() {
   if (catalog.network !== network || catalog.currency !== "HBAR" || !Array.isArray(catalog.capabilities)) {
     throw Error("Expected a Hedera testnet capability catalog.");
   }
-  if (!catalog.capabilities.some((entry: { id?: string } | null) => entry?.id === values.capability)) {
-    throw Error("Requested capability is unavailable.");
+  const supported = catalog.capabilities.find((entry: { id?: string } | null) => entry?.id === capability);
+  if (!supported || (Array.isArray(supported.networks) && !supported.networks.includes(requestedNetwork))) {
+    throw Error("Requested capability is unavailable on the selected network.");
   }
-  const quoted = await result(await post(ownUrl(catalog.quoteEndpoint, origin), {
-    task, maxPrice: values["max-hbar"], deadline: "hour",
-  }), "Quote");
+  const quoted = await result(await post(ownUrl(catalog.quoteEndpoint, origin), free
+    ? { task, network: requestedNetwork }
+    : { task, network: requestedNetwork, maxPrice: values["max-hbar"], deadline: "hour" }), "Quote");
+  if (quoted.kind === "clarify" && !values.pay && !values.challenge) {
+    console.log(JSON.stringify({ kind: "clarify", message: quoted.message, alternatives: quoted.alternatives ?? [] }, null, 2));
+    return;
+  }
+  if (free) {
+    const valid = capability === "network-exchange-rate"
+      ? quoted.kind === "exchange-rate" && typeof quoted.usdPerHbar === "string" &&
+        typeof quoted.source === "string" && Date.parse(quoted.expiresAt) > Date.now()
+      : (quoted.kind === "catalog" && typeof quoted.csv === "string") ||
+        (quoted.kind === "catalog-search" && Array.isArray(quoted.listings));
+    if (!valid || quoted.network !== requestedNetwork || quoted.quote !== undefined) {
+      throw Error("The API did not return the requested free result.");
+    }
+    console.log(JSON.stringify({ ...quoted, capability }, null, 2));
+    return;
+  }
   const quote = quoted.quote;
-  if (quoted.kind !== "matched" || !quote) throw Error("No payable quote was returned (" + String(quoted.kind) + ").");
+  const message = typeof quoted.message === "string" ? quoted.message : "No payable quote was returned.";
+  if (quoted.kind !== "matched" && quoted.kind !== "budget") throw Error(message);
+  // Older deployments used these titles before the quote contract carried a stable capability ID.
+  const returnedCapability = quoted.capabilityId ??
+    (typeof quoted.capability === "string" && /^[A-Z0-9]+-USD market snapshot$/.test(quoted.capability) ? marketSnapshot.id
+      : quoted.capability === "Rhizo chat" ? rhizoChat.id : undefined);
+  if (returnedCapability !== capability) throw Error("The quote does not match the requested capability.");
+  if (!quote || quoted.kind === "budget") {
+    if (values.pay || values.challenge) throw Error("Checkout unavailable. " + message);
+    console.log(JSON.stringify({ capability, kind: quoted.kind, checkoutAvailable: false, estimatedTotal: quoted.estimatedTotal,
+      supplierPrice: quoted.supplierPrice, buyerCap: quoted.buyerCap, freshnessNote: quoted.freshnessNote, work: quoted.work, alternatives: quoted.alternatives, message }, null, 2));
+    return;
+  }
   const checkout = checkoutUrl(origin, quote.id);
   const amount = tinybars(quote.amount);
   if (quote.network !== network || quote.currency !== "HBAR" || amount > cap ||
       !(Date.parse(quote.expiresAt) > Date.now()) || ownUrl(quote.checkoutPath, origin).href !== checkout.href) {
     throw Error("Quote is expired, outside the payment cap, or incompatible with testnet checkout.");
   }
-  console.log(JSON.stringify({ capability: values.capability, quote }, null, 2));
+  console.log(JSON.stringify({ capability, quote, freshnessNote: quoted.freshnessNote }, null, 2));
   if (!values.pay && !values.challenge) return;
   if (!accountPattern.test(buyer)) throw Error("Set HEDERA_BUYER_ACCOUNT_ID to request a testnet challenge.");
   const challenge = await post(checkout, { accountId: buyer });
@@ -212,7 +281,7 @@ async function main() {
   });
   const signature = new Headers(headers).get("PAYMENT-SIGNATURE");
   if (!signature) throw Error("The SDK did not produce a payment signature.");
-  const attempt = { origin: origin.origin, quoteId: quote.id, task, buyer, seller, feePayer, signature, amount: amount.toString() };
+  const attempt = { origin: origin.origin, quoteId: quote.id, task, capability, buyer, seller, feePayer, signature, amount: amount.toString() };
   await mkdir(dirname(paymentFile), { recursive: true, mode: 0o700 });
   await writeFile(paymentFile, JSON.stringify(attempt) + "\n", { flag: "wx", mode: 0o600 });
   await submit(origin, attempt, paymentFile);

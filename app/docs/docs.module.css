@@ -1,0 +1,60 @@
+/* Generated using AppDeploy UI skill */
+.masthead { background: var(--lavender); border-bottom: 1px solid var(--line); }
+.mastheadInner, .layout { width: min(1180px, calc(100% - 48px)); margin-inline: auto; }
+.mastheadInner { padding-block: 16px 34px; }
+.mastheadInner h1 { margin-top: 12px; font-size: clamp(2.3rem, 6vw, 4.4rem); line-height: 1.06; letter-spacing: -.065em; }
+.mastheadInner p { max-width: 58ch; margin-top: 12px; color: var(--muted); font-size: 1.08rem; }
+.mastheadInner a { display: inline-flex; min-height: 44px; align-items: center; font-weight: 800; }
+
+.layout { display: grid; grid-template-columns: 188px minmax(0, 850px); justify-content: space-between; gap: clamp(24px, 5vw, 80px); padding-block: 32px 80px; }
+.contents { min-width: 0; }
+.contents nav { position: sticky; top: 24px; }
+.contents p { color: var(--muted); font-size: .875rem; font-weight: 800; }
+.contents ul, .endpointLinks ul { list-style: none; padding: 0; margin: 8px 0 0; }
+.contents a { display: flex; min-height: 44px; align-items: center; padding-inline: 9px; border-radius: 6px; font-size: .94rem; font-weight: 750; line-height: 1.35; }
+.contents a:hover, .endpointLinks a:hover { background: var(--lavender); text-decoration: underline; }
+
+.article { min-width: 0; font-size: clamp(1rem, 1.5vw, 1.08rem); line-height: 1.68; overflow-wrap: anywhere; }
+.article h2, .article h3 { color: var(--purple); line-height: 1.22; letter-spacing: -.025em; }
+.article h2 { margin-block: 2rem .65rem; font-size: clamp(1.65rem, 4vw, 2.35rem); }
+.article h3 { margin-block: 1.75rem .5rem; font-size: clamp(1.12rem, 3vw, 1.33rem); }
+.article p { margin-block: .65rem; }
+.article p a:not(:global(.primary-button)):not(:global(.outline-button)), .article li a { text-decoration: underline; text-underline-offset: .2em; }
+.article li + li { margin-top: .55rem; }
+.article code { font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace; }
+.article :not(pre) > code { padding: .13em .26em; color: var(--purple); background: #eee5f7; border-radius: 4px; font-size: .89em; }
+.article pre { margin-block: 12px; padding: 14px; background: #27183a; color: #f8f1ff; border-radius: 10px; font-size: .86rem; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.article h2:target, .article h3:target { scroll-margin-top: 22px; }
+
+.checkout { padding: clamp(16px, 3vw, 30px); background: var(--surface); border: 1px solid var(--line); border-radius: 18px; }
+.checkout h2 { margin-top: 0; }
+.checkoutIntro p { max-width: 54ch; color: var(--muted); }
+.actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
+.actions a { min-height: 44px; font-size: .94rem; }
+.steps ol { margin: 24px 0; padding: 0 0 0 1.3em; }
+.steps li { padding-left: .25em; }
+.steps li::marker { color: #583183; font-weight: 850; }
+.wallets { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.wallet { padding: 14px 16px; border: 1px solid var(--line); background: #faf6fd; border-radius: 12px; }
+.wallet h3 { margin-top: 0; }
+.wallet p:last-child { margin-bottom: 0; }
+.disclosure { margin-top: 16px; border: 1px solid var(--line); border-radius: 10px; padding-inline: 12px; }
+.disclosure summary { min-height: 44px; padding-block: 8px; font-weight: 800; cursor: pointer; }
+.disclosure[open] summary { border-bottom: 1px solid var(--line); }
+.disclosure ul { padding-inline-start: 1.25rem; }
+.article .note { margin-bottom: 0; font-size: .94rem; color: var(--muted); }
+.resources, .endpointLinks ul { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+.endpointLinks { padding: 10px 14px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+.endpointLinks li + li { margin-top: 0; }
+.endpointLinks a { display: inline-flex; align-items: center; min-height: 44px; text-underline-offset: .2em; }
+
+@media (max-width: 760px) {
+  .mastheadInner, .layout { width: calc(100% - 32px); }
+  .layout { grid-template-columns: minmax(0, 1fr); gap: 16px; padding-top: 12px; }
+  .contents p { display: none; }
+  .contents ul { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; margin: 0; }
+  .contents a { background: var(--surface); border: 1px solid var(--line); }
+}
+@media (max-width: 540px) {
+  .wallets { grid-template-columns: minmax(0, 1fr); }
+}

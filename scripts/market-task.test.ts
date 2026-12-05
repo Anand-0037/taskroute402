@@ -18,6 +18,17 @@ test("creates a scoped two-step snapshot or three-step threshold comparison", ()
   assert.throws(() => applyMarketTaskResult(comparison, "snapshot", { price: "100000.01" }), /valid reported price/);
 });
 
+test("understands direct market questions without broadening paid work", () => {
+  assert.equal(planMarketTask("How much is one bitcoin in dollars right now?")?.pair, "BTC-USD");
+  assert.equal(planMarketTask("What’s SOL trading at on Hedera testnet?")?.pair, "SOL-USD");
+  assert.equal(planMarketTask("What is Hedera worth in USD?")?.pair, "HBAR-USD");
+  assert.equal(planMarketTask("Is BTC over $100k?")?.thresholdUsd, "100000");
+  assert.equal(planMarketTask("Is ETH under 2.5k USD?")?.thresholdDirection, "below");
+  assert.equal(planMarketTask("Is BTC over 100k?"), null);
+  assert.equal(planMarketTask("How much is one bitcoin in rupees?"), null);
+  assert.equal(planMarketTask("What’s SOL trading at and email me?"), null);
+});
+
 test("rejects partial orders and unsupported or malformed comparisons before quoting", () => {
   for (const input of [
     "Get the BTC/USD price and give me a forecast",
@@ -56,6 +67,8 @@ test("the quote API publishes the buyer's scoped outcome before checkout", async
   assert.deepEqual(result.work.steps, ["Purchase the ETH/USD snapshot", "Check the result matches the requested pair",
     "Compare the reported price with $2,026.00"]);
   assert.equal(result.procurement.selected, "oracle7");
+  assert.match(result.freshnessNote, /no guaranteed maximum age/);
+  assert.match(result.freshnessNote, /comparison uses the supplier's reported price/);
   assert.equal(mock.mock.callCount(), 1);
 
   const unsupported = await quoteRequest({ task: task + " and trade for me", maxPrice: "1", deadline: "hour" });

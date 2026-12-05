@@ -32,7 +32,7 @@ const adapters = {
     quote: (pair, budget) => getSupplierQuote(pair, budget),
     matchesTransfer: (payload, transaction, seller, quote) =>
       mirrorContainsSupplierTransfer(payload, transaction, seller, quote.payTo, quote.amount),
-    result: (quote, input) => marketResult(quote.pair, input),
+    result: (quote, input, earliestAcceptedTime) => marketResult(quote.pair, input, undefined, earliestAcceptedTime),
   },
   vouch: {
     supports: (pair) => pair === "BTC-USD",

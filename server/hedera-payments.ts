@@ -5,25 +5,33 @@ import { HTTPFacilitatorClient } from "@x402/core/server";
 import type { PaymentPayload, PaymentRequired, PaymentRequirements } from "@x402/core/types";
 import { Transaction, TransferTransaction } from "@hiero-ledger/sdk";
 import type { StoredOrder } from "./orders";
-import { mirrorContainsSupplierTransfer, supplierTransactionKey } from "./worker-supplier";
+import { mirrorAccountNet, mirrorContainsSupplierTransfer, supplierTransactionKey } from "./worker-supplier";
+import { nativeTransferRecord } from "./native-payment-evidence";
+import { buyerMirrorTimeoutMs } from "./worker-timing";
 
 export const network = paymentNetwork;
 export const asset = "0.0.0";
 export const facilitator = new HTTPFacilitatorClient({ url: "https://api.testnet.blocky402.com" });
 const accountId = /^0\.0\.[1-9]\d*$/;
 let supported: { payer: string; cacheUntil: number } | undefined;
+let pendingFeePayer: Promise<string> | undefined;
 
-export async function getFeePayer() {
-  if (supported && supported.cacheUntil > Date.now()) return supported.payer;
+async function readFeePayer() {
   const response = await readQuoteMetadata("https://api.testnet.blocky402.com/supported");
   if (!response.ok) throw Error("The Hedera testnet facilitator is unavailable.");
   const data = await response.json();
   const kind = data.kinds?.find((item: { scheme: string; network: string; x402Version: number }) =>
-    item.scheme === "exact" && item.network === network && item.x402Version === 2);
+    item?.scheme === "exact" && item.network === network && item.x402Version === 2);
   const id = kind?.extra?.feePayer;
   if (typeof id !== "string" || !accountId.test(id)) throw Error("No Hedera testnet fee payer is advertised.");
   supported = { payer: id, cacheUntil: Date.now() + 60_000 };
   return id;
+}
+
+export async function getFeePayer() {
+  if (supported && supported.cacheUntil > Date.now()) return supported.payer;
+  pendingFeePayer ??= readFeePayer().finally(() => { pendingFeePayer = undefined; });
+  return pendingFeePayer;
 }
 
 export function checkoutPath(id: string) {
@@ -80,27 +88,32 @@ export function assertPayment(header: string, requirement: PaymentRequirements, 
   return { payload, transaction, fingerprint: createHash("sha256").update(bytes).digest("hex") };
 }
 
-export async function mirrorPayment(order: StoredOrder) {
+export type NativePaymentObservation = "confirmed" | "failed" | "unseen" | "unavailable" | "mismatch";
+
+export async function mirrorPayment(order: StoredOrder): Promise<NativePaymentObservation> {
   if (order.payment_network !== network || !order.payment_tx || !order.buyer_account ||
       supplierTransactionKey(order.payment_tx) !== order.payment_tx ||
-      !order.payment_tx.startsWith(order.fee_payer + "-")) return false;
+      !order.payment_tx.startsWith(order.fee_payer + "-")) return "mismatch";
   try {
     const response = await fetch("https://testnet.mirrornode.hedera.com/api/v1/transactions/" + order.payment_tx, {
-      cache: "no-store", redirect: "error", signal: AbortSignal.timeout(3500),
+      cache: "no-store", redirect: "error", signal: AbortSignal.timeout(buyerMirrorTimeoutMs),
     });
-    if (!response.ok) return false;
-    const payload = await response.json() as { transactions?: Record<string, unknown>[] };
-    if (!Array.isArray(payload?.transactions)) return false;
+    if (response.status === 404) return "unseen";
+    if (!response.ok) return "unavailable";
     const memo = Buffer.from("taskroute:" + order.id).toString("base64");
-    const indexed = payload.transactions.filter(row => row?.transaction_id === order.payment_tx &&
-      row.result === "SUCCESS" && row.scheduled === false && row.nonce === 0);
-    const [record] = indexed;
-    return indexed.length === 1 && record.memo_base64 === memo &&
-      Array.isArray(record.token_transfers) && record.token_transfers.length === 0 &&
-      Array.isArray(record.nft_transfers) && record.nft_transfers.length === 0 &&
-      mirrorContainsSupplierTransfer({ transactions: indexed }, order.payment_tx, order.buyer_account, order.pay_to, order.amount);
+    const observed = nativeTransferRecord(await response.json(), order.payment_tx, memo);
+    if (observed.status === "success-record") {
+      return mirrorContainsSupplierTransfer({ transactions: [observed.record] }, order.payment_tx,
+        order.buyer_account, order.pay_to, order.amount) ? "confirmed" : "mismatch";
+    }
+    if (observed.status === "failure-record") {
+      const transfers = observed.record.transfers as unknown[];
+      return mirrorAccountNet(transfers, order.buyer_account) === 0n &&
+        mirrorAccountNet(transfers, order.pay_to) === 0n ? "failed" : "mismatch";
+    }
+    return observed.status;
   } catch {
-    return false;
+    return "unavailable";
   }
 }
 

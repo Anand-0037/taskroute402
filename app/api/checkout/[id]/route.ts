@@ -1,8 +1,10 @@
 import { VerifyError } from "@x402/core/types";
-import { accessToken, claimPayment, reconcileNativePayment, failPayment, findOrder, reserveCheckout, type StoredOrder } from "@/server/orders";
+import { accessToken, claimPayment, reconcileNativePayment, failPayment, findOrder, publicOrderStatus, reserveCheckout, type StoredOrder } from "@/server/orders";
 import { assertPayment, challenge, checkoutPath, encode, facilitator, network, paymentRequirement } from "@/server/hedera-payments";
 import { supplierTransactionKey } from "@/server/worker-supplier";
 import { workerReady } from "@/server/worker-readiness";
+
+import { checkoutUpstream, relayCheckout, relayUnavailable } from "@/server/checkout-upstream";
 
 export const runtime = "nodejs";
 
@@ -18,11 +20,14 @@ function fulfillmentUnavailable() {
 function orderResponse(order: StoredOrder, headers?: Record<string, string>) {
   const token = accessToken(order);
   if (!token) return response({ message: "Order access is unavailable." }, 503);
-  return response({ orderId: order.id, status: order.status, accessToken: token }, order.status === "settling" ? 202 : 200, headers);
+  return response({ orderId: order.id, status: publicOrderStatus(order.status), accessToken: token }, order.status === "settling" ? 202 : 200, headers);
 }
 
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
+  if (checkoutUpstream()) {
+    return relayCheckout("/api/checkout/" + id, request).catch(relayUnavailable);
+  }
   const body = await request.json().catch(() => null);
   if (typeof body?.accountId !== "string" || !/^0\.0\.[1-9]\d*$/.test(body.accountId)) {
     return response({ message: "Choose a valid Hedera testnet account." }, 400);
@@ -48,7 +53,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   const header = request.headers.get("payment-signature");
   if (!header) {
     if (order.status !== "quoted") return response({ message: "This quote already has a payment attempt." }, 409);
-    if (!await workerReady(order.pay_to, order.supplier_provider === "rhizo")) return fulfillmentUnavailable();
+    if (!await workerReady(order.pay_to, (order.supplier_provider === "rhizo" || order.subcontract_kind === "market_brief"))) return fulfillmentUnavailable();
     return response({ message: "A signed testnet payment is required." }, 402,
       { "PAYMENT-REQUIRED": encode(challenge(requirement, resource)) });
   }
@@ -88,7 +93,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   }
   if (!verified) return response({ message: "The testnet facilitator is unavailable. Retry the same payment." }, 503);
 
-  if (!await workerReady(order.pay_to, order.supplier_provider === "rhizo")) return fulfillmentUnavailable();
+  if (!await workerReady(order.pay_to, (order.supplier_provider === "rhizo" || order.subcontract_kind === "market_brief"))) return fulfillmentUnavailable();
 
   try {
     if (!await reserveCheckout(order, "native")) {

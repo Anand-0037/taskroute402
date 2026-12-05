@@ -1,6 +1,6 @@
 import { confirmFixturePayment } from "./order-fixture";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomInt, randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { Pool } from "pg";
 import { claimPayment, issueQuote, recentRefundLosses, reserveCheckout, treasuryCanQuote } from "../server/orders";
@@ -8,7 +8,8 @@ import { canAffordOrder, orderReserve } from "../server/treasury";
 
 const price = "2000000";
 const supplier = "1000000";
-const seller = "0.0.1234";
+// Advisory locks are scoped to the database, so schemas alone do not isolate concurrent seller fixtures.
+const seller = "0.0." + randomInt(10_000_000_000, 99_999_999_999);
 const evmIntent = { buyer: "0x" + "2".repeat(40), proof: "a".repeat(64) };
 
 test("requires enough for principal, input, and refund fee and retains a positive contribution", () => {
@@ -37,8 +38,10 @@ test("serializes checkout reserves and accounts for a paid order still liable fo
   isolatedUrl.searchParams.set("options", "-c search_path=" + schema);
   process.env.DATABASE_URL = isolatedUrl.toString();
   let balance = 8_000_000;
+  let whileReadingBalance: (() => Promise<void>) | undefined;
   context.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
     assert.equal(String(input), "https://testnet.mirrornode.hedera.com/api/v1/accounts/" + seller);
+    await whileReadingBalance?.();
     return Response.json({ account: seller, deleted: false, balance: { balance } });
   });
 
@@ -50,6 +53,15 @@ test("serializes checkout reserves and accounts for a paid order still liable fo
     };
     const [first, second] = await Promise.all([issueQuote(args), issueQuote(args)]);
     assert.equal(await treasuryCanQuote(seller, price, supplier), true);
+    whileReadingBalance = async () => {
+      const { rows: [row] } = await database.query(
+        "SELECT pg_try_advisory_xact_lock(hashtext($1)) AS unlocked", ["taskroute-treasury:" + seller],
+      );
+      assert.equal(row.unlocked, true, "The balance request should run outside the treasury lock.");
+    };
+    // Exercise the lock check separately from simultaneous calls to avoid racing a successful transaction.
+    assert.equal(await reserveCheckout({ ...first, amount: "1" }, "native"), false);
+    whileReadingBalance = undefined;
     const attempts = await Promise.all([reserveCheckout(first, "native"), reserveCheckout(second, "evm", evmIntent)]);
     assert.equal(attempts.filter(Boolean).length, 1);
     assert.equal(await treasuryCanQuote(seller, price, supplier), false);
@@ -63,6 +75,12 @@ test("serializes checkout reserves and accounts for a paid order still liable fo
     await database.query("UPDATE " + schema + ".taskroute_orders SET status='refund_pending' WHERE id=$1", [reserved.id]);
     assert.equal(await reserveCheckout(unreserved, "evm", evmIntent), false);
     balance = 16_000_000;
+    whileReadingBalance = async () => {
+      await database.query("UPDATE " + schema + ".taskroute_orders SET supplier_cost=1000000,updated_at=clock_timestamp() WHERE id=$1",
+        [reserved.id]);
+    };
+    assert.equal(await reserveCheckout(unreserved, "evm", evmIntent), false, "Do not use a balance read concurrent with recorded spend.");
+    whileReadingBalance = undefined;
     // Repeated preparation by the same buyer and proof reuses the original reservation.
     assert.equal(await reserveCheckout(unreserved, "evm", evmIntent), true);
     assert.equal(await reserveCheckout(unreserved, "evm", evmIntent), true);

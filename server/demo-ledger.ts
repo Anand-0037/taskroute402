@@ -7,18 +7,52 @@ import { vouchAsset, vouchTransferMatches } from "./vouch";
 export type LedgerOrder = Pick<StoredOrder,
   "id" | "pair" | "status" | "amount" | "pay_to" | "buyer_account" | "payment_tx" | "settlement_verified" |
   "supplier_tx" | "supplier_intent" | "supplier_cost" | "refund_tx" | "refund_amount" | "refund_fee" | "updated_at"> &
-  Partial<Pick<StoredOrder,"supplier_provider" | "supplier_spend_atomic">>;
+  Partial<Pick<StoredOrder, "supplier_provider" | "supplier_spend_atomic" | "delivered_at">> & {
+    subcontract_kind?: string | null;
+    subcontracts?: LedgerSubcontract[];
+    failedRefunds?: LedgerFailedRefund[];
+  };
+export type LedgerSubcontract = {
+  order_id: string;
+  position: number;
+  budget_tinybars: string;
+  transaction_id: string | null;
+  provider: string | null;
+  attempted_tinybars: string | null;
+  status: "pending" | "confirmed" | "failed" | "operator_review" | null;
+  has_validated_result: boolean;
+};
+export type LedgerFailedRefund = {
+  order_id: string; transaction_id: string; fee: string;
+  consensus_at: string; failure_code: string; replacement_tx: string | null;
+};
+export type LedgerUnmatchedEvmTransfer = {
+  order_id: string; transaction_id: string; seller: string; buyer: string; amount: string;
+  consensus_at: string; recorded_at: Date; refund_tx: string | null; refund_fee: string | null;
+};
 export type Counterparty = "builder-controlled" | "independent-attested" | "unclassified";
 type TransactionRole = "buyer" | "supplier" | "refund";
-const roles = ["buyer", "supplier", "refund"] as const;
+
 type Evidence = {
   transactionId: string; consensusTimestamp: string; result: string;
   name: string; transfers: unknown[]; chargedFee: bigint | null; payload: unknown;
   duplicateFees: { consensusTimestamp: string; fee: bigint | null }[];
 };
 
-function transactionFor(order: LedgerOrder, role: TransactionRole) {
-  return role === "buyer" ? order.payment_tx : role === "supplier" ? order.supplier_tx : order.refund_tx;
+function orderReferences(order: LedgerOrder): {
+  role: TransactionRole; reference: string | null; subcontract?: LedgerSubcontract; failedRefund?: LedgerFailedRefund;
+}[] {
+  const suppliers = order.subcontract_kind ? (order.subcontracts ?? []).map(subcontract => ({
+    role: "supplier" as const, reference: subcontract.transaction_id, subcontract,
+  })) : [{ role: "supplier" as const, reference: order.supplier_tx }];
+  const archived = (order.failedRefunds ?? []).map(failedRefund => ({
+    role: "refund" as const, reference: failedRefund.transaction_id, failedRefund,
+  }));
+  const latestRefundKey = order.refund_tx && supplierTransactionKey(order.refund_tx);
+  const latestIsArchived = latestRefundKey && archived.some(entry => supplierTransactionKey(entry.reference) === latestRefundKey);
+  const activeRefund = order.refund_tx && !latestIsArchived
+    ? [{ role: "refund" as const, reference: order.refund_tx }] : [];
+  return [{ role: "buyer", reference: order.payment_tx }, ...suppliers, ...archived, ...activeRefund];
 }
 
 export function toNanos(time: Date) {
@@ -57,14 +91,25 @@ export function readEvidence(reference: string, payload: unknown): Evidence | nu
   };
 }
 
-export async function fetchOrderEvidence(orders: LedgerOrder[], end: Date) {
-  const references = [...new Set(orders.flatMap(order => roles.map(role => transactionFor(order, role)))
-    .filter((ref): ref is string => ref !== null && transactionStartsBefore(ref, end)))];
+export async function fetchOrderEvidence(orders: LedgerOrder[], end: Date, unmatched: LedgerUnmatchedEvmTransfer[] = []) {
+  const aliases = new Map<string, Set<string>>();
+  const references = [
+    ...orders.flatMap(order => orderReferences(order).map(entry => entry.reference)),
+    ...unmatched.flatMap(transfer => [transfer.transaction_id, transfer.refund_tx]),
+  ];
+  for (const reference of references) {
+    if (reference === null || !transactionStartsBefore(reference, end)) continue;
+    const transactionId = supplierTransactionKey(reference)!;
+    const group = aliases.get(transactionId) ?? new Set<string>();
+    group.add(reference);
+    aliases.set(transactionId, group);
+  }
+  const unique = [...aliases.keys()];
   const evidence = new Map<string, Evidence | null>();
   // Limit concurrent requests to the read-only public Mirror Node.
-  for (let index = 0; index < references.length; index += 4) {
-    const batch = await Promise.all(references.slice(index, index + 4).map(async (reference) => {
-      const url = "https://testnet.mirrornode.hedera.com/api/v1/transactions/" + supplierTransactionKey(reference);
+  for (let index = 0; index < unique.length; index += 4) {
+    const batch = await Promise.all(unique.slice(index, index + 4).map(async (reference) => {
+      const url = "https://testnet.mirrornode.hedera.com/api/v1/transactions/" + reference;
       try {
         const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(6500) });
         return [reference, response.ok ? readEvidence(reference, await response.json()) : null] as const;
@@ -72,12 +117,21 @@ export async function fetchOrderEvidence(orders: LedgerOrder[], end: Date) {
         return [reference, null] as const;
       }
     }));
-    for (const [reference, record] of batch) evidence.set(reference, record);
+    for (const [reference, record] of batch) {
+      for (const alias of aliases.get(reference)!) evidence.set(alias, record);
+    }
   }
   return evidence;
 }
 
-function principal(order: LedgerOrder, role: TransactionRole, record: Evidence) {
+function principal(order: LedgerOrder, role: TransactionRole, record: Evidence, subcontract?: LedgerSubcontract,
+  failedRefund?: LedgerFailedRefund) {
+  if (failedRefund) {
+    if (!order.buyer_account) return null;
+    const receipt = refundReceipt(record.payload, record.transactionId, order.pay_to, order.buyer_account, order.amount);
+    return receipt.status === "failed" && receipt.fee === failedRefund.fee &&
+      receipt.consensusTimestamp === failedRefund.consensus_at && receipt.failureCode === failedRefund.failure_code ? 0n : null;
+  }
   if (record.result !== "SUCCESS") return 0n;
   const paid = BigInt(order.amount);
   const sellerNet = mirrorAccountNet(record.transfers, order.pay_to);
@@ -88,13 +142,15 @@ function principal(order: LedgerOrder, role: TransactionRole, record: Evidence) 
     return (native || evm) && sellerNet === paid ? paid : null;
   }
   if (role === "supplier") {
-    if (order.supplier_provider === "vouch") {
+    if (!subcontract && order.supplier_provider === "vouch") {
       return order.supplier_spend_atomic && vouchTransferMatches(record.payload,
         record.transactionId, order.pay_to, order.supplier_spend_atomic) ? 0n : null;
     }
-    const amount = BigInt(order.supplier_intent);
+    const provider = subcontract ? subcontract.provider : order.supplier_provider ?? "oracle7";
+    if (provider !== "oracle7" && provider !== "rhizo") return null;
+    const amount = BigInt(subcontract ? subcontract.attempted_tinybars ?? "0" : order.supplier_intent);
     return amount > 0n && record.name === "CRYPTOTRANSFER" && sellerNet === -amount &&
-      mirrorAccountNet(record.transfers, order.supplier_provider === "rhizo" ? rhizoPayTo : supplierPayTo) === amount ? amount : null;
+      mirrorAccountNet(record.transfers, provider === "rhizo" ? rhizoPayTo : supplierPayTo) === amount ? amount : null;
   }
   if (!order.buyer_account) return null;
   return refundReceipt(record.payload, record.transactionId, order.pay_to, order.buyer_account, order.amount)
@@ -105,9 +161,35 @@ function consensusNanos({ consensusTimestamp }: { consensusTimestamp: string }) 
   return BigInt(consensusTimestamp.replace(".", ""));
 }
 
+function verifiedSubcontracts(
+  order: LedgerOrder, evidence: Map<string, Evidence | null>, buyer: Evidence, deliveredAt: Date,
+  referenceCounts: Map<string, number>,
+) {
+  const steps = [...(order.subcontracts ?? [])].sort((first, second) => first.position - second.position);
+  if (order.subcontract_kind !== "market_brief" || steps.length !== 2 || order.refund_tx ||
+      referenceCounts.get(buyer.transactionId) !== 1) return false;
+  let previous = consensusNanos(buyer);
+  let total = 0n;
+  for (const [index, step] of steps.entries()) {
+    const record = step.transaction_id ? evidence.get(step.transaction_id) : null;
+    const expectedProvider = index === 0 ? "oracle7" : "rhizo";
+    if (step.order_id !== order.id || step.position !== index + 1 || step.provider !== expectedProvider ||
+        step.status !== "confirmed" || !step.has_validated_result || record?.result !== "SUCCESS" ||
+        referenceCounts.get(record.transactionId) !== 1) return false;
+    const time = consensusNanos(record);
+    const amount = principal(order, "supplier", record, step);
+    if (amount === null || amount <= 0n || amount > BigInt(step.budget_tinybars) ||
+        time <= previous || time > toNanos(deliveredAt)) return false;
+    previous = time;
+    total += amount;
+  }
+  return total === BigInt(order.supplier_cost);
+}
+
 export function summarizeDemoLedger(
   orders: LedgerOrder[], evidence: Map<string, Evidence | null>, from: Date, to: Date,
-  counterparties: Map<string, Counterparty>,
+  counterparties: Map<string, Counterparty>, builderAccounts: ReadonlySet<string> = new Set(),
+  unmatched: LedgerUnmatchedEvmTransfer[] = [],
 ) {
   const fromNanos = toNanos(from);
   const toNanosBound = toNanos(to);
@@ -118,36 +200,64 @@ export function summarizeDemoLedger(
     buyerPaymentsInPeriodAwaitingDeliveryOrRefundAsOfExport: 0n,
     sellerNetworkFees: 0n, externallyPaidNetworkFees: 0n, sellerNetTransferMovement: 0n,
     supplierTestUsdcAtomic: 0n, vouchBudgetedHbarEquivalentTinybars: 0n,
+    unmatchedEvmDeposits: 0n, unmatchedEvmRefundPrincipal: 0n,
+    unmatchedEvmDepositsInPeriodWithNoRecordedRefundAsOfExport: 0n,
     realRevenue: 0n,
   };
-  const unresolved: { orderId: string; role: TransactionRole | "delivery"; transactionId?: string; reason: string }[] = [];
+  type UnmatchedRole = "unmatched-evm-deposit" | "unmatched-evm-refund";
+  const unresolved: { orderId: string; role: TransactionRole | UnmatchedRole | "delivery"; transactionId?: string; reason: string }[] = [];
   const rows = [];
   const observedRefs = new Set<string>();
   const observedDuplicateFees = new Set<string>();
+  const unmatchedDeposits = new Set(unmatched.map(transfer => supplierTransactionKey(transfer.transaction_id)));
+
+  const referenceCounts = new Map<string, number>();
+  for (const reference of [
+    ...orders.flatMap(order => orderReferences(order).map(entry => entry.reference)),
+    ...unmatched.flatMap(transfer => [transfer.transaction_id, transfer.refund_tx]),
+  ]) {
+    const transactionId = reference && supplierTransactionKey(reference);
+    if (transactionId) referenceCounts.set(transactionId, (referenceCounts.get(transactionId) ?? 0) + 1);
+  }
 
   for (const order of orders) {
-    const classification = counterparties.get(order.id) ?? "unclassified";
+    const buyer = order.buyer_account;
+    const classification = buyer && (buyer === order.pay_to || builderAccounts.has(buyer))
+      ? "builder-controlled" : counterparties.get(order.id) ?? "unclassified";
     const updated = order.updated_at.getTime();
-    const deliveredInWindow = order.status === "delivered" && updated >= from.getTime() && updated < to.getTime();
+    const deliveredAt = order.status === "delivered" ? order.delivered_at : null;
+    const deliveredInWindow = deliveredAt && deliveredAt >= from && deliveredAt < to;
     const buyerRecord = order.payment_tx ? evidence.get(order.payment_tx) : undefined;
+    const issueCount = unresolved.length;
     let recognized = 0n;
     if (deliveredInWindow) {
-      if (order.settlement_verified && buyerRecord && buyerRecord.result === "SUCCESS" &&
-          consensusNanos(buyerRecord) <= toNanos(order.updated_at) && principal(order, "buyer", buyerRecord) === BigInt(order.amount)) {
+      if (!order.settlement_verified || !buyerRecord || buyerRecord.result !== "SUCCESS" ||
+          referenceCounts.get(buyerRecord.transactionId) !== 1 || unmatchedDeposits.has(buyerRecord.transactionId) ||
+          consensusNanos(buyerRecord) > toNanos(deliveredAt) ||
+          principal(order, "buyer", buyerRecord) !== BigInt(order.amount)) {
+        unresolved.push({ orderId: order.id, role: "delivery", reason: "Delivery has no matching indexed buyer settlement." });
+      } else if (order.subcontract_kind && !verifiedSubcontracts(order, evidence, buyerRecord, deliveredAt, referenceCounts)) {
+        unresolved.push({ orderId: order.id, role: "delivery", reason: "Delivery does not have two distinct reconciled subcontract purchases and results." });
+      } else {
         recognized = BigInt(order.amount);
         totals.recognizedTestnetReceipts += recognized;
         if (classification === "builder-controlled") totals.builderControlledTestnetReceipts += recognized;
         else if (classification === "independent-attested") totals.independentAttestedTestnetReceipts += recognized;
         else totals.unclassifiedTestnetReceipts += recognized;
-      } else {
-        unresolved.push({ orderId: order.id, role: "delivery", reason: "Delivery has no matching indexed buyer settlement." });
+      }
+    }
+
+    if (deliveredInWindow && !order.subcontract_kind && order.supplier_tx && buyerRecord) {
+      const purchase = evidence.get(order.supplier_tx);
+      if (purchase?.result === "SUCCESS" && (referenceCounts.get(purchase.transactionId) !== 1 ||
+          consensusNanos(purchase) <= consensusNanos(buyerRecord) || consensusNanos(purchase) > toNanos(deliveredAt))) {
+        unresolved.push({ orderId: order.id, role: "delivery",
+          reason: "The supplier transfer must be unique and settle after the buyer payment and before or at delivery." });
       }
     }
 
     const entries = [];
-    const issueCount = unresolved.length;
-    for (const role of roles) {
-      const reference = transactionFor(order, role);
+    for (const { role, reference, subcontract, failedRefund } of orderReferences(order)) {
       if (!reference) continue;
       if (!supplierTransactionKey(reference)) {
         if (updated >= from.getTime() && updated < to.getTime()) {
@@ -191,8 +301,8 @@ export function summarizeDemoLedger(
       }
       observedRefs.add(record.transactionId);
 
-      const amount = principal(order, role, record);
-      const isVouch = role === "supplier" && order.supplier_provider === "vouch";
+      const amount = principal(order, role, record, subcontract, failedRefund);
+      const isVouch = role === "supplier" && !subcontract && order.supplier_provider === "vouch";
       const tokenAmount = isVouch && record.result === "SUCCESS" && amount !== null
         ? BigInt(order.supplier_spend_atomic ?? "0") : 0n;
       if (tokenAmount > 0n) {
@@ -220,7 +330,8 @@ export function summarizeDemoLedger(
         }
         if (role === "refund") totals.refundPrincipal += amount;
         const recordedPrincipal = role === "buyer" ? (order.settlement_verified ? order.amount : "0") :
-          role === "supplier" ? (isVouch ? "0" : order.supplier_cost) : order.refund_amount;
+          role === "supplier" ? (subcontract ? (subcontract.status === "confirmed" ? subcontract.attempted_tinybars ?? "0" : "0")
+            : isVouch ? "0" : order.supplier_cost) : failedRefund ? "0" : order.refund_amount;
         if (BigInt(recordedPrincipal) !== amount || (isVouch && tokenAmount > 0n && order.supplier_cost !== order.supplier_intent) || (role === "refund" && amount > 0n && BigInt(order.refund_fee) !== fee)) {
           unresolved.push({ orderId: order.id, role, transactionId: record.transactionId,
             reason: "The order record has not been reconciled to the indexed transfer." });
@@ -228,30 +339,123 @@ export function summarizeDemoLedger(
       }
       entries.push({
         role, transactionId: record.transactionId, consensusTimestamp: record.consensusTimestamp,
+        ...(subcontract && { position: subcontract.position, provider: subcontract.provider, attemptStatus: subcontract.status }),
         hashScan: "https://hashscan.io/testnet/transaction/" + record.consensusTimestamp,
         status: record.result, principalTinybars: amount?.toString() ?? null,
+        ...(failedRefund && { archivedFailedRefund: true, replacementTransactionId: failedRefund.replacement_tx }),
         ...(isVouch && { token: vouchAsset, tokenAtomicAmount: amount === null ? null : tokenAmount.toString(),
           budgetedHbarEquivalentTinybars: tokenAmount > 0n ? order.supplier_intent : null }),
         networkFeeTinybars: record.chargedFee?.toString() ?? null, feePayer: sellerPaysFee ? "seller" : "external",
       });
     }
 
+    if (order.status === "delivered" && !deliveredAt &&
+        (entries.length > 0 || (updated >= from.getTime() && updated < to.getTime()))) {
+      unresolved.push({ orderId: order.id, role: "delivery", reason: "The recorded delivery has no delivery timestamp." });
+    }
     if (entries.length || deliveredInWindow || issueCount !== unresolved.length) {
       rows.push({ orderId: order.id, pair: order.pair, statusAsOfExport: order.status, counterparty: classification,
-        recognizedTestnetReceiptsTinybars: recognized.toString(), entries });
+        deliveredAt: deliveredAt?.toISOString() ?? null, recognizedTestnetReceiptsTinybars: recognized.toString(),
+        ...(order.subcontract_kind && { subcontractKind: order.subcontract_kind,
+          subcontracts: (order.subcontracts ?? []).map(step => ({
+            position: step.position, provider: step.provider, maximumInputTinybars: step.budget_tinybars,
+            attemptStatus: step.status ?? "not_started", validatedResult: step.has_validated_result,
+            transactionId: step.transaction_id ? supplierTransactionKey(step.transaction_id) : null,
+          })),
+        }), entries });
     }
   }
-  totals.sellerNetTransferMovement = totals.buyerPayments - totals.supplierDebits - totals.refundPrincipal - totals.sellerNetworkFees;
+  const unmatchedEvmTransfers = unmatched.flatMap(transfer => {
+    const windowIncludes = (record: { consensusTimestamp: string }) => {
+      const time = consensusNanos(record);
+      return time >= fromNanos && time < toNanosBound;
+    };
+    const issuesBefore = unresolved.length;
+    const expected = BigInt(transfer.amount);
+    const references: [UnmatchedRole, string | null][] = [
+      ["unmatched-evm-deposit", transfer.transaction_id], ["unmatched-evm-refund", transfer.refund_tx],
+    ];
+    const entries = references.flatMap(([role, reference]) => {
+      if (reference === null) return [];
+      const transactionId = supplierTransactionKey(reference);
+      if (transactionId && !transactionStartsBefore(reference, to)) return [];
+      const issues = (reason: string) => unresolved.push({ orderId: transfer.order_id, role,
+        ...(transactionId && { transactionId }), reason });
+      const record = evidence.get(reference);
+      if (!transactionId || !record) {
+        const recordedInWindow = transfer.recorded_at >= from && transfer.recorded_at < to;
+        const knownConsensusInWindow = /^\d{9,12}\.\d{9}$/.test(transfer.consensus_at) &&
+          windowIncludes({ consensusTimestamp: transfer.consensus_at });
+        const validStart = transactionId && Number(transactionId.split("-")[1]) * 1000 + 120_000 >= from.getTime();
+        if (recordedInWindow || knownConsensusInWindow || validStart) {
+          issues(transactionId ? "No unique indexed primary transaction was available." : "Stored transaction reference is invalid.");
+        }
+        return [];
+      }
+      const sellerPaysFee = record.transactionId.startsWith(transfer.seller + "-");
+      function entry(observation: { consensusTimestamp: string }, result: string, value: bigint | null, fee: bigint | null) {
+        if (fee === null) issues("Network fee is unavailable.");
+        if (sellerPaysFee) totals.sellerNetworkFees += fee ?? 0n;
+        else totals.externallyPaidNetworkFees += fee ?? 0n;
+        return {
+          role, transactionId, consensusTimestamp: observation.consensusTimestamp,
+          hashScan: "https://hashscan.io/testnet/transaction/" + observation.consensusTimestamp,
+          status: result, principalTinybars: value?.toString() ?? null,
+          networkFeeTinybars: fee?.toString() ?? null, feePayer: sellerPaysFee ? "seller" : "external",
+        };
+      }
+      const read = record.duplicateFees.filter(duplicate => {
+        const key = record.transactionId + "/" + duplicate.consensusTimestamp;
+        if (!windowIncludes(duplicate) || observedDuplicateFees.has(key)) return false;
+        observedDuplicateFees.add(key);
+        return true;
+      }).map(duplicate => entry(duplicate, "DUPLICATE_TRANSACTION", 0n, duplicate.fee));
+      if (!windowIncludes(record)) return read;
+      if (observedRefs.has(record.transactionId)) {
+        issues("Transaction reference appeared more than once.");
+        return read;
+      }
+      observedRefs.add(record.transactionId);
+      let principal: bigint | null = null;
+      if (record.result === "SUCCESS" && role === "unmatched-evm-deposit") {
+        const buyerNet = mirrorAccountNet(record.transfers, transfer.buyer);
+        if (record.name === "ETHEREUMTRANSACTION" && record.consensusTimestamp === transfer.consensus_at &&
+            buyerNet !== null && buyerNet <= -expected && mirrorAccountNet(record.transfers, transfer.seller) === expected) {
+          principal = expected;
+          totals.unmatchedEvmDeposits += principal;
+          if (!transfer.refund_tx) totals.unmatchedEvmDepositsInPeriodWithNoRecordedRefundAsOfExport += principal;
+        }
+      } else if (record.result === "SUCCESS") {
+        const refund = refundReceipt(record.payload, transactionId, transfer.seller, transfer.buyer, transfer.amount);
+        if (refund.status === "confirmed") {
+          principal = expected;
+          totals.unmatchedEvmRefundPrincipal += principal;
+          if (refund.fee !== transfer.refund_fee) issues("Stored unmatched refund fee differs from the indexed fee.");
+        }
+      }
+      if (principal === null) issues("Indexed transfers do not match the recorded unmatched payment or refund.");
+      read.push(entry(record, record.result, principal, record.chargedFee));
+      return read;
+    });
+    return entries.length || issuesBefore !== unresolved.length ? [{
+      orderId: transfer.order_id, recordedDispositionAsOfExport: transfer.refund_tx ? "refund-recorded" : "pending",
+      entries,
+    }] : [];
+  });
+  totals.sellerNetTransferMovement = totals.buyerPayments + totals.unmatchedEvmDeposits - totals.supplierDebits -
+    totals.refundPrincipal - totals.unmatchedEvmRefundPrincipal - totals.sellerNetworkFees;
   const independentOrders = rows.filter(order => {
     if (order.counterparty !== "independent-attested" || order.statusAsOfExport !== "delivered" ||
         BigInt(order.recognizedTestnetReceiptsTinybars) <= 0n ||
         unresolved.some(issue => issue.orderId === order.orderId)) return false;
     const buyer = order.entries.find(entry => entry.role === "buyer" && entry.status === "SUCCESS" &&
       BigInt(entry.principalTinybars ?? "0") > 0n);
-    const supplier = order.entries.find(entry => entry.role === "supplier" && entry.status === "SUCCESS" &&
+    const suppliers = order.entries.filter(entry => entry.role === "supplier" && entry.status === "SUCCESS" &&
       (BigInt(entry.principalTinybars ?? "0") > 0n ||
         ("tokenAtomicAmount" in entry && BigInt(entry.tokenAtomicAmount ?? "0") > 0n)));
-    return Boolean(buyer && supplier && buyer.transactionId !== supplier.transactionId &&
+    const expectedInputs = order.subcontractKind === "market_brief" ? 2 : 1;
+    return Boolean(buyer && suppliers.length === expectedInputs &&
+      new Set([buyer.transactionId, ...suppliers.map(entry => entry.transactionId)]).size === expectedInputs + 1 &&
       !order.entries.some(entry => entry.role === "refund" && BigInt(entry.principalTinybars ?? "0") > 0n));
   }).map(order => order.orderId);
   return {
@@ -263,5 +467,6 @@ export function summarizeDemoLedger(
     independentTestnetWork: { reconciledOrderIds: independentOrders,
       note: "Buyer independence is operator-attested. Testnet activity is not real revenue." },
     orders: rows,
+    unmatchedEvmTransfers,
   };
 }

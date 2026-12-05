@@ -40,7 +40,7 @@ function PairingActions({ pairing }: { pairing: { uri: string; qr: string } }) {
   </>;
 }
 
-export function WalletButton({ checkoutReady }: { checkoutReady: boolean }) {
+export function WalletButton({ checkoutReady, checkoutChecking = false }: { checkoutReady: boolean; checkoutChecking?: boolean }) {
   const [setupMessage, setSetupMessage] = useState("");
   const [switching, setSwitching] = useState(false);
 
@@ -63,7 +63,12 @@ export function WalletButton({ checkoutReady }: { checkoutReady: boolean }) {
   }
 
   const dialog = useRef<HTMLDialogElement>(null);
+  const title = useRef<HTMLHeadingElement>(null);
+  const metaMaskButton = useRef<HTMLButtonElement>(null);
+  const pairingButton = useRef<HTMLButtonElement>(null);
+  const chosenWallet = useRef<"metamask" | "walletconnect" | null>(null);
   const { accountId, connecting, message, open, pairing } = useWallet();
+  const phase = pairing ? "pairing" : connecting ? "connecting" : "choices";
 
   useEffect(() => {
     const element = dialog.current;
@@ -72,30 +77,55 @@ export function WalletButton({ checkoutReady }: { checkoutReady: boolean }) {
     if (!open && element.open) element.close();
   }, [open]);
 
+  useEffect(() => {
+    if (!open) {
+      chosenWallet.current = null;
+      return;
+    }
+    if (phase !== "choices") {
+      title.current?.focus();
+    } else if (chosenWallet.current) {
+      const choice = chosenWallet.current === "metamask" ? metaMaskButton : pairingButton;
+      choice.current?.focus();
+      chosenWallet.current = null;
+    }
+  }, [open, phase]);
+
   return (
     <>
-      <button className="wallet-button" type="button" onClick={openWallet} aria-haspopup="dialog">
+      <button className="wallet-button" type="button" onClick={openWallet} aria-haspopup="dialog"
+        aria-label={accountId ? "Wallet connected" : "Connect wallet"}>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" width="18" height="18" aria-hidden="true">
           <path d="M20 8V6a2 2 0 0 0-2-2H6a3 3 0 0 0 0 6h14a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H6a3 3 0 0 1-3-3V7" />
           <path d="M22 13h-6a2 2 0 0 0 0 4h6M17 15h1" />
         </svg>
-        <span>{accountId ? (accountId.startsWith("0x") ? accountId.slice(0, 6) + "…" + accountId.slice(-4) : accountId) : "Connect wallet"}</span>
+        <span className="wallet-button-copy">
+          <span>{accountId ? "Wallet connected" : "Connect wallet"}</span>
+          {accountId && <small>{accountId.startsWith("0x") ? accountId.slice(0, 6) + "…" + accountId.slice(-4) : accountId}</small>}
+        </span>
       </button>
       <dialog ref={dialog} className="wallet-dialog" aria-labelledby="wallet-title" onClose={closeWallet}>
         <form method="dialog"><button className="dialog-close" aria-label="Close wallet dialog">×</button></form>
         <span className="chain"><span aria-hidden="true">H</span> Hedera testnet</span>
-        <h2 id="wallet-title">{accountId ? "Connected wallet" : "Connect wallet"}</h2>
-        <p>{checkoutReady ? "Use a wallet with test HBAR. TaskRoute orders use HBAR, even when we pay a supplier in another asset."
-          : "You can connect a wallet now. Payments are temporarily unavailable while checkout is offline."}</p>
+        <h2 ref={title} tabIndex={-1} id="wallet-title">{pairing ? "Pair HashPack or Kabila" : accountId ? "Connected wallet" : "Connect wallet"}</h2>
+        <p>TaskRoute orders use test HBAR. {accountId ? "This wallet is connected to Hedera testnet." : "Choose a wallet with a Hedera testnet account."}</p>
+        {checkoutChecking && <p role="status">Checking payment availability…</p>}
+        {!checkoutChecking && !checkoutReady && <p className="checkout-notice"><strong>Checkout unavailable</strong> · Price previews and free lookups are available.</p>}
         {accountId && <p>{accountId}</p>}
         {message && <div className="wallet-status" role="status">{message}</div>}
         {pairing && <PairingActions key={pairing.uri} pairing={pairing} />}
         {accountId && <button className="outline-button wallet-action" type="button" onClick={disconnectWallet}>Disconnect wallet</button>}
         {!accountId && !connecting && !pairing && <div className="wallet-options">
-          <button className="outline-button wallet-action" type="button" disabled={switching} onClick={connectMetaMask}>MetaMask</button>
+          <button ref={metaMaskButton} className="outline-button wallet-action" type="button" disabled={switching} onClick={() => {
+            chosenWallet.current = "metamask";
+            void connectMetaMask();
+          }}>MetaMask</button>
           <button className="text-link" type="button" disabled={switching} onClick={setupMetaMask}>Add or switch to Hedera Testnet</button>
-          {walletConnectAvailable && <button className="outline-button wallet-action" type="button" disabled={switching}
-            onClick={connectWalletConnect}>HashPack or Kabila</button>}
+          {walletConnectAvailable && <button ref={pairingButton} className="outline-button wallet-action" type="button" disabled={switching}
+            onClick={() => {
+              chosenWallet.current = "walletconnect";
+              void connectWalletConnect();
+            }}>HashPack or Kabila</button>}
         </div>}
         {setupMessage && <p role="status">{setupMessage}</p>}
         <div className="wallet-help">

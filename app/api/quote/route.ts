@@ -4,5 +4,5 @@ export const runtime = "nodejs";
 
 export async function POST(request: Request) {
   const input: unknown = await request.json().catch(() => null);
-  return quoteRequest(input);
+  return quoteRequest(input, true);
 }

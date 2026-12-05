@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { verifyMessage } from "ethers";
 import { evmAddress, evmChain, evmHash, evmIntentMessage, evmPaymentData } from "@/lib/evm-checkout";
-import { accessToken, findEvmIntent, findOrder, recordEvmPayment, reserveCheckout } from "./orders";
+import { accessToken, findEvmIntent, findOrder, publicOrderStatus, recordEvmPayment, reserveCheckout } from "./orders";
 import { workerReady } from "./worker-readiness";
 import { mirrorTransferAmount } from "./worker-supplier";
 
@@ -22,7 +22,7 @@ function reply(body: object, status = 200) {
 
 function receipt(order: NonNullable<Awaited<ReturnType<typeof findOrder>>>) {
   const token = accessToken(order);
-  return token ? reply({ orderId: order.id, status: order.status, accessToken: token }) :
+  return token ? reply({ orderId: order.id, status: publicOrderStatus(order.status), accessToken: token }) :
     reply({ message: "Hedera confirmed this payment. Order access is temporarily unavailable. Keep this payment reference." }, 503);
 }
 
@@ -39,6 +39,26 @@ export function validEvmPreparation(id: string, amount: string, body: unknown) {
   }
 }
 
+function quoteValue(amount: string) {
+  return "0x" + (BigInt(amount) * 10_000_000_000n).toString(16);
+}
+
+export async function evmPaymentTerms(id: string) {
+  const order = await findOrder(id);
+  if (!order) return reply({ message: "Quote not found." }, 404);
+  if (order.status !== "quoted" || order.expires_at.getTime() <= Date.now()) {
+    return reply({ message: "Find services again for a fresh quote." }, 410);
+  }
+  if (!await workerReady(order.pay_to, (order.supplier_provider === "rhizo" || order.subcontract_kind === "market_brief"))) {
+    return reply({ message: "Fulfillment is offline. No payment was requested." }, 503);
+  }
+  const seller = await mirrorGet("/accounts/" + order.pay_to);
+  if (seller?.account !== order.pay_to || seller.deleted !== false || !evmAddress.test(seller.evm_address ?? "")) {
+    return reply({ message: "MetaMask checkout is unavailable." }, 503);
+  }
+  return reply({ to: seller.evm_address, value: quoteValue(order.amount) });
+}
+
 export async function evmCheckout(request: Request, id: string) {
   const order = await findOrder(id);
   if (!order) return reply({ message: "Quote not found." }, 404);
@@ -49,7 +69,7 @@ export async function evmCheckout(request: Request, id: string) {
     }
     const intent = validEvmPreparation(id, order.amount, body);
     if (!intent) return reply({ message: "Confirm the checkout preparation signature in the paying wallet." }, 400);
-    if (!await workerReady(order.pay_to, order.supplier_provider === "rhizo")) {
+    if (!await workerReady(order.pay_to, (order.supplier_provider === "rhizo" || order.subcontract_kind === "market_brief"))) {
       return reply({ message: "Fulfillment is offline. No payment was requested." }, 503);
     }
     const [seller, buyer] = await Promise.all([
@@ -74,7 +94,7 @@ export async function evmCheckout(request: Request, id: string) {
       return reply({ message: "The checkout hold expired before payment. Get a fresh quote." }, 410);
     }
     return reply({
-      to: seller.evm_address, value: "0x" + (BigInt(order.amount) * 10_000_000_000n).toString(16),
+      to: seller.evm_address, value: quoteValue(order.amount),
       expiresAt: reserved.treasury_hold_until.toISOString(),
     });
   }

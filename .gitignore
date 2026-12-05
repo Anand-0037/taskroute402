@@ -7,3 +7,6 @@ next-env.d.ts
 *.tsbuildinfo
 coverage/
 .local/
+/digest.txt
+/test-results/
+/playwright-report/

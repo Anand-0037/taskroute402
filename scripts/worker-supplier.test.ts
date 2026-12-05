@@ -31,12 +31,26 @@ test("matches one requested market and confirms the response names it", () => {
   assert.equal(supplierTransactionKey("0.0.123@1796400000.1234"), "0.0.123-1796400000-000001234");
 });
 
+test("rejects stale, future and malformed observation times and labels missing observations", () => {
+  const now = Date.now();
+  const snapshot = { pair: "ETH-USD", price: 2000 };
+  const valid = new Date(now - 60_000).toISOString();
+  const floor = now - 120_000;
+  assert.ok(marketResult("ETH-USD", { ...snapshot, observedAt: valid }, undefined, floor).includes("Observed: " + valid));
+  assert.match(marketResult("ETH-USD", snapshot, undefined, floor), /Source observation time was unavailable/);
+  for (const observedAt of [new Date(floor - 1).toISOString(), new Date(now + 300_000).toISOString(), "today"]) {
+    assert.throws(() => marketResult("ETH-USD", { ...snapshot, observedAt }, undefined, floor), /invalid or stale/);
+  }
+});
+
 test("a combined market and sentiment request never opens checkout for only the snapshot", async (context) => {
   const upstream = context.mock.method(globalThis, "fetch", async () => {
     throw new Error("An unsupported order must not check a supplier");
   });
   for (const task of [
     "Get current BTC/USD price and summarize recent Bitcoin news sentiment",
+    "Get current BTC/USD price with a maximum age of 5 minutes",
+    "Get current BTC/USD price within the past 60 seconds",
     "Get the BTC/USD market snapshot and add tomorrow's price forecast",
     "Get a market price for ETH and produce a video with captions",
   ]) {

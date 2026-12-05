@@ -1,9 +1,7 @@
 import Image from "next/image";
 import Link from "next/link";
-import { RequestForm } from "./components/request-form";
-import { WalletButton } from "./components/wallet-button";
-import { checkoutBlocker } from "@/server/checkout-readiness";
-import { capabilities, isCapabilityNetwork, paymentNetwork } from "@/lib/capabilities";
+import { HomeCheckout, HomeRequest, HomeWallet, PaidAvailability } from "./components/home-checkout";
+import { capabilities, isCapabilityNetwork, marketPairs, marketSnapshot, needsRhizoWorker, paymentNetwork } from "@/lib/capabilities";
 
 import { homeDescription, pageMetadata, publicOrigin, siteName } from "@/lib/site";
 
@@ -12,22 +10,22 @@ export const dynamic = "force-dynamic";
 export const metadata = pageMetadata("/", "TaskRoute 402 | Subcontracting agent on Hedera", homeDescription);
 
 const links = [
-  { name: "Capabilities", href: "#capabilities" },
+  { name: "Capabilities", href: "/capabilities" },
   { name: "How it works", href: "#how-it-works" },
   { name: "For agents", href: "#for-agents" },
   { name: "Docs", href: "/docs" },
 ];
 
-export default async function Home({ searchParams }: { searchParams: Promise<{ capability?: string; network?: string }> }) {
-  const { capability, network } = await searchParams;
+export default async function Home({ searchParams }: { searchParams: Promise<{ capability?: string; network?: string; pair?: string }> }) {
+  const { capability, network, pair } = await searchParams;
   const initialNetwork = isCapabilityNetwork(network) ? network : paymentNetwork;
-  const initialTask = capabilities.find(({ id }) => id === capability)?.exampleTask;
-  const blocker = await checkoutBlocker();
-  const checkoutReady = blocker === null;
-  const reservePaused = blocker === "reserve" || blocker === "reserve_unverified";
+  const marketPair = capability === marketSnapshot.id && marketPairs.find(value => value === pair);
+  const selected = capabilities.find(({ id }) => id === capability);
+  const initialTask = marketPair ? "Get a current " + marketPair.replace("-", "/") + " market snapshot"
+    : selected?.exampleTask;
   const website = publicOrigin && { "@context": "https://schema.org", "@type": "WebSite", name: siteName, url: publicOrigin + "/", description: homeDescription };
   return (
-    <>
+    <HomeCheckout>
       {website && <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(website).replaceAll("<", "\\u003c") }} />}
       <a className="skip-link" href="#request">Skip to request</a>
       <header className="topbar">
@@ -36,38 +34,39 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ c
             <Image src="/taskroute-mark.png" width={35} height={35} alt="" priority />
             <span>TaskRoute<span className="brand-number">402</span></span>
           </Link>
+          <HomeWallet />
           <nav aria-label="Main navigation">
             {links.map(({ name, href }) => <a href={href} key={href}>{name}</a>)}
           </nav>
-          <WalletButton checkoutReady={checkoutReady} />
         </div>
       </header>
       <main>
-        <RequestForm checkoutReady={checkoutReady} reservePaused={reservePaused} initialTask={initialTask} initialNetwork={initialNetwork} heroCopy={
+        <HomeRequest key={[capability, initialNetwork, marketPair].join(":")} initialTask={initialTask} initialNetwork={initialNetwork} heroCopy={
           <div className="hero-copy">
-            <h1 id="headline">Hire an agent to<br className="desktop-break" />{" "}get work done.</h1>
-            <p>Describe the job and approve one fixed price. TaskRoute hires x402 suppliers, pays them from its own Hedera account, and delivers the result.</p>
-            <div className="hero-actions">
-              <a className="primary-button" href="#task">Start a request <span aria-hidden="true">↘</span></a>
-              <a className="text-link" href="#capabilities">Browse capabilities <span aria-hidden="true">→</span></a>
-            </div>
+            <h1 id="headline">{selected?.label ?? "Get a crypto price snapshot"}</h1>
+            <p>{selected?.description ?? "Pick a pair to price a sourced USD snapshot, or describe another task. You can preview the cost without a wallet."}</p>
+            <Link className="workspace-link" href="/capabilities">Browse capabilities <span aria-hidden="true">↗</span></Link>
           </div>
         } />
         <section id="capabilities" className="section shell" aria-labelledby="capabilities-title">
-          <div className="section-heading">
-            <h2 id="capabilities-title">Explore capabilities</h2>
-            <p>Explore the work TaskRoute can deliver and the free tools for finding suppliers.</p>
+          <div className="section-heading capability-heading">
+            <div>
+              <h2 id="capabilities-title">Explore capabilities</h2>
+              <p>See what you can order and which tools are free to use.</p>
+            </div>
+            <Link className="outline-button" href="/capabilities">View all capabilities <span aria-hidden="true">↗</span></Link>
           </div>
           <div className="capability-list">
-            {capabilities.map((service) => (
-              <article className="capability" key={service.id}>
-                <div>
-                  <h3><Link className="text-link" href={service.page}>{service.label}</Link></h3>
+            {capabilities.map((service) => {
+              return (
+                <article className="capability" key={service.id}>
+                  {service.requiresPayment ? <PaidAvailability requiresRhizo={needsRhizoWorker(service.id)} />
+                    : <span className="format" data-free>Free · {service.format}</span>}
+                  <h3><Link className="text-link" href={service.page}>{service.label} <span aria-hidden="true">↗</span></Link></h3>
                   <p>{service.description}</p>
-                </div>
-                <span className="format">{service.requiresPayment ? "Testnet · Paid" : "Testnet & mainnet · Free " + service.format}</span>
-              </article>
-            ))}
+                </article>
+              );
+            })}
           </div>
         </section>
         <section id="how-it-works" className="tinted-section" aria-labelledby="how-title">
@@ -77,7 +76,7 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ c
             </div>
             <ol className="steps">
               <li><h3>Write the job</h3><p>Describe the result you need, your deadline, and your price limit. We quote supported jobs after checking a live supplier price.</p></li>
-              <li><h3>Approve one price</h3><p>After you pay, TaskRoute buys the approved x402 input from its own Hedera account. Supplier costs are ours to manage.</p></li>
+              <li><h3>Approve one price</h3><p>After you pay, TaskRoute buys the approved x402 inputs from its own Hedera account. Supplier costs are ours to manage.</p></li>
               <li><h3>Get a result or resolution</h3><p>Open the finished result and receipt. If delivery fails, we reconcile the supplier payment before refunding a confirmed failed order.</p></li>
             </ol>
             <p className="economics-note"><strong>How TaskRoute earns a margin</strong><br />TaskRoute keeps what remains of the agreed price after paying suppliers and covering fees, operating costs, and refunds.</p>
@@ -94,6 +93,6 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ c
       <footer className="site-footer">
         <div className="shell footer-inner"><span>TaskRoute 402</span><a href="#request">New request <span aria-hidden="true">↑</span></a></div>
       </footer>
-    </>
+    </HomeCheckout>
   );
 }
