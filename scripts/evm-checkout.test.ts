@@ -13,9 +13,11 @@ const secret = "1".repeat(64);
 const proof = createHash("sha256").update(secret).digest("hex");
 const wallet = Wallet.createRandom();
 const from = wallet.address.toLowerCase();
+const otherAddress = "0x" + "4".repeat(40);
 const amount = "2000000";
 const seller = "0.0.1234";
 const buyer = "0.0.9876";
+const numericSender = "0x" + (9876).toString(16).padStart(40, "0");
 const to = "0x" + "2".repeat(40);
 const mirrorOrigin = "https://testnet.mirrornode.hedera.com/api/v1";
 
@@ -77,13 +79,17 @@ test("EVM checkout bounds reserve, preserves interrupted payments, and records l
   const transaction = (timestamp: string) => "0.0.7890-" + timestamp.replace(".", "-");
   let balance = 50_000_000;
   let buyerBalance = 30_000_000;
+  let debitedBuyer = buyer;
   context.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
     const url = String(input);
     assert.ok(url.startsWith(mirrorOrigin));
     const api = new URL(url);
     const path = api.pathname.replace("/api/v1", "");
     if (path === "/accounts/" + seller) return Response.json({ account: seller, deleted: false, evm_address: to, balance: { balance } });
-    if (path === "/accounts/" + from) return Response.json({ account: buyer, deleted: false, balance: { balance: buyerBalance } });
+    if (path === "/accounts/" + from || path === "/accounts/" + numericSender) {
+      return Response.json({ account: buyer, deleted: false, evm_address: from, balance: { balance: buyerBalance } });
+    }
+    if (path === "/accounts/" + otherAddress) return Response.json({ account: "0.0.4444", deleted: false });
     if (path.startsWith("/contracts/results/")) {
       const hash = path.split("/").at(-1)!;
       const payment = payments.get(hash);
@@ -97,7 +103,10 @@ test("EVM checkout bounds reserve, preserves interrupted payments, and records l
       const timestamp = api.searchParams.get("timestamp")!;
       return Response.json({ transactions: [{
         name: "ETHEREUMTRANSACTION", result: "SUCCESS", nonce: 0, consensus_timestamp: timestamp,
-        transaction_id: transaction(timestamp), transfers: [{ account: seller, amount: Number(amount) }],
+        transaction_id: transaction(timestamp), transfers: [
+          { account: seller, amount: Number(amount) },
+          { account: debitedBuyer, amount: -Number(amount) - 100 },
+        ],
       }] });
     }
     assert.fail("unexpected Mirror request " + path);
@@ -147,7 +156,7 @@ test("EVM checkout bounds reserve, preserves interrupted payments, and records l
     assert.equal((await call(first.id, { hash: primary, secret })).status, 425);
 
     const now = futureSeconds(Date.now() + 100);
-    payments.set(wrongWallet, { order: first.id, timestamp: now, from: "0x" + "4".repeat(40) });
+    payments.set(wrongWallet, { order: first.id, timestamp: now, from: otherAddress });
     assert.equal((await call(first.id, { hash: wrongWallet, secret })).status, 422);
 
     // The worker going offline must not block recording funds already transferred.
@@ -156,7 +165,10 @@ test("EVM checkout bounds reserve, preserves interrupted payments, and records l
       "treasury_hold_until=now()-interval '1 second' WHERE id=$1 " +
       "RETURNING EXTRACT(EPOCH FROM now()-interval '1 minute')::numeric(20,9)::text AS consensus", [first.id]);
     // Consensus was during the hold even though Mirror Node did not index it until after expiry.
-    payments.set(primary, { order: first.id, timestamp: timely.rows[0].consensus, from });
+    payments.set(primary, { order: first.id, timestamp: timely.rows[0].consensus, from: numericSender });
+    debitedBuyer = "0.0.4444";
+    assert.equal((await call(first.id, { hash: primary, secret })).status, 422);
+    debitedBuyer = buyer;
     const paid = await call(first.id, { hash: primary, secret });
     assert.equal(paid.status, 200);
     const receipt = await paid.json();

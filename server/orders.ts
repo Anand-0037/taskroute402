@@ -733,9 +733,9 @@ export async function recordReconciledSupplierFailure(id: string, seller: string
 }
 
 export async function recordEvmPayment(payment: {
-  id: string; seller: string; buyer: string; from: string; transaction: string; hash: string; proof: string; consensusAt: string;
+  id: string; seller: string; buyer: string; preparedAddress: string | null; transaction: string; hash: string; proof: string; consensusAt: string;
 }) {
-  const { id, seller, buyer, from, transaction, hash, proof, consensusAt } = payment;
+  const { id, seller, buyer, preparedAddress, transaction, hash, proof, consensusAt } = payment;
   const fingerprint = "evm:" + hash + ":" + proof;
   const client = await (await database()).connect();
   try {
@@ -747,7 +747,7 @@ export async function recordEvmPayment(payment: {
     const order = locked.rows[0];
     // Older clients prepared before the browser supplied a proof. Only an existing EVM reservation can use that path.
     if (!order || order.pay_to !== seller || order.treasury_method !== "evm" || (order.evm_intent_proof !== null &&
-        (order.evm_buyer !== from || order.evm_intent_proof !== proof))) {
+        (order.evm_buyer !== preparedAddress || order.evm_intent_proof !== proof))) {
       await client.query("ROLLBACK");
       return null;
     }

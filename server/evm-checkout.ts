@@ -122,15 +122,20 @@ export async function evmCheckout(request: Request, id: string) {
     return reply({ message: "This transaction does not match your MetaMask checkout." }, 422);
   }
   const from = payment.from.toLowerCase();
-  if (intent.evm_buyer && intent.evm_buyer !== from) {
-    return reply({ message: "This transaction did not come from the prepared wallet." }, 422);
-  }
-  const [buyer, seller, records] = await Promise.all([
+  // Hedera may index the Ethereum sender under its numeric (long-zero) address.
+  // Resolve the signed preparation alias and the indexed sender independently.
+  const preparedAddress = intent.evm_buyer;
+  const differs = preparedAddress !== null && preparedAddress !== from;
+  const [buyer, seller, records, preparedBuyer] = await Promise.all([
     mirrorGet("/accounts/" + from),
     mirrorGet("/accounts/" + order.pay_to),
     mirrorGet("/transactions?timestamp=" + payment.timestamp),
+    differs ? mirrorGet("/accounts/" + preparedAddress) : null,
   ]);
-  if (!buyer || !seller || !Array.isArray(records?.transactions) || !records.transactions.length) {
+  if (differs && buyer && preparedBuyer && preparedBuyer.account !== buyer.account) {
+    return reply({ message: "This transaction did not come from the prepared wallet." }, 422);
+  }
+  if (!buyer || (differs && !preparedBuyer) || !seller || !Array.isArray(records?.transactions) || !records.transactions.length) {
     return reply({ message: "Hedera is indexing the payment." }, 425);
   }
   const tx = records.transactions.find((item: { name?: string; result?: string; nonce?: number; consensus_timestamp?: string }) =>
@@ -140,11 +145,14 @@ export async function evmCheckout(request: Request, id: string) {
       seller.evm_address?.toLowerCase() !== payment.to.toLowerCase() ||
       !/^0[.]0[.]\d+-\d+-\d+$/.test(tx?.transaction_id ?? "") || !Array.isArray(tx.transfers) ||
       !tx.transfers.some((transfer: { account: string; amount: number }) =>
-        transfer.account === order.pay_to && String(transfer.amount) === order.amount)) {
+        transfer.account === order.pay_to && String(transfer.amount) === order.amount) ||
+      !tx.transfers.some((transfer: { account: string; amount: number }) =>
+        transfer.account === buyer.account && Number.isSafeInteger(transfer.amount) &&
+        BigInt(transfer.amount) <= -BigInt(order.amount))) {
     return reply({ message: "Hedera did not confirm the buyer and seller transfer." }, 422);
   }
   const paid = await recordEvmPayment({
-    id, seller: order.pay_to, buyer: buyer.account, from, transaction: tx.transaction_id, hash, proof, consensusAt: payment.timestamp,
+    id, seller: order.pay_to, buyer: buyer.account, preparedAddress, transaction: tx.transaction_id, hash, proof, consensusAt: payment.timestamp,
   });
   if (!paid) return reply({ message: "This quote or payment was already used. Keep the original transaction reference." }, 409);
   if (paid.kind === "unmatched") {
