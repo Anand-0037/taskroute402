@@ -2,9 +2,9 @@
 
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import { openWallet, useWallet } from "@/lib/wallet-session";
-import { evmAttemptKey, payWithMetaMask } from "@/lib/metamask";
+import { payWithMetaMask } from "@/lib/metamask";
 import { signCheckout, type FixedQuote } from "@/lib/wallet-payment";
-import { maxReceiptBytes, orderAccess, parseOrderReceipt, type OrderAccess } from "@/lib/wallet-receipt";
+import { evmAttemptKey, maxReceiptBytes, orderAccess, orderAccessKey, parseOrderReceipt, pendingNativeKey, restoreCheckout, type OrderAccess } from "@/lib/wallet-receipt";
 
 type Result = {
   kind: "matched" | "unavailable" | "invalid" | "budget";
@@ -26,19 +26,6 @@ type OrderStatus = {
   amountPaid?: string;
   amountRefunded?: string;
 };
-
-const storageKey = "taskroute-testnet-order";
-const pendingNativeKey = "taskroute-native-pending";
-
-function savedAttempt(key: string) {
-  const pending = JSON.parse(sessionStorage.getItem(key) ?? "null");
-  const native = key === pendingNativeKey;
-  const pathPattern = native ? /^\/api\/checkout\/[a-f0-9-]{36}$/ : /^\/api\/checkout\/[a-f0-9-]{36}\/evm$/;
-  return pending && pathPattern.test(pending.path) && typeof pending.body === "string" &&
-    typeof pending.header === "string" && Boolean(pending.header) === native
-    ? { path: pending.path as string, body: pending.body as string, header: pending.header as string }
-    : null;
-}
 
 function readableTime(value: string) {
   return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" }).format(new Date(value));
@@ -95,9 +82,9 @@ export function RequestForm() {
     void Promise.resolve().then(() => {
       if (!mounted) return;
       try {
-        const saved: unknown = JSON.parse(sessionStorage.getItem(storageKey) ?? "null");
-        if (orderAccess(saved)) setAccess((current) => current ?? saved);
-        attempt.current = savedAttempt(pendingNativeKey) ?? savedAttempt(evmAttemptKey);
+        const saved = restoreCheckout(sessionStorage);
+        if (saved.access) setAccess((current) => current ?? saved.access);
+        attempt.current = saved.attempt;
         if (attempt.current) {
           setPayment("unknown");
           setPaymentMessage("A saved payment needs confirmation. Resume it before starting another request.");
@@ -177,12 +164,15 @@ export function RequestForm() {
   }
 
   function showOrder(handle: OrderAccess, status: OrderStatus) {
+    let receiptSaved = false;
     try {
-      sessionStorage.setItem(storageKey, JSON.stringify({ orderId: handle.orderId, accessToken: handle.accessToken }));
+      sessionStorage.setItem(orderAccessKey, JSON.stringify({ orderId: handle.orderId, accessToken: handle.accessToken }));
+      receiptSaved = true;
     } catch { /* In-memory order tracking still works. */ }
     setOrder(status);
     setAccess(handle);
     setPaymentMessage("");
+    return receiptSaved;
   }
 
   async function importReceipt(event: ChangeEvent<HTMLInputElement>) {
@@ -200,9 +190,9 @@ export function RequestForm() {
     setReadingReceipt(true);
     setReceiptMessage("Checking your receipt…");
     try {
-      const handle = parseOrderReceipt(await file.text());
+      const handle = parseOrderReceipt(await file.text(), window.location.origin);
       if (!handle) {
-        setReceiptMessage("This file is not a valid TaskRoute testnet receipt.");
+        setReceiptMessage("Use a valid TaskRoute receipt saved for this site.");
         return;
       }
       if (access?.orderId === handle.orderId && access.accessToken === handle.accessToken) {
@@ -280,8 +270,10 @@ export function RequestForm() {
       }
       const status = "status" in next && typeof next.status === "string" ? next.status : "processing";
       attempt.current = null;
-      try { sessionStorage.removeItem(submitted.header ? pendingNativeKey : evmAttemptKey); } catch { /* The order is still open. */ }
-      showOrder({ orderId: next.orderId, accessToken: next.accessToken }, { id: next.orderId, status });
+      const saved = showOrder({ orderId: next.orderId, accessToken: next.accessToken }, { id: next.orderId, status });
+      if (saved) {
+        try { sessionStorage.removeItem(submitted.header ? pendingNativeKey : evmAttemptKey); } catch { /* The receipt is saved. */ }
+      }
       setPayment("idle");
       setResult(null);
     } catch (error) {

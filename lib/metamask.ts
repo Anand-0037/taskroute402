@@ -1,6 +1,7 @@
 "use client";
 
 import { evmAddress, evmChain, evmHash, evmPaymentData } from "./evm-checkout";
+import { evmAttemptKey } from "./wallet-receipt";
 import { endpointFor, tinybars, type FixedQuote } from "./wallet-payment";
 
 type Provider = {
@@ -45,7 +46,6 @@ export async function switchToTestnet(provider: Provider) {
   if (await provider.request({ method: "eth_chainId" }) !== evmChain) throw Error("Switch MetaMask to Hedera Testnet.");
 }
 
-export const evmAttemptKey = "taskroute-metamask-pending";
 
 export async function payWithMetaMask(quote: FixedQuote, account: string) {
   const provider = findMetaMask();
