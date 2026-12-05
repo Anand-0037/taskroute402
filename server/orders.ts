@@ -56,6 +56,7 @@ const schema = `
   );
   ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS payment_fingerprint text;
   ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS refund_fee bigint NOT NULL DEFAULT 0;
+  ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS supplier_failed boolean NOT NULL DEFAULT false;
   CREATE INDEX IF NOT EXISTS taskroute_queue_idx ON taskroute_orders(status, updated_at);
   ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS payment_checked_at timestamptz;
   CREATE INDEX IF NOT EXISTS taskroute_buyer_reconciliation_idx ON taskroute_orders(pay_to, payment_checked_at, updated_at)
@@ -271,7 +272,7 @@ export async function claimRefundOrder(seller: string) {
        WHERE pay_to=$1 AND settlement_verified AND payment_tx IS NOT NULL
          AND buyer_account ~ '^0[.]0[.][1-9][0-9]*$' AND buyer_account<>pay_to
          AND buyer_account<>fee_payer AND refund_tx IS NULL AND refund_amount=0
-         AND (supplier_tx IS NULL OR (supplier_intent>0 AND supplier_cost=supplier_intent))
+         AND (supplier_tx IS NULL OR supplier_failed OR (supplier_intent>0 AND supplier_cost=supplier_intent))
          AND ((status='needs_review' AND updated_at<now()-interval '3 seconds')
               OR (status='refund_pending' AND updated_at<now()-interval '2 minutes'))
        ORDER BY updated_at FOR UPDATE SKIP LOCKED LIMIT 1)
@@ -286,7 +287,7 @@ export async function beginRefundAttempt(id: string, seller: string, buyer: stri
     `UPDATE taskroute_orders SET refund_tx=$5,updated_at=now()
      WHERE id=$1 AND pay_to=$2 AND buyer_account=$3 AND amount=$4::bigint
        AND status='refund_pending' AND settlement_verified AND refund_tx IS NULL
-       AND (supplier_tx IS NULL OR (supplier_intent>0 AND supplier_cost=supplier_intent))`,
+       AND (supplier_tx IS NULL OR supplier_failed OR (supplier_intent>0 AND supplier_cost=supplier_intent))`,
     [id, seller, buyer, amount, transaction],
   );
   return result.rowCount === 1;
@@ -334,7 +335,7 @@ export async function claimSupplierReconciliationForRefund(seller: string) {
     `UPDATE taskroute_orders SET updated_at=now()
      WHERE id=(SELECT id FROM taskroute_orders WHERE pay_to=$1 AND settlement_verified
        AND status='needs_review' AND refund_tx IS NULL AND supplier_tx IS NOT NULL
-       AND supplier_intent>0 AND supplier_cost=0 AND updated_at<now()-interval '20 seconds'
+       AND supplier_intent>0 AND supplier_cost=0 AND NOT supplier_failed AND updated_at<now()-interval '20 seconds'
        ORDER BY updated_at FOR UPDATE SKIP LOCKED LIMIT 1)
      RETURNING id,supplier_tx,supplier_intent`, [seller],
   );
@@ -343,8 +344,16 @@ export async function claimSupplierReconciliationForRefund(seller: string) {
 
 export async function recordReconciledSupplierDebit(id: string, seller: string, transaction: string) {
   await (await database()).query(
-    `UPDATE taskroute_orders SET supplier_cost=supplier_intent,updated_at=now()
+    `UPDATE taskroute_orders SET supplier_cost=supplier_intent,supplier_failed=false,updated_at=now()
      WHERE id=$1 AND pay_to=$2 AND supplier_tx=$3 AND supplier_intent>0
+       AND status='needs_review' AND settlement_verified AND refund_tx IS NULL`, [id, seller, transaction],
+  );
+}
+
+export async function recordReconciledSupplierFailure(id: string, seller: string, transaction: string) {
+  await (await database()).query(
+    `UPDATE taskroute_orders SET supplier_failed=true,updated_at=now()
+     WHERE id=$1 AND pay_to=$2 AND supplier_tx=$3 AND supplier_intent>0 AND supplier_cost=0
        AND status='needs_review' AND settlement_verified AND refund_tx IS NULL`, [id, seller, transaction],
   );
 }

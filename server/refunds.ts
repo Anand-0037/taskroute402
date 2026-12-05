@@ -7,6 +7,7 @@ import {
   finishRefundAttempt,
   holdRefundAttempt,
   recordReconciledSupplierDebit,
+  recordReconciledSupplierFailure,
 } from "./orders";
 import { mirrorAccountNet, mirrorTransferAmount, mirrorContainsSupplierTransfer, supplierTransactionKey } from "./worker-supplier";
 
@@ -55,6 +56,23 @@ export function refundReceipt(
     matchedStatus = { status: "mismatch" };
   }
   return matchedStatus;
+}
+
+export function supplierTransferFailed(payload: unknown, transaction: string, seller: string, recipient: string): boolean {
+  if (typeof payload !== "object" || payload === null) return false;
+  const rows = (payload as { transactions?: unknown }).transactions;
+  if (!Array.isArray(rows)) return false;
+  const primary = rows.filter((value): value is Record<string, unknown> => {
+    if (typeof value !== "object" || value === null) return false;
+    const row = value as Record<string, unknown>;
+    return row.scheduled !== true && (row.nonce === undefined || row.nonce === 0) && row.result !== "DUPLICATE_TRANSACTION" &&
+      typeof row.transaction_id === "string" && supplierTransactionKey(row.transaction_id) === transaction;
+  });
+  const [record] = primary;
+  return primary.length === 1 && record.scheduled === false && record.nonce === 0 &&
+    record.name === "CRYPTOTRANSFER" &&
+    record.result === "INSUFFICIENT_ACCOUNT_BALANCE" && Array.isArray(record.transfers) &&
+    mirrorAccountNet(record.transfers, seller) === 0n && mirrorAccountNet(record.transfers, recipient) === 0n;
 }
 
 async function readTestnetRecord(transaction: string): Promise<unknown> {
@@ -153,6 +171,8 @@ export async function runRefundWorkerOnce(wallet: Wallet): Promise<boolean> {
   const record = await readTestnetRecord(unresolved.supplier_tx);
   if (mirrorContainsSupplierTransfer(record, unresolved.supplier_tx, wallet.account, oracleRecipient, unresolved.supplier_intent)) {
     await recordReconciledSupplierDebit(unresolved.id, wallet.account, unresolved.supplier_tx);
+  } else if (supplierTransferFailed(record, unresolved.supplier_tx, wallet.account, oracleRecipient)) {
+    await recordReconciledSupplierFailure(unresolved.id, wallet.account, unresolved.supplier_tx);
   }
   return true;
 }

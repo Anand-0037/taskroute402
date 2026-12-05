@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Pool } from "pg";
+import { PrivateKey } from "@x402/hedera";
+import { runRefundWorkerOnce } from "../server/refunds";
 import {
   beginRefundAttempt,
   buyerOrderView,
@@ -23,7 +25,7 @@ import {
 
 const database = process.env.TASKROUTE_TEST_DATABASE_URL;
 
-test("refund persistence rejects a duplicate attempt and holds an ambiguous supplier debit", { skip: !database }, async () => {
+test("refund persistence rejects a duplicate attempt and holds an ambiguous supplier debit", { skip: !database }, async (context) => {
   const admin = new Pool({ connectionString: database });
   const schema = "refund_test_" + randomUUID().replace(/-/g, "");
   const isolatedUrl = new URL(database!);
@@ -103,6 +105,31 @@ test("refund persistence rejects a duplicate attempt and holds an ambiguous supp
     assert.equal(lateView.ledger.cost, "1000000");
     await age(late);
     assert.equal((await claimRefundOrder(seller))?.id, late);
+
+    const failed = await paidOrder(4);
+    const failedSupplier = "0.0.7162784-1796400000-000000007";
+    assert.equal(await beginSupplierAttempt(failed, failedSupplier, "1000000"), true);
+    await holdSupplierAttempt(failed, "Supplier settlement pending.");
+    await age(failed);
+    let indexed = false;
+    context.mock.method(globalThis, "fetch", async (url: RequestInfo | URL) => {
+      assert.equal(String(url), "https://testnet.mirrornode.hedera.com/api/v1/transactions/" + failedSupplier);
+      return indexed ? Response.json({ transactions: [{
+        transaction_id: failedSupplier, name: "CRYPTOTRANSFER", result: "INSUFFICIENT_ACCOUNT_BALANCE",
+        nonce: 0, scheduled: false, transfers: [],
+      }] }) : new Response(null, { status: 404 });
+    });
+    const wallet = { account: seller, key: PrivateKey.generateED25519() };
+    assert.equal(await runRefundWorkerOnce(wallet), true);
+    await age(failed);
+    assert.equal(await claimRefundOrder(seller), null, "Missing mirror data cannot trigger a refund");
+    indexed = true;
+    assert.equal(await runRefundWorkerOnce(wallet), true);
+    assert.equal((await findOrder(failed))?.supplier_tx, failedSupplier);
+    assert.equal((await findOrder(failed))?.supplier_cost, "0");
+    await age(failed);
+    assert.equal((await claimRefundOrder(seller))?.id, failed);
+    assert.equal(await beginRefundAttempt(failed, seller, buyer, "2000000", "0.0.1234-1796400000-000000008"), true);
   } finally {
     if (originalDb === undefined) delete process.env.DATABASE_URL;
     else process.env.DATABASE_URL = originalDb;
