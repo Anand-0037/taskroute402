@@ -34,19 +34,16 @@ export default function Home() {
         </div>
       </header>
       <main>
-        <section className="hero" aria-labelledby="headline">
-          <div className="hero-inner shell">
-            <div className="hero-copy">
-              <h1 id="headline">From a request<br className="desktop-break" />{" "}to finished work.</h1>
-              <p>Tell us what you need, when you need it, and what you want to spend. TaskRoute quotes the job, pays the supplier, and delivers the result. Try crypto price snapshots on Hedera testnet.</p>
-              <div className="hero-actions">
-                <a className="primary-button" href="#task">Start a request <span aria-hidden="true">↘</span></a>
-                <a className="text-link" href="#capabilities">Browse capabilities <span aria-hidden="true">→</span></a>
-              </div>
+        <RequestForm heroCopy={
+          <div className="hero-copy">
+            <h1 id="headline">From a request<br className="desktop-break" />{" "}to finished work.</h1>
+            <p>Tell us what you need, when you need it, and what you want to spend. TaskRoute quotes the job, pays the supplier, and delivers the result. Try crypto price snapshots on Hedera testnet.</p>
+            <div className="hero-actions">
+              <a className="primary-button" href="#task">Start a request <span aria-hidden="true">↘</span></a>
+              <a className="text-link" href="#capabilities">Browse capabilities <span aria-hidden="true">→</span></a>
             </div>
-            <RequestForm />
           </div>
-        </section>
+        } />
         <section id="capabilities" className="section shell" aria-labelledby="capabilities-title">
           <div className="section-heading">
             <h2 id="capabilities-title">Explore capabilities</h2>

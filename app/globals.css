@@ -292,3 +292,25 @@ textarea::placeholder, .price-field input::placeholder { color: #725e83; opacity
 .endpoint-example { border: 1px solid #d9c9e9; border-radius: .75rem; padding: .65rem 1rem; margin-block: 1rem; }
 .endpoint-example summary { cursor: pointer; font-weight: 700; }
 .endpoint-example h4 { margin-block: 1.1rem .35rem; }
+
+.order-receipt { max-width: 840px; margin-block: clamp(28px, 6vw, 76px); padding: clamp(18px, 4vw, 36px); border: 1px solid var(--line); border-radius: 18px; background: var(--surface); overflow-wrap: anywhere; }
+.order-receipt-header, .order-payment, .order-receipt-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 18px; }
+.order-receipt-header h2 { font-size: 1.45rem; letter-spacing: -.045em; }
+.order-receipt-header p, .order-market-meta dt, .order-receipt-footer p { font-size: .875rem; color: var(--muted); }
+.order-receipt-header .order-receipt-status { border-radius: 999px; padding: 4px 12px; background: var(--lavender); color: var(--purple); font-weight: 750; }
+.order-receipt-body { margin-block: 20px; }
+.order-market-pair { font-weight: 800; color: var(--purple); }
+.order-market-price { font-size: clamp(2.6rem, 9vw, 4.5rem); font-weight: 850; line-height: 1.05; letter-spacing: -.06em; color: var(--purple); }
+.order-market-meta { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 18px 0 12px; gap: 12px 24px; }
+.order-market-meta dd { margin: 2px 0 0; }
+.order-raw-result, .order-receipt-failure { font-size: .9rem; color: var(--muted); }
+.order-raw-result summary { cursor: pointer; }
+.order-raw-result pre, pre.order-raw-result { white-space: pre-wrap; overflow-wrap: anywhere; }
+.order-payments { border-top: 1px solid var(--line); margin-top: 20px; padding-top: 12px; }
+.order-payments h3 { font-size: 1rem; margin-bottom: 3px; }
+.order-payment { padding: 8px 0; }
+.order-payment strong { margin-left: 8px; }
+.order-receipt-footer { border-top: 1px solid var(--line); padding-top: 16px; }
+@media (max-width: 520px) {
+  .order-market-meta { grid-template-columns: 1fr; }
+}

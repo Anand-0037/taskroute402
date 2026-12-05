@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
+import { OrderReceipt, type OrderStatus } from "./order-receipt";
 import { openWallet, useWallet } from "@/lib/wallet-session";
 import { payWithMetaMask } from "@/lib/metamask";
 import { signCheckout, type FixedQuote } from "@/lib/wallet-payment";
@@ -13,18 +14,6 @@ type Result = {
   format?: string;
   supplierMinimum?: string;
   quote?: FixedQuote;
-};
-
-type OrderStatus = {
-  id: string;
-  status: string;
-  result?: { kind: "text" | "svg" | "image"; content: string };
-  failure?: string;
-  transaction?: string;
-  supplierTransaction?: string;
-  refundTransaction?: string;
-  amountPaid?: string;
-  amountRefunded?: string;
 };
 
 function readableTime(value: string) {
@@ -42,27 +31,7 @@ function fetchOrder(handle: OrderAccess, signal: AbortSignal) {
 
 type OpenedReceipt = { access: OrderAccess; order: OrderStatus };
 
-const orderLabels: Record<string, string> = {
-  quoted: "Quote ready",
-  settling: "Waiting for Hedera confirmation",
-  paid: "Payment confirmed",
-  fulfilling: "Working on your request",
-  delivered: "Delivered",
-  needs_review: "Order needs review",
-  refund_pending: "Refund pending",
-  refunded: "Refunded",
-};
-
-function hbar(value: string) {
-  if (!/^-?\d+$/.test(value)) return "—";
-  const units = BigInt(value);
-  const absolute = units < 0n ? -units : units;
-  const whole = absolute / 100_000_000n;
-  const fraction = (absolute % 100_000_000n).toString().padStart(8, "0").replace(/0+$/, "");
-  return (units < 0n ? "-" : "") + whole.toLocaleString("en") + (fraction ? "." + fraction : "") + " HBAR";
-}
-
-export function RequestForm() {
+export function RequestForm({ heroCopy }: { heroCopy: ReactNode }) {
   const { accountId, mode } = useWallet();
   const [result, setResult] = useState<Result | null>(null);
   const [pending, setPending] = useState(false);
@@ -75,6 +44,7 @@ export function RequestForm() {
   const [receiptCandidate, setReceiptCandidate] = useState<OpenedReceipt | null>(null);
   const latestInput = useRef(0);
   const busy = useRef(false);
+  const revealOrder = useRef(false);
   const attempt = useRef<Awaited<ReturnType<typeof signCheckout>> | null>(null);
 
   useEffect(() => {
@@ -95,6 +65,10 @@ export function RequestForm() {
   }, []);
 
   useEffect(() => {
+    if (access && revealOrder.current) {
+      revealOrder.current = false;
+      document.getElementById("order-receipt-section")?.focus();
+    }
     if (!access) return;
     const controller = new AbortController();
     let next: ReturnType<typeof setTimeout> | undefined;
@@ -169,6 +143,7 @@ export function RequestForm() {
       sessionStorage.setItem(orderAccessKey, JSON.stringify({ orderId: handle.orderId, accessToken: handle.accessToken }));
       receiptSaved = true;
     } catch { /* In-memory order tracking still works. */ }
+    revealOrder.current = true;
     setOrder(status);
     setAccess(handle);
     setPaymentMessage("");
@@ -295,104 +270,87 @@ export function RequestForm() {
   const fieldsLocked = payment !== "idle";
 
   return (
-    <div className="request-panel" id="request" tabIndex={-1}>
-      <div className="request-heading">
-        <div>
-          <h2>New request</h2>
-          <p>Free to check. Payment comes later.</p>
+    <>
+      <section className="hero" aria-labelledby="headline">
+        <div className="hero-inner shell">
+          {heroCopy}
+          <div className="request-panel" id="request" tabIndex={-1}>
+            <div className="request-heading">
+              <div>
+                <h2>New request</h2>
+                <p>Free to check. Payment comes later.</p>
+              </div>
+              <span className="chain"><span aria-hidden="true">H</span> Hedera testnet</span>
+            </div>
+            <form onSubmit={findServices} onChange={clearResult}>
+              <label className="task-label" htmlFor="task">What do you need done?</label>
+              <textarea id="task" name="task" placeholder="Describe the work and the result you want…" required minLength={8} maxLength={1500} rows={4} disabled={fieldsLocked} />
+              <div className="order-fields">
+                <label htmlFor="deadline">Delivery deadline
+                  <select id="deadline" name="deadline" defaultValue="" required disabled={fieldsLocked}>
+                    <option value="" disabled>Choose timing</option>
+                    <option value="hour">Within an hour</option>
+                    <option value="today">Within 8 hours</option>
+                    <option value="tomorrow">Within 24 hours</option>
+                  </select>
+                </label>
+                <label htmlFor="maxPrice">Maximum price
+                  <span className="price-field">
+                    <input id="maxPrice" name="maxPrice" type="number" min="0.00000001" max="999999" step="0.00000001" placeholder="0.00" inputMode="decimal" required disabled={fieldsLocked} />
+                    <span>HBAR</span>
+                  </span>
+                </label>
+              </div>
+              <button className="primary-button find-button" type="submit" disabled={pending || fieldsLocked || readingReceipt}>
+                {pending ? "Checking services…" : "Find services"}
+                <span aria-hidden="true">{pending ? "…" : "→"}</span>
+              </button>
+            </form>
+            <details className="receipt-import">
+              <summary>Open order receipt</summary>
+              <label htmlFor="order-receipt">Choose an order receipt from your checkout</label>
+              <input id="order-receipt" type="file" accept=".json,application/json" onChange={importReceipt} disabled={fieldsLocked || readingReceipt} />
+              <p role="status">{receiptMessage}</p>
+              {receiptCandidate && <div>
+                <button className="outline-button" type="button" disabled={fieldsLocked || readingReceipt} onClick={() => {
+                  if (busy.current || attempt.current) return;
+                  showOrder(receiptCandidate.access, receiptCandidate.order);
+                  setReceiptCandidate(null);
+                  setReceiptMessage("Order opened.");
+                }}>Switch to imported order</button>
+                <button className="outline-button" type="button" onClick={() => {
+                  setReceiptCandidate(null);
+                  setReceiptMessage("Current order kept.");
+                }}>Keep current order</button>
+              </div>}
+            </details>
+            <div aria-live="polite">
+              {result && <div className="result">
+                {result.kind === "matched" && <strong>{result.capability}{result.format && " · " + result.format}</strong>}
+                {result.quote && <>
+                  <p>Fixed price <strong>{result.quote.amount} testnet HBAR</strong>{mode === "metamask" && " plus MetaMask network fees"}.</p>
+                  <dl className="quote-terms">
+                    <div><dt>Quote expires</dt><dd><time dateTime={result.quote.expiresAt}>{readableTime(result.quote.expiresAt)}</time></dd></div>
+                    <div><dt>Delivery deadline</dt><dd><time dateTime={result.quote.deliveryDeadline}>{readableTime(result.quote.deliveryDeadline)}</time></dd></div>
+                  </dl>
+                  <p>Includes one current USD snapshot and its source. TaskRoute reports when it retrieved the data. Failed delivery is reviewed for a refund to the paying account.</p>
+                </>}
+                {!result.quote && result.supplierMinimum !== undefined && <p>Supplier price from {result.supplierMinimum} HBAR.</p>}
+                <p>{result.message}</p>
+                {result.quote && <button className="outline-button" type="button" onClick={pay} disabled={processing || readingReceipt}>
+                  {payment === "signing" ? "Review the payment in your wallet…" :
+                    payment === "submitting" ? "Confirming payment…" :
+                    payment === "unknown" ? "Retry the same payment" :
+                    accountId ? "Pay " + result.quote.amount + " testnet HBAR" : "Connect wallet to pay"}
+                </button>}
+              </div>}
+              {!result && payment === "unknown" && <button className="outline-button" type="button" onClick={pay}>Resume payment confirmation</button>}
+              {paymentMessage && <p role="status">{paymentMessage}</p>}
+            </div>
+          </div>
         </div>
-        <span className="chain"><span aria-hidden="true">H</span> Hedera testnet</span>
-      </div>
-      <form onSubmit={findServices} onChange={clearResult}>
-        <label className="task-label" htmlFor="task">What do you need done?</label>
-        <textarea id="task" name="task" placeholder="Describe the work and the result you want…" required minLength={8} maxLength={1500} rows={4} disabled={fieldsLocked} />
-        <div className="order-fields">
-          <label htmlFor="deadline">Delivery deadline
-            <select id="deadline" name="deadline" defaultValue="" required disabled={fieldsLocked}>
-              <option value="" disabled>Choose timing</option>
-              <option value="hour">Within an hour</option>
-              <option value="today">Within 8 hours</option>
-              <option value="tomorrow">Within 24 hours</option>
-            </select>
-          </label>
-          <label htmlFor="maxPrice">Maximum price
-            <span className="price-field">
-              <input id="maxPrice" name="maxPrice" type="number" min="0.00000001" max="999999" step="0.00000001" placeholder="0.00" inputMode="decimal" required disabled={fieldsLocked} />
-              <span>HBAR</span>
-            </span>
-          </label>
-        </div>
-        <button className="primary-button find-button" type="submit" disabled={pending || fieldsLocked || readingReceipt}>
-          {pending ? "Checking services…" : "Find services"}
-          <span aria-hidden="true">{pending ? "…" : "→"}</span>
-        </button>
-      </form>
-      <details className="receipt-import">
-        <summary>Open order receipt</summary>
-        <label htmlFor="order-receipt">Choose an order receipt from your checkout</label>
-        <input id="order-receipt" type="file" accept=".json,application/json" onChange={importReceipt} disabled={fieldsLocked || readingReceipt} />
-        <p role="status">{receiptMessage}</p>
-        {receiptCandidate && <div>
-          <button className="outline-button" type="button" disabled={fieldsLocked || readingReceipt} onClick={() => {
-            if (busy.current || attempt.current) return;
-            showOrder(receiptCandidate.access, receiptCandidate.order);
-            setReceiptCandidate(null);
-            setReceiptMessage("Order opened.");
-          }}>Switch to imported order</button>
-          <button className="outline-button" type="button" onClick={() => {
-            setReceiptCandidate(null);
-            setReceiptMessage("Current order kept.");
-          }}>Keep current order</button>
-        </div>}
-      </details>
-      <div aria-live="polite">
-        {result && <div className="result">
-          {result.kind === "matched" && <strong>{result.capability}{result.format && " · " + result.format}</strong>}
-          {result.quote && <>
-            <p>Fixed price <strong>{result.quote.amount} testnet HBAR</strong>{mode === "metamask" && " plus MetaMask network fees"}.</p>
-            <dl className="quote-terms">
-              <div><dt>Quote expires</dt><dd><time dateTime={result.quote.expiresAt}>{readableTime(result.quote.expiresAt)}</time></dd></div>
-              <div><dt>Delivery deadline</dt><dd><time dateTime={result.quote.deliveryDeadline}>{readableTime(result.quote.deliveryDeadline)}</time></dd></div>
-            </dl>
-            <p>Includes one current USD snapshot and its source. TaskRoute reports when it retrieved the data. Failed delivery is reviewed for a refund to the paying account.</p>
-          </>}
-          {!result.quote && result.supplierMinimum !== undefined && <p>Supplier price from {result.supplierMinimum} HBAR.</p>}
-          <p>{result.message}</p>
-          {result.quote && <button className="outline-button" type="button" onClick={pay} disabled={processing || readingReceipt}>
-            {payment === "signing" ? "Review the payment in your wallet…" :
-              payment === "submitting" ? "Confirming payment…" :
-              payment === "unknown" ? "Retry the same payment" :
-              accountId ? "Pay " + result.quote.amount + " testnet HBAR" : "Connect wallet to pay"}
-          </button>}
-        </div>}
-        {!result && payment === "unknown" && <button className="outline-button" type="button" onClick={pay}>Resume payment confirmation</button>}
-        {paymentMessage && <p role="status">{paymentMessage}</p>}
-        {access && <section className="result" aria-label="Order status">
-          <strong>Your order</strong>
-          <p>{order ? orderLabels[order.status] ?? order.status.replaceAll("_", " ") : "Checking status…"}</p>
-          {order?.result?.content && <details open={order.result.kind === "text"}><summary>Order result</summary><pre style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>{order.result.content}</pre></details>}
-          {order?.failure && <p>{order.failure}</p>}
-          <details>
-            <summary>Payment details and receipt</summary>
-            <p>Order reference {access.orderId.slice(0, 10)}</p>
-            {order?.amountPaid && <p>Paid {hbar(order.amountPaid)} on Hedera testnet</p>}
-            {order?.amountRefunded && <p>Refunded {hbar(order.amountRefunded)}</p>}
-            {[["Buyer payment", order?.transaction], ["Supplier payment", order?.supplierTransaction], ["Refund", order?.refundTransaction]]
-            .filter((entry): entry is [string, string] => typeof entry[1] === "string" && /^0\.0\.\d+[@-]\d+[.-]\d+$/.test(entry[1]))
-            .map(([name, transaction]) => <p key={name}><a className="text-link" href={"/api/transactions/" + encodeURIComponent(transaction)} target="_blank" rel="noreferrer">{name} on HashScan</a></p>)}
-          <button className="outline-button" type="button" onClick={() => {
-            const receipt = { version: 1, network: "hedera:testnet", ...access };
-            const url = URL.createObjectURL(new Blob([JSON.stringify(receipt, null, 2)], { type: "application/json" }));
-            const link = document.createElement("a");
-            link.href = url;
-            link.download = "taskroute-order-" + access.orderId + ".json";
-            link.click();
-            setTimeout(() => URL.revokeObjectURL(url), 1000);
-          }}>Download private order receipt</button>
-          <p>Keep the receipt private. Anyone with it can reopen this order.</p>
-          </details>
-        </section>}
-      </div>
-    </div>
+      </section>
+      {access && <OrderReceipt access={access} order={order} />}
+    </>
   );
 }
