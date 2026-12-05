@@ -314,3 +314,13 @@ textarea::placeholder, .price-field input::placeholder { color: #725e83; opacity
 @media (max-width: 520px) {
   .order-market-meta { grid-template-columns: 1fr; }
 }
+
+.form-hint { color: var(--muted); font-size: .875rem; line-height: 1.5; margin-top: .6rem; }
+.wallet-help { display: flex; flex-wrap: wrap; gap: .6rem 1rem; padding-top: .6rem; }
+.wallet-help a { font-size: .875rem; font-weight: 750; text-decoration: underline; text-underline-offset: .2em; }
+.wallet-options { display: grid; gap: .55rem; margin: .75rem 0; }
+.wallet-options button { justify-content: flex-start; text-align: left; white-space: normal; }
+@media (max-width: 420px) {
+  .order-fields { grid-template-columns: 1fr; }
+  .request-heading { flex-wrap: wrap; }
+}

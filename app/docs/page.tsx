@@ -35,12 +35,20 @@ export default function DocsPage() {
       <p>TaskRoute accepts a task and budget, returns a fixed quote in test HBAR, and buys the supplier input after confirmed payment. The current capability is a <Link href={marketSnapshot.page}>USD market snapshot</Link> for {marketAssetNames} on Hedera testnet.</p>
       <p><a href="/openapi.json">Download the OpenAPI contract</a> · <a href="/api/capabilities">Read the capabilities response</a> · <a href="/llms.txt">Assistant integration guide</a></p>
 
-      <h2>Order from the website</h2>
+      <h2 id="browser-checkout">Order from the website</h2>
       <ol>
         <li>Describe the task, set a deadline and maximum price, and review the quote before connecting a wallet.</li>
         <li>Use HashPack or Kabila through WalletConnect, or the MetaMask browser extension. On desktop, scan the pairing QR or paste the pairing code into WalletConnect in your Hedera wallet. On mobile, choose the installed wallet by name. Payments use test HBAR. MetaMask displays network fees separately.</li>
         <li>Open the order for the result and HashScan links. Save the order receipt privately. Anyone with its access token can read the order.</li>
       </ol>
+
+      <p>In MetaMask, choose Hedera Testnet (chain ID 296). Use the wallet picker’s network button or follow the
+        <a href="https://docs.tokenization-studio.hedera.com/ats/getting-started/quick-start/"> Hedera network setup guide</a>.
+        Use the <a href="https://portal.hedera.com/faucet">Hedera faucet</a> to get test HBAR for the account you connected.
+        HashPack and Kabila need a testnet account selected before you pair.</p>
+      <h2>Download the testnet catalog</h2>
+      <p>Ask TaskRoute to list Hedera testnet x402 endpoints as CSV. The result includes HTTPS listings from Blocky402 and their advertised payment terms.
+        The export does not need a wallet, budget, or payment.</p>
 
       <h2 id="agent-client">Run the agent client</h2>
       <p>From a TaskRoute checkout with dependencies installed, run this command against your TaskRoute origin. It starts at <a href="/llms.txt">/llms.txt</a>, reads the capability API and requests a quote. The default command does not sign or pay.</p>
@@ -70,7 +78,7 @@ export default function DocsPage() {
       <EndpointExample example={apiExamples.capabilities} />
 
       <h3 id="quote">POST /api/quote</h3>
-      <p>Send JSON with an 8–1,500 character <code>task</code>, a positive decimal <code>maxPrice</code> string in HBAR with up to eight decimal places, and <code>deadline</code> set to <code>hour</code>, <code>today</code>, or <code>tomorrow</code>. Those deadline options give the worker 1, 8, or 24 hours from the quote. Requesting a quote does not charge the wallet.</p>
+      <p>Send JSON with an 8–1,500 character <code>task</code>, a positive decimal <code>maxPrice</code> string in HBAR with up to eight decimal places, and <code>deadline</code> set to <code>asap</code>, <code>hour</code>, <code>today</code>, or <code>tomorrow</code>. Those deadline options give the worker 15 minutes or 1, 8, or 24 hours from the quote. Requesting a quote does not charge the wallet.</p>
       <p>A purchasable <code>matched</code> response includes <code>quote.id</code>, <code>amount</code>, <code>currency</code>, <code>network</code>, <code>expiresAt</code>, <code>deliveryDeadline</code>, and <code>checkoutPath</code>. Set <code>QUOTE_ID</code> to <code>quote.id</code> and <code>HEDERA_ACCOUNT_ID</code> to your numeric testnet account. A matched response without <code>quote</code> means checkout is unavailable. HTTP 200 may also contain <code>budget</code> or <code>unavailable</code>. Check <code>kind</code> before continuing. HTTP 400 indicates invalid input, and 503 means a live quote could not be prepared.</p>
 
       <EndpointExample example={apiExamples.quote} />

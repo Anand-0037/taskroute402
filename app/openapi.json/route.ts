@@ -69,16 +69,16 @@ const spec = {
     "/api/quote": {
       post: {
         operationId: "requestQuote",
-        summary: "Request a fixed test HBAR quote without payment",
+        summary: "Request a market snapshot quote, or a testnet catalog export",
         requestBody: {
           required: true,
           content: {
             "application/json": {
               schema: object({
                 task: { ...string, minLength: 8, maxLength: 1500 },
-                maxPrice: { ...decimal, description: "Positive decimal budget in HBAR." },
-                deadline: { ...string, enum: ["hour", "today", "tomorrow"], description: "1, 8 or 24 hours from the quote." },
-              }),
+                maxPrice: { ...decimal, description: "Positive decimal budget in HBAR, required for market snapshots." },
+                deadline: { ...string, enum: ["asap", "hour", "today", "tomorrow"], description: "Required for market snapshots. 15 minutes, 1 hour, 8 hours or 24 hours." },
+              }, ["task"]),
               example: quoteInput,
             },
           },
@@ -89,6 +89,8 @@ const spec = {
               kind: { ...string, const: "matched" }, message: string, capability: string,
               format: string, supplierMinimum: decimal, network, quote,
             }, ["kind", "message", "capability", "format", "supplierMinimum", "network"]),
+            object({ kind: { ...string, const: "catalog" }, message: string, csv: string,
+              offers: { type: "integer", minimum: 0 } }),
             quoteProblem("budget"),
             quoteProblem("unavailable"),
           ] }, exampleQuote),

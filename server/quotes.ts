@@ -1,9 +1,10 @@
+import { isTestnetCatalogTask, testnetCatalogCsv } from "./catalog";
 import { checkoutPath, formatHbar, getFeePayer, network } from "./hedera-payments";
 import { checkoutConfigured, issueQuote } from "./orders";
 import { getSupplierQuote, pickMarketPair } from "./worker-supplier";
 
 type Input = { task?: unknown; maxPrice?: unknown; deadline?: unknown };
-const timeLimits: Record<string, number> = { hour: 3_600_000, today: 28_800_000, tomorrow: 86_400_000 };
+const timeLimits: Record<string, number> = { asap: 900_000, hour: 3_600_000, today: 28_800_000, tomorrow: 86_400_000 };
 
 function response(value: object, status = 200) {
   return Response.json(value, { status, headers: { "Cache-Control": "no-store" } });
@@ -17,9 +18,18 @@ export function parseHbar(value: unknown) {
 
 export async function quoteRequest(input: unknown) {
   const { task, maxPrice, deadline } = (typeof input === "object" && input !== null ? input : {}) as Input;
+  if (typeof task === "string" && task.trim().length >= 8 && task.length <= 1500 && isTestnetCatalogTask(task)) {
+    try {
+      const result = await testnetCatalogCsv();
+      return response({ kind: "catalog", ...result, message: result.offers +
+        " offers listed for Hedera testnet by Blocky402. Listing prices and availability may change." });
+    } catch {
+      return response({ kind: "unavailable", message: "The Blocky402 directory did not respond. Try the CSV request again." }, 503);
+    }
+  }
   const budget = parseHbar(maxPrice);
   if (typeof task !== "string" || task.trim().length < 8 || task.length > 1500 || budget <= 0n) {
-    return response({ kind: "invalid", message: "Describe the work in 8 to 1,500 characters and enter a positive test HBAR budget." }, 400);
+    return response({ kind: "invalid", message: "For a market snapshot, enter a task and a positive test HBAR budget." }, 400);
   }
   if (typeof deadline !== "string" || !Object.hasOwn(timeLimits, deadline)) {
     return response({ kind: "invalid", message: "Choose a delivery deadline." }, 400);
@@ -27,7 +37,7 @@ export async function quoteRequest(input: unknown) {
 
   const pair = pickMarketPair(task);
   if (!pair) {
-    return response({ kind: "unavailable", message: "Request one current USD market snapshot. Historical prices, other quote currencies, and extra work such as news sentiment or video are unavailable." });
+    return response({ kind: "unavailable", message: "TaskRoute can check a current USD market snapshot for one asset or export the Hedera testnet x402 catalog as CSV." });
   }
 
   let stage = "supplier";
@@ -41,7 +51,7 @@ export async function quoteRequest(input: unknown) {
 
     const base = { kind: "matched", capability: pair + " market snapshot", format: "Text", supplierMinimum: formatHbar(cost), network };
     if (!checkoutConfigured()) {
-      return response({ ...base, message: "Live supplier price verified. This environment has no configured Hedera testnet seller yet." });
+      return response({ ...base, message: "Quote preview only. This environment has no configured Hedera testnet checkout." });
     }
 
     stage = "facilitator";

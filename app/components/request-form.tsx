@@ -7,8 +7,13 @@ import { payWithMetaMask } from "@/lib/metamask";
 import { signCheckout, type FixedQuote } from "@/lib/wallet-payment";
 import { evmAttemptKey, maxReceiptBytes, orderAccess, orderAccessKey, parseOrderReceipt, pendingNativeKey, restoreCheckout, type OrderAccess } from "@/lib/wallet-receipt";
 
+
 type Result = {
-  kind: "matched" | "unavailable" | "invalid" | "budget";
+  supplier?: string;
+  supplierPrice?: string;
+  buyerCap?: string;
+  kind: "matched" | "unavailable" | "invalid" | "budget" | "catalog";
+  csv?: string;
   message: string;
   capability?: string;
   format?: string;
@@ -31,7 +36,7 @@ function fetchOrder(handle: OrderAccess, signal: AbortSignal) {
 
 type OpenedReceipt = { access: OrderAccess; order: OrderStatus };
 
-export function RequestForm({ heroCopy }: { heroCopy: ReactNode }) {
+export function RequestForm({ heroCopy, checkoutReady }: { heroCopy: ReactNode; checkoutReady: boolean }) {
   const { accountId, mode } = useWallet();
   const [result, setResult] = useState<Result | null>(null);
   const [pending, setPending] = useState(false);
@@ -278,25 +283,24 @@ export function RequestForm({ heroCopy }: { heroCopy: ReactNode }) {
             <div className="request-heading">
               <div>
                 <h2>New request</h2>
-                <p>Free to check. Payment comes later.</p>
+                <p>{checkoutReady ? "Check your price before connecting a wallet." : "Quote preview · checkout is unavailable here."}</p>
               </div>
               <span className="chain"><span aria-hidden="true">H</span> Hedera testnet</span>
             </div>
             <form onSubmit={findServices} onChange={clearResult}>
               <label className="task-label" htmlFor="task">What do you need done?</label>
-              <textarea id="task" name="task" placeholder="Describe the work and the result you want…" required minLength={8} maxLength={1500} rows={4} disabled={fieldsLocked} />
+              <textarea id="task" name="task" placeholder="Describe the result you want…" aria-describedby="task-hint" required minLength={8} maxLength={1500} rows={4} disabled={fieldsLocked} />
+              <p className="form-hint" id="task-hint">Request one USD market snapshot or a CSV of Hedera testnet x402 listings.</p>
               <div className="order-fields">
                 <label htmlFor="deadline">Delivery deadline
-                  <select id="deadline" name="deadline" defaultValue="" required disabled={fieldsLocked}>
-                    <option value="" disabled>Choose timing</option>
+                  <select id="deadline" name="deadline" defaultValue="asap" disabled={fieldsLocked}>
+                    <option value="asap">As soon as possible</option>
                     <option value="hour">Within an hour</option>
-                    <option value="today">Within 8 hours</option>
-                    <option value="tomorrow">Within 24 hours</option>
                   </select>
                 </label>
                 <label htmlFor="maxPrice">Maximum price
                   <span className="price-field">
-                    <input id="maxPrice" name="maxPrice" type="number" min="0.00000001" max="999999" step="0.00000001" placeholder="0.00" inputMode="decimal" required disabled={fieldsLocked} />
+                    <input id="maxPrice" name="maxPrice" type="number" min="0.00000001" max="999999" step="0.00000001" placeholder="Paid jobs only" inputMode="decimal" disabled={fieldsLocked} />
                     <span>HBAR</span>
                   </span>
                 </label>
@@ -330,13 +334,26 @@ export function RequestForm({ heroCopy }: { heroCopy: ReactNode }) {
                 {result.quote && <>
                   <p>Fixed price <strong>{result.quote.amount} testnet HBAR</strong>{mode === "metamask" && " plus MetaMask network fees"}.</p>
                   <dl className="quote-terms">
+                    {result.supplierPrice && <div><dt>Input · {result.supplier}</dt><dd>{result.supplierPrice}</dd></div>}
+                    {result.buyerCap && <div><dt>Your cap</dt><dd>{result.buyerCap} test HBAR</dd></div>}
+                    <div><dt>Wallet fee</dt><dd>{mode === "metamask" ? "Shown by MetaMask" : "Sponsored for native checkout"}</dd></div>
                     <div><dt>Quote expires</dt><dd><time dateTime={result.quote.expiresAt}>{readableTime(result.quote.expiresAt)}</time></dd></div>
                     <div><dt>Delivery deadline</dt><dd><time dateTime={result.quote.deliveryDeadline}>{readableTime(result.quote.deliveryDeadline)}</time></dd></div>
                   </dl>
                   <p>Includes one current USD snapshot and its source. TaskRoute reports when it retrieved the data. Failed delivery is reviewed for a refund to the paying account.</p>
                 </>}
-                {!result.quote && result.supplierMinimum !== undefined && <p>Supplier price from {result.supplierMinimum} HBAR.</p>}
+                {!result.quote && result.supplierPrice && <p>Supplier input · {result.supplier}: {result.supplierPrice}</p>}
+                {!result.quote && !result.supplierPrice && result.supplierMinimum !== undefined &&
+                  <p>Supplier price from {result.supplierMinimum} HBAR.</p>}
                 <p>{result.message}</p>
+                {result.kind === "catalog" && result.csv && <button className="outline-button" type="button" onClick={() => {
+                  const url = URL.createObjectURL(new Blob([result.csv!], { type: "text/csv;charset=utf-8" }));
+                  const link = document.createElement("a");
+                  link.href = url;
+                  link.download = "hedera-testnet-x402-catalog.csv";
+                  link.click();
+                  setTimeout(() => URL.revokeObjectURL(url), 1000);
+                }}>Download CSV</button>}
                 {result.quote && <button className="outline-button" type="button" onClick={pay} disabled={processing || readingReceipt}>
                   {payment === "signing" ? "Review the payment in your wallet…" :
                     payment === "submitting" ? "Confirming payment…" :

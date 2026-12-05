@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { findMetaMask, switchToTestnet } from "@/lib/metamask";
 import { isMobileWalletBrowser, walletPairingLinks } from "@/lib/wallet-links";
 import { backToWallets, closeWallet, connectMetaMask, connectWalletConnect, disconnectWallet, openWallet, useWallet, walletConnectAvailable } from "@/lib/wallet-session";
 
@@ -39,7 +40,28 @@ function PairingActions({ pairing }: { pairing: { uri: string; qr: string } }) {
   </>;
 }
 
-export function WalletButton() {
+export function WalletButton({ checkoutReady }: { checkoutReady: boolean }) {
+  const [setupMessage, setSetupMessage] = useState("");
+  const [switching, setSwitching] = useState(false);
+
+  async function setupMetaMask() {
+    const provider = findMetaMask();
+    if (!provider) {
+      setSetupMessage("Open TaskRoute in a browser with the MetaMask extension.");
+      return;
+    }
+    setSwitching(true);
+    setSetupMessage("Check MetaMask for the Hedera Testnet network request.");
+    try {
+      await switchToTestnet(provider);
+      setSetupMessage("Hedera Testnet selected. You can now connect your test wallet.");
+    } catch {
+      setSetupMessage("Switch to Hedera Testnet in MetaMask or review the network setup guide.");
+    } finally {
+      setSwitching(false);
+    }
+  }
+
   const dialog = useRef<HTMLDialogElement>(null);
   const { accountId, connecting, message, open, pairing } = useWallet();
 
@@ -63,17 +85,23 @@ export function WalletButton() {
         <form method="dialog"><button className="dialog-close" aria-label="Close wallet dialog">×</button></form>
         <span className="chain"><span aria-hidden="true">H</span> Hedera testnet</span>
         <h2 id="wallet-title">{accountId ? "Connected wallet" : "Connect wallet"}</h2>
+        <p>{checkoutReady ? "Use a wallet with test HBAR. TaskRoute orders use HBAR, even when we pay a supplier in another asset."
+          : "This deployment is quote preview only. You can check a price or download the catalog without a wallet."}</p>
         {accountId && <p>{accountId}</p>}
         {message && <div className="wallet-status" role="status">{message}</div>}
         {pairing && <PairingActions key={pairing.uri} pairing={pairing} />}
         {accountId && <button className="outline-button wallet-action" type="button" onClick={disconnectWallet}>Disconnect wallet</button>}
-        {!accountId && !connecting && <button className="outline-button wallet-action" type="button" onClick={connectMetaMask}>MetaMask</button>}
-        {walletConnectAvailable && !accountId && !connecting && <button className="outline-button wallet-action" type="button" onClick={connectWalletConnect}>HashPack or Kabila</button>}
-        {walletConnectAvailable && !accountId && !connecting && <div className="wallet-picker-links">
-          <p>Get a Hedera wallet</p>
-          <a href="https://www.hashpack.app/" target="_blank" rel="noopener noreferrer">HashPack <span aria-hidden="true">↗</span></a>
-          <a href="https://kabila.app/docs/kabila-wallet" target="_blank" rel="noopener noreferrer">Kabila Wallet <span aria-hidden="true">↗</span></a>
+        {checkoutReady && !accountId && !connecting && !pairing && <div className="wallet-options">
+          <button className="outline-button wallet-action" type="button" disabled={switching} onClick={connectMetaMask}>MetaMask</button>
+          <button className="text-link" type="button" disabled={switching} onClick={setupMetaMask}>Add or switch to Hedera Testnet</button>
+          {walletConnectAvailable && <button className="outline-button wallet-action" type="button" disabled={switching}
+            onClick={connectWalletConnect}>HashPack or Kabila</button>}
         </div>}
+        {setupMessage && <p role="status">{setupMessage}</p>}
+        <div className="wallet-help">
+          <a href="https://portal.hedera.com/faucet" target="_blank" rel="noopener noreferrer">Get test HBAR</a>
+          <a href="/docs#browser-checkout">Wallet setup guide</a>
+        </div>
       </dialog>
     </>
   );

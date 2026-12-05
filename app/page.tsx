@@ -2,9 +2,12 @@ import Image from "next/image";
 import Link from "next/link";
 import { RequestForm } from "./components/request-form";
 import { WalletButton } from "./components/wallet-button";
+import { checkoutConfigured } from "@/server/orders";
 import { capabilities } from "@/lib/capabilities";
 
 import { homeDescription, pageMetadata, publicOrigin, siteName } from "@/lib/site";
+
+export const dynamic = "force-dynamic";
 
 export const metadata = pageMetadata("/", "TaskRoute 402 | x402 services on Hedera testnet", homeDescription);
 
@@ -16,6 +19,7 @@ const links = [
 ];
 
 export default function Home() {
+  const checkoutReady = checkoutConfigured();
   const website = publicOrigin && { "@context": "https://schema.org", "@type": "WebSite", name: siteName, url: publicOrigin + "/", description: homeDescription };
   return (
     <>
@@ -30,14 +34,14 @@ export default function Home() {
           <nav aria-label="Main navigation">
             {links.map(({ name, href }) => <a href={href} key={href}>{name}</a>)}
           </nav>
-          <WalletButton />
+          <WalletButton checkoutReady={checkoutReady} />
         </div>
       </header>
       <main>
-        <RequestForm heroCopy={
+        <RequestForm checkoutReady={checkoutReady} heroCopy={
           <div className="hero-copy">
-            <h1 id="headline">From a request<br className="desktop-break" />{" "}to finished work.</h1>
-            <p>Tell us what you need, when you need it, and what you want to spend. TaskRoute quotes the job, pays the supplier, and delivers the result. Try crypto price snapshots on Hedera testnet.</p>
+            <h1 id="headline">Order work on<br className="desktop-break" />{" "}Hedera testnet.</h1>
+            <p>Get a sourced crypto price through one checkout, or download the testnet x402 directory for your own agent.</p>
             <div className="hero-actions">
               <a className="primary-button" href="#task">Start a request <span aria-hidden="true">↘</span></a>
               <a className="text-link" href="#capabilities">Browse capabilities <span aria-hidden="true">→</span></a>
@@ -47,7 +51,7 @@ export default function Home() {
         <section id="capabilities" className="section shell" aria-labelledby="capabilities-title">
           <div className="section-heading">
             <h2 id="capabilities-title">Explore capabilities</h2>
-            <p>Check available services against the work you need. Prices are checked when you submit a request.</p>
+            <p>Find the service you need. Paid prices are checked when you submit a request.</p>
           </div>
           <div className="capability-list">
             {capabilities.map((service) => (
@@ -59,6 +63,11 @@ export default function Home() {
                 <span className="format">{service.format}</span>
               </article>
             ))}
+            <article className="capability">
+              <div><h3><a className="text-link" href="#task">Hedera x402 directory export</a></h3>
+                <p>Download offers listed by Blocky402, including the endpoint, payment asset and listed price. No wallet required.</p></div>
+              <span className="format">Free CSV</span>
+            </article>
           </div>
         </section>
         <section id="how-it-works" className="tinted-section" aria-labelledby="how-title">
