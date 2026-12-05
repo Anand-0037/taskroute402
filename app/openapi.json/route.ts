@@ -1,4 +1,4 @@
-import { capabilityResponse, paymentCurrency, paymentNetwork } from "@/lib/capabilities";
+import { capabilityNetworks, capabilityResponse, paymentCurrency, paymentNetwork } from "@/lib/capabilities";
 import { evmPreparation, exampleDeliveredOrder, exampleOrderAccess, exampleQuote, nativeInput, quoteInput } from "@/lib/api-examples";
 import { publicOrigin } from "@/lib/site";
 
@@ -56,8 +56,8 @@ const spec = {
             description: "Public capability list",
             content: {
               "application/json": {
-                schema: object({ network, currency, quoteEndpoint: string, capabilities: {
-                  type: "array", items: object({ id: string, label: string, description: string, format: string, page: string, exampleTask: string, pairs: { type: "array", items: string } }),
+                schema: object({ network, currency, networks: { type: "array", items: { ...string, enum: capabilityNetworks } }, quoteEndpoint: string, capabilities: {
+                  type: "array", items: object({ id: string, label: string, description: string, format: string, page: string, exampleTask: string, pairs: { type: "array", items: string }, requiresPayment: { type: "boolean" }, networks: { type: "array", items: { ...string, enum: capabilityNetworks } } }, ["id", "label", "description", "format", "page", "exampleTask", "requiresPayment", "networks"]),
                 } }),
                 example: capabilityResponse,
               },
@@ -69,13 +69,14 @@ const spec = {
     "/api/quote": {
       post: {
         operationId: "requestQuote",
-        summary: "Request a market snapshot quote, or a testnet catalog export",
+        summary: "Request a market snapshot quote, a catalog export, or a network exchange rate",
         requestBody: {
           required: true,
           content: {
             "application/json": {
               schema: object({
                 task: { ...string, minLength: 8, maxLength: 1500 },
+                network: { ...string, enum: capabilityNetworks, default: paymentNetwork },
                 maxPrice: { ...decimal, description: "Positive decimal budget in HBAR, required for market snapshots." },
                 deadline: { ...string, enum: ["asap", "hour", "today", "tomorrow"], description: "Required for market snapshots. 15 minutes, 1 hour, 8 hours or 24 hours." },
               }, ["task"]),
@@ -90,7 +91,10 @@ const spec = {
               format: string, supplierMinimum: decimal, network, quote,
             }, ["kind", "message", "capability", "format", "supplierMinimum", "network"]),
             object({ kind: { ...string, const: "catalog" }, message: string, csv: string,
-              offers: { type: "integer", minimum: 0 } }),
+              offers: { type: "integer", minimum: 0 }, network: { ...string, enum: capabilityNetworks } }),
+            object({ kind: { ...string, const: "exchange-rate" }, message: string,
+              network: { ...string, enum: capabilityNetworks }, usdPerHbar: decimal, expiresAt: { ...string, format: "date-time" },
+              source: { ...string, format: "uri" } }),
             quoteProblem("budget"),
             quoteProblem("unavailable"),
           ] }, exampleQuote),

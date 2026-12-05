@@ -10,6 +10,10 @@ Use Node.js 22 (see `.nvmrc`) in Linux or WSL. Install with `npm ci` and copy `.
 - **Fulfillment worker:** run `npm run worker` in a separate process with the same database and seller account. Set the seller's testnet private key in the worker environment, or in the ignored `.local/testnet-seller.env` for local development. Keep the key out of the web service.
 - **Agent buyer:** open `/docs#agent-client` for quote-only, explicit-payment, and receipt commands. `/llms.txt` links to public discovery, and `/openapi.json` describes the HTTP contract.
 
+## Free lookup
+
+Select Hedera testnet or mainnet to download the Blocky402 catalog CSV for that network or look up the current network exchange rate. Catalog entries reflect listed terms. Payments and fulfillment use Hedera testnet.
+
 ## Architecture
 
 The Next.js app serves the buyer interface, quote API, checkout, and protected order results. PostgreSQL holds quotes, confirmed settlements, supplier attempts, results, and refunds. The browser and external buyer agent share the same checkout and order records. A separate Node.js seller worker reconciles interrupted checkouts against Hedera Mirror Node, claims confirmed orders, purchases the approved supplier input, and records the result. A payment whose amount or parties cannot be verified stays pending. A failed supplier payment can proceed to refund when Hedera confirms the original transfer failed for insufficient balance and neither party moved funds. Supplier payments with missing or ambiguous evidence stay in review.

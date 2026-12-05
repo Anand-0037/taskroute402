@@ -9,7 +9,7 @@ import { homeDescription, pageMetadata, publicOrigin, siteName } from "@/lib/sit
 
 export const dynamic = "force-dynamic";
 
-export const metadata = pageMetadata("/", "TaskRoute 402 | x402 services on Hedera testnet", homeDescription);
+export const metadata = pageMetadata("/", "TaskRoute 402 | x402 services on Hedera", homeDescription);
 
 const links = [
   { name: "Capabilities", href: "#capabilities" },
@@ -18,7 +18,9 @@ const links = [
   { name: "Docs", href: "/docs" },
 ];
 
-export default function Home() {
+export default async function Home({ searchParams }: { searchParams: Promise<{ capability?: string }> }) {
+  const { capability } = await searchParams;
+  const initialTask = capabilities.find(({ id }) => id === capability)?.exampleTask;
   const checkoutReady = checkoutConfigured();
   const website = publicOrigin && { "@context": "https://schema.org", "@type": "WebSite", name: siteName, url: publicOrigin + "/", description: homeDescription };
   return (
@@ -38,10 +40,10 @@ export default function Home() {
         </div>
       </header>
       <main>
-        <RequestForm checkoutReady={checkoutReady} heroCopy={
+        <RequestForm checkoutReady={checkoutReady} initialTask={initialTask} heroCopy={
           <div className="hero-copy">
-            <h1 id="headline">Order work on<br className="desktop-break" />{" "}Hedera testnet.</h1>
-            <p>Get a sourced crypto price through one checkout, or download the testnet x402 directory for your own agent.</p>
+            <h1 id="headline">Order work on<br className="desktop-break" />{" "}Hedera.</h1>
+            <p>Buy a sourced crypto price on testnet, or explore x402 listings and network rates on either Hedera network.</p>
             <div className="hero-actions">
               <a className="primary-button" href="#task">Start a request <span aria-hidden="true">↘</span></a>
               <a className="text-link" href="#capabilities">Browse capabilities <span aria-hidden="true">→</span></a>
@@ -60,14 +62,9 @@ export default function Home() {
                   <h3><Link className="text-link" href={service.page}>{service.label}</Link></h3>
                   <p>{service.description}</p>
                 </div>
-                <span className="format">{service.format}</span>
+                <span className="format">{service.requiresPayment ? "Testnet · Paid" : "Testnet & mainnet · Free " + service.format}</span>
               </article>
             ))}
-            <article className="capability">
-              <div><h3><a className="text-link" href="#task">Hedera x402 directory export</a></h3>
-                <p>Download offers listed by Blocky402, including the endpoint, payment asset and listed price. No wallet required.</p></div>
-              <span className="format">Free CSV</span>
-            </article>
           </div>
         </section>
         <section id="how-it-works" className="tinted-section" aria-labelledby="how-title">

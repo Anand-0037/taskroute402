@@ -7,12 +7,17 @@ import { payWithMetaMask } from "@/lib/metamask";
 import { signCheckout, type FixedQuote } from "@/lib/wallet-payment";
 import { evmAttemptKey, maxReceiptBytes, orderAccess, orderAccessKey, parseOrderReceipt, pendingNativeKey, restoreCheckout, type OrderAccess } from "@/lib/wallet-receipt";
 
+import { isCapabilityNetwork, paymentNetwork, type CapabilityNetwork } from "@/lib/capabilities";
 
 type Result = {
+  network?: CapabilityNetwork;
+  usdPerHbar?: string;
+  expiresAt?: string;
+  source?: string;
   supplier?: string;
   supplierPrice?: string;
   buyerCap?: string;
-  kind: "matched" | "unavailable" | "invalid" | "budget" | "catalog";
+  kind: "matched" | "unavailable" | "invalid" | "budget" | "catalog" | "exchange-rate";
   csv?: string;
   message: string;
   capability?: string;
@@ -36,7 +41,13 @@ function fetchOrder(handle: OrderAccess, signal: AbortSignal) {
 
 type OpenedReceipt = { access: OrderAccess; order: OrderStatus };
 
-export function RequestForm({ heroCopy, checkoutReady }: { heroCopy: ReactNode; checkoutReady: boolean }) {
+export function RequestForm({ heroCopy, checkoutReady, initialTask }: {
+  heroCopy: ReactNode;
+  checkoutReady: boolean;
+  initialTask?: string;
+}) {
+  const [network, setNetwork] = useState<CapabilityNetwork>(paymentNetwork);
+  const isTestnet = network === paymentNetwork;
   const { accountId, mode } = useWallet();
   const [result, setResult] = useState<Result | null>(null);
   const [pending, setPending] = useState(false);
@@ -117,7 +128,7 @@ export function RequestForm({ heroCopy, checkoutReady }: { heroCopy: ReactNode; 
       const response = await fetch("/api/quote", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(Object.fromEntries(fields)),
+        body: JSON.stringify({ ...Object.fromEntries(fields), network }),
         redirect: "error",
         signal: AbortSignal.timeout(20000),
       });
@@ -283,15 +294,31 @@ export function RequestForm({ heroCopy, checkoutReady }: { heroCopy: ReactNode; 
             <div className="request-heading">
               <div>
                 <h2>New request</h2>
-                <p>{checkoutReady ? "Check your price before connecting a wallet." : "Quote preview · checkout is unavailable here."}</p>
+                <p>{isTestnet
+                  ? checkoutReady ? "Check your price before connecting a wallet." : "Quote preview · checkout is unavailable here."
+                  : "Browse live mainnet data for free."}</p>
               </div>
-              <span className="chain"><span aria-hidden="true">H</span> Hedera testnet</span>
             </div>
             <form onSubmit={findServices} onChange={clearResult}>
-              <label className="task-label" htmlFor="task">What do you need done?</label>
-              <textarea id="task" name="task" placeholder="Describe the result you want…" aria-describedby="task-hint" required minLength={8} maxLength={1500} rows={4} disabled={fieldsLocked} />
-              <p className="form-hint" id="task-hint">Request one USD market snapshot or a CSV of Hedera testnet x402 listings.</p>
               <div className="order-fields">
+                <label htmlFor="request-network">Hedera network
+                  <select id="request-network" value={network} disabled={fieldsLocked} onChange={(event) => {
+                    const selected = event.target.value;
+                    if (busy.current || attempt.current || !isCapabilityNetwork(selected)) return;
+                    clearResult();
+                    setNetwork(selected);
+                  }}>
+                    <option value="hedera:testnet">Testnet</option>
+                    <option value="hedera:mainnet">Mainnet</option>
+                  </select>
+                </label>
+              </div>
+              <label className="task-label" htmlFor="task">What do you need done?</label>
+              <textarea id="task" name="task" defaultValue={initialTask} placeholder="Describe the result you want…" aria-describedby="task-hint" required minLength={8} maxLength={1500} rows={4} disabled={fieldsLocked} />
+              <p className="form-hint" id="task-hint">{isTestnet
+                ? "Try a USD market snapshot, x402 directory CSV, or Hedera network exchange rate."
+                : "Try an x402 directory CSV or the Hedera network exchange rate. Paid snapshots use testnet."}</p>
+              {isTestnet && <div className="order-fields">
                 <label htmlFor="deadline">Delivery deadline
                   <select id="deadline" name="deadline" defaultValue="asap" disabled={fieldsLocked}>
                     <option value="asap">As soon as possible</option>
@@ -304,7 +331,7 @@ export function RequestForm({ heroCopy, checkoutReady }: { heroCopy: ReactNode; 
                     <span>HBAR</span>
                   </span>
                 </label>
-              </div>
+              </div>}
               <button className="primary-button find-button" type="submit" disabled={pending || fieldsLocked || readingReceipt}>
                 {pending ? "Checking services…" : "Find services"}
                 <span aria-hidden="true">{pending ? "…" : "→"}</span>
@@ -345,12 +372,16 @@ export function RequestForm({ heroCopy, checkoutReady }: { heroCopy: ReactNode; 
                 {!result.quote && result.supplierPrice && <p>Supplier input · {result.supplier}: {result.supplierPrice}</p>}
                 {!result.quote && !result.supplierPrice && result.supplierMinimum !== undefined &&
                   <p>Supplier price from {result.supplierMinimum} HBAR.</p>}
+                {result.kind === "exchange-rate" && result.expiresAt && result.source && <>
+                  <strong>{result.usdPerHbar} USD per HBAR</strong>
+                  <p>Expires <time dateTime={result.expiresAt}>{readableTime(result.expiresAt)}</time> · <a className="text-link" href={result.source}>Hedera Mirror Node</a></p>
+                </>}
                 <p>{result.message}</p>
                 {result.kind === "catalog" && result.csv && <button className="outline-button" type="button" onClick={() => {
                   const url = URL.createObjectURL(new Blob([result.csv!], { type: "text/csv;charset=utf-8" }));
                   const link = document.createElement("a");
                   link.href = url;
-                  link.download = "hedera-testnet-x402-catalog.csv";
+                  link.download = (result.network ?? paymentNetwork).replace(":", "-") + "-x402-catalog.csv";
                   link.click();
                   setTimeout(() => URL.revokeObjectURL(url), 1000);
                 }}>Download CSV</button>}

@@ -73,9 +73,10 @@ export default function DocsPage() {
       </nav>
 
       <h3 id="capabilities">GET /api/capabilities</h3>
-      <p>Public discovery. Returns <code>network</code>, <code>currency</code>, <code>quoteEndpoint</code>, and <code>capabilities</code>. Each capability has a stable ID, label, description, supported pairs, output format, and a documentation path.</p>
+      <p>Public discovery. Returns <code>network</code>, <code>currency</code>, <code>quoteEndpoint</code>, and <code>capabilities</code>. Each capability lists its networks and whether it requires payment. The top-level network is the default, and the networks array lists supported request networks.</p>
 
       <EndpointExample example={apiExamples.capabilities} />
+      <p>Pass <code>network: &quot;hedera:mainnet&quot;</code> to <code>POST /api/quote</code> for a free directory export or network exchange rate. Requests without a network default to testnet. Market snapshot checkout uses test HBAR.</p>
 
       <h3 id="quote">POST /api/quote</h3>
       <p>Send JSON with an 8–1,500 character <code>task</code>, a positive decimal <code>maxPrice</code> string in HBAR with up to eight decimal places, and <code>deadline</code> set to <code>asap</code>, <code>hour</code>, <code>today</code>, or <code>tomorrow</code>. Those deadline options give the worker 15 minutes or 1, 8, or 24 hours from the quote. Requesting a quote does not charge the wallet.</p>

@@ -1,10 +1,15 @@
-const catalog = "https://api.testnet.blocky402.com/discovery/resources";
+import { paymentNetwork, type CapabilityNetwork } from "../lib/capabilities";
+
+const catalogs: Record<CapabilityNetwork, string> = {
+  "hedera:testnet": "https://api.testnet.blocky402.com/discovery/resources",
+  "hedera:mainnet": "https://api.blocky402.com/discovery/resources",
+};
 const columns = ["endpoint", "method", "network", "asset", "amount_atomic", "description"] as const;
 const limit = 100;
 
-export function isTestnetCatalogTask(task: string) {
+export function isCatalogTask(task: string) {
   return /\bx\s*402\b|\bx\s*four\s*zero\s*two\b/i.test(task) &&
-    /\btestnet\b/i.test(task) && /\bcsv\b/i.test(task) && /\b(list|export|find|catalog|directory)\b/i.test(task);
+    /\bcsv\b/i.test(task) && /\b(list|export|find|catalog|directory)\b/i.test(task);
 }
 
 function cell(value: string) {
@@ -14,11 +19,11 @@ function cell(value: string) {
   return '"' + safe.replaceAll('"', '""') + '"';
 }
 
-export async function testnetCatalogCsv() {
+export async function catalogCsv(network: CapabilityNetwork = paymentNetwork) {
   const rows = new Map<string, string>();
   let total = 0;
   for (let offset = 0; offset === 0 || offset < total; offset += limit) {
-    const response = await fetch(catalog + "?limit=" + limit + "&offset=" + offset, {
+    const response = await fetch(catalogs[network] + "?limit=" + limit + "&offset=" + offset, {
       cache: "no-store", redirect: "error", signal: AbortSignal.timeout(3500),
     });
     if (!response.ok) throw Error("Blocky402 catalog unavailable");
@@ -31,7 +36,7 @@ export async function testnetCatalogCsv() {
       const method = item.extensions?.bazaar?.info?.input?.method;
       const description = typeof item.description === "string" ? item.description : "";
       for (const terms of item.accepts) {
-        if (terms?.network !== "hedera:testnet" || typeof terms.asset !== "string" ||
+        if (terms?.network !== network || typeof terms.asset !== "string" ||
             typeof terms.amount !== "string" || !/^\d+$/.test(terms.amount)) continue;
         const fields = [item.resource, typeof method === "string" ? method : "",
           terms.network, terms.asset, terms.amount, description];

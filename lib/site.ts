@@ -3,7 +3,7 @@ import type { Metadata } from "next";
 import { capabilities } from "./capabilities";
 
 export const siteName = "TaskRoute 402";
-export const homeDescription = "Order crypto price snapshots on Hedera testnet. Get a fixed x402 quote, pay in test HBAR, and receive a USD market snapshot with transaction links.";
+export const homeDescription = "Order crypto price snapshots on Hedera testnet, or browse x402 directories and network exchange rates on mainnet and testnet.";
 export const publicPages = ["/", ...capabilities.map(({ page }) => page), "/docs"] as const;
 
 function getPublicOrigin() {

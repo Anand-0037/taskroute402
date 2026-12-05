@@ -27,7 +27,7 @@ export default async function CapabilityPage({ params }: RouteProps) {
       <Link className="text-link" href="/">← TaskRoute 402</Link>
       <h1>{title}</h1>
       <p>{capability.description}</p>
-      <Link className="primary-button" href="/#request">Request this capability</Link>
+      <Link className="primary-button" href={"/?capability=" + capability.id + "#request"}>Request this capability</Link>
 
       <h2>What can I request?</h2>
       <p>{inputs} Example task: <code>{capability.exampleTask}</code>.</p>
@@ -35,6 +35,7 @@ export default async function CapabilityPage({ params }: RouteProps) {
       <h2>What does the result include?</h2>
       <p>{output}</p>
 
+      {capability.requiresPayment ? <>
       <h2>What will I pay?</h2>
       <p>Set a maximum budget in test HBAR. A live quote gives you the fixed price and its expiry before you approve payment. With MetaMask, the wallet displays network fees separately.</p>
 
@@ -44,6 +45,12 @@ export default async function CapabilityPage({ params }: RouteProps) {
       <h2>Call from an agent</h2>
       <pre><code>{'npm run agent:buy -- --capability ' + capability.id + ' --max-hbar 0.05 "' + capability.exampleTask + '"'}</code></pre>
       <p><Link href="/docs#agent-client">Configure the agent client or read the full integration guide</Link></p>
+      </> : <>
+        <h2>What will I pay?</h2>
+        <p>This lookup is free on both Hedera networks. You can run it without connecting a wallet.</p>
+        <h2>Call from an agent</h2>
+        <p>POST to <code>/api/quote</code> with the example task and a <code>network</code> of <code>hedera:testnet</code> or <code>hedera:mainnet</code>.</p>
+      </>}
     </main>
   );
 }
