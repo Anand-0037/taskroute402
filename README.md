@@ -24,6 +24,16 @@ The Next.js app serves the buyer interface, quote API, checkout, and protected o
 
 Set `TASKROUTE_ORIGIN` and `TASKROUTE_PUBLIC_URL` to the same public HTTPS origin. The former sets the resource URL signed by x402 clients. Enable `TASKROUTE_ALLOW_INDEXING=true` on the public release when its canonical hostname is ready.
 
+**Worker preflight.** Request an unpaid quote on the intended web deployment and copy its quote ID from the quote API response. On the worker host, run:
+
+```sh
+npm run worker -- --check "$QUOTE_ID"
+```
+
+This verifies that the worker can see that quote in PostgreSQL and that its private key matches the active seller account on Hedera testnet. The check never starts the worker loop, signs a payment, or sends funds. Start the worker normally after the check passes.
+
+Render's continuous background worker requires a paid compute plan. A free web service can sleep after 15 minutes of inactivity, so use a continuously running worker during judging. [Render free-tier limits](https://render.com/docs/free)
+
 Before recording, use a signed-out browser to open the public app and docs. Request a quote and check that the unsigned x402 challenge names the public HTTPS origin. Then verify an authorized purchase through delivery and reconcile its buyer and supplier transfers in the demo ledger.
 
 ## Economics and evidence
