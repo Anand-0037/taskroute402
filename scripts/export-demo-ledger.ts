@@ -64,8 +64,9 @@ async function readOrders(seller: string) {
     // This export deliberately bypasses automatic schema initialization and all worker mutations.
     const { rows } = await pool.query<LedgerOrder>(
       "SELECT id,pair,status,amount,pay_to,buyer_account,payment_tx,settlement_verified," +
-      "supplier_tx,supplier_intent,supplier_cost,refund_tx,refund_amount,refund_fee,updated_at " +
-      "FROM taskroute_orders WHERE pay_to=$1 AND (payment_tx IS NOT NULL OR supplier_tx IS NOT NULL OR refund_tx IS NOT NULL) " +
+      "supplier_tx,supplier_intent,supplier_cost,COALESCE(to_jsonb(o)->>'supplier_provider','oracle7') AS supplier_provider," +
+      "to_jsonb(o)->>'supplier_spend_atomic' AS supplier_spend_atomic,refund_tx,refund_amount,refund_fee,updated_at " +
+      "FROM taskroute_orders o WHERE pay_to=$1 AND (payment_tx IS NOT NULL OR supplier_tx IS NOT NULL OR refund_tx IS NOT NULL) " +
       "ORDER BY updated_at,id LIMIT 1001", [seller],
     );
     if (rows.length > 1000) throw Error("The demo ledger supports at most 1,000 recorded orders per seller.");
@@ -81,7 +82,7 @@ async function readOrders(seller: string) {
 async function main() {
   const { values } = parseArgs({ options: {
     from: { type: "string" }, to: { type: "string" }, seller: { type: "string" },
-    counterparties: { type: "string" }, estimates: { type: "string" },
+    counterparties: { type: "string" }, estimates: { type: "string" }, "require-independent": { type: "boolean" },
   } });
   const from = utc(values.from);
   const to = utc(values.to);
@@ -102,6 +103,10 @@ async function main() {
       unit: "micro-USD", estimates, note: "Null means not supplied. Values are operator estimates for the report period and are not deducted from test HBAR movements.",
     },
   }, null, 2));
+  if (values["require-independent"] && !report.independentTestnetWork.reconciledOrderIds.length) {
+    console.error("No independent-attested delivered order has a reconciled buyer payment and supplier purchase in this window.");
+    process.exitCode = 1;
+  }
 }
 
 main().catch((error: unknown) => {

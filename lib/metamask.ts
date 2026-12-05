@@ -1,6 +1,6 @@
 "use client";
 
-import { evmAddress, evmChain, evmHash, evmPaymentData } from "./evm-checkout";
+import { evmAddress, evmChain, evmHash, evmIntentMessage, evmPaymentData } from "./evm-checkout";
 import { evmAttemptKey } from "./wallet-receipt";
 import { endpointFor, tinybars, type FixedQuote } from "./wallet-payment";
 
@@ -55,23 +55,41 @@ export async function payWithMetaMask(quote: FixedQuote, account: string) {
   if (accounts[0]?.toLowerCase() !== account) throw Error("Reconnect your MetaMask account.");
 
   const path = endpointFor(quote).pathname + "/evm";
-  const response = await fetch(path, {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ prepare: true }), redirect: "error", signal: AbortSignal.timeout(15000),
-  });
-  const payment = await response.json();
-  const value = "0x" + (tinybars(quote.amount) * 10_000_000_000n).toString(16);
-  if (!response.ok) throw Error(payment.message ?? "Could not prepare the payment.");
-  if (!evmAddress.test(payment.to) || payment.value !== value) throw Error("Payment terms do not match the quote.");
+  const amount = tinybars(quote.amount);
+  const value = "0x" + (amount * 10_000_000_000n).toString(16);
   const secret = Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) => byte.toString(16).padStart(2, "0")).join("");
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret));
   const proof = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const message = evmIntentMessage(quote.id, proof, amount.toString());
+  const encodedMessage = "0x" + Array.from(new TextEncoder().encode(message), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const signature = await provider.request({ method: "personal_sign", params: [encodedMessage, account] });
+  const response = await fetch(path, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prepare: true, from: account, proof, signature }),
+    redirect: "error", signal: AbortSignal.timeout(15000),
+  });
+  const payment = await response.json();
+  const expiresAt = Date.parse(payment.expiresAt);
+  if (!response.ok) throw Error(payment.message ?? "Could not prepare the payment.");
+  if (!evmAddress.test(payment.to) || payment.value !== value || !Number.isFinite(expiresAt)) {
+    throw Error("Payment terms do not match the quote.");
+  }
   if (await provider.request({ method: "eth_chainId" }) !== evmChain) throw Error("Switch MetaMask to Hedera Testnet.");
-  const hash = await provider.request({ method: "eth_sendTransaction", params: [
-    { from: account, to: payment.to, value, data: evmPaymentData(quote.id, proof), chainId: evmChain },
-  ] });
+  if (expiresAt <= Date.now() + 5000) throw Error("The checkout hold is too close to expiry. Request a new quote.");
+  const pending = { path, body: JSON.stringify({ secret }), header: "" };
+  // Save the recovery commitment before MetaMask can broadcast, including if its response is lost.
+  sessionStorage.setItem(evmAttemptKey, JSON.stringify(pending));
+  let hash: unknown;
+  try {
+    hash = await provider.request({ method: "eth_sendTransaction", params: [
+      { from: account, to: payment.to, value, data: evmPaymentData(quote.id, proof), chainId: evmChain },
+    ] });
+  } catch (error) {
+    if ((error as { code?: number })?.code === 4001) sessionStorage.removeItem(evmAttemptKey);
+    throw error;
+  }
   if (typeof hash !== "string" || !evmHash.test(hash)) throw Error("MetaMask did not return a payment reference. Check wallet activity.");
-  const attempt = { path, body: JSON.stringify({ hash, secret }), header: "" };
-  try { sessionStorage.setItem(evmAttemptKey, JSON.stringify(attempt)); } catch { /* The current page can still verify payment. */ }
+  const attempt = { ...pending, body: JSON.stringify({ hash, secret }) };
+  try { sessionStorage.setItem(evmAttemptKey, JSON.stringify(attempt)); } catch { /* The earlier recovery record is still available. */ }
   return attempt;
 }

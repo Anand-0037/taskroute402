@@ -1,0 +1,80 @@
+import { confirmFixturePayment } from "./order-fixture";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { test } from "node:test";
+import { Pool } from "pg";
+import { claimPayment, issueQuote, recentRefundLosses, reserveCheckout, treasuryCanQuote } from "../server/orders";
+import { canAffordOrder, orderReserve } from "../server/treasury";
+
+const price = "2000000";
+const supplier = "1000000";
+const seller = "0.0.1234";
+const evmIntent = { buyer: "0x" + "2".repeat(40), proof: "a".repeat(64) };
+
+test("requires enough for principal, input, and refund fee and retains a positive contribution", () => {
+  assert.equal(orderReserve(price, supplier), 8_000_000n);
+  assert.equal(canAffordOrder(8_000_000n, 0n, price, supplier), true);
+  assert.equal(canAffordOrder(7_999_999n, 0n, price, supplier), false);
+  assert.equal(canAffordOrder(8_000_000n, 1n, price, supplier), false);
+  assert.equal(canAffordOrder(50_000_000n, 0n, "1499999", supplier), false);
+  const previous = process.env.TASKROUTE_JOB_COST_TINYBARS;
+  try {
+    process.env.TASKROUTE_JOB_COST_TINYBARS = "500001";
+    assert.equal(canAffordOrder(50_000_000n, 0n, price, supplier), false);
+    assert.equal(orderReserve(price, supplier), 8_500_001n);
+  } finally {
+    if (previous === undefined) delete process.env.TASKROUTE_JOB_COST_TINYBARS;
+    else process.env.TASKROUTE_JOB_COST_TINYBARS = previous;
+  }
+});
+
+const databaseUrl = process.env.TASKROUTE_TEST_DATABASE_URL;
+test("serializes checkout reserves and accounts for a paid order still liable for refunds", { skip: !databaseUrl }, async (context) => {
+  const database = new Pool({ connectionString: databaseUrl });
+  const schema = "reserve_test_" + randomUUID().replaceAll("-", "");
+  await database.query("CREATE SCHEMA " + schema);
+  const isolatedUrl = new URL(databaseUrl!);
+  isolatedUrl.searchParams.set("options", "-c search_path=" + schema);
+  process.env.DATABASE_URL = isolatedUrl.toString();
+  let balance = 8_000_000;
+  context.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
+    assert.equal(String(input), "https://testnet.mirrornode.hedera.com/api/v1/accounts/" + seller);
+    return Response.json({ account: seller, deleted: false, balance: { balance } });
+  });
+
+  try {
+    const args = {
+      task: "Get a current BTC/USD market snapshot", pair: "BTC-USD", amount: price,
+      supplierBudget: supplier, payTo: seller, feePayer: "0.0.7162784",
+      expiresAt: new Date(Date.now() + 60_000), deadlineAt: new Date(Date.now() + 120_000),
+    };
+    const [first, second] = await Promise.all([issueQuote(args), issueQuote(args)]);
+    assert.equal(await treasuryCanQuote(seller, price, supplier), true);
+    const attempts = await Promise.all([reserveCheckout(first, "native"), reserveCheckout(second, "evm", evmIntent)]);
+    assert.equal(attempts.filter(Boolean).length, 1);
+    assert.equal(await treasuryCanQuote(seller, price, supplier), false);
+
+    const reserved = attempts[0] ? first : second;
+    const unreserved = attempts[0] ? second : first;
+    const tx = "0.0.7162784-1796400000-123456789";
+    const payment = await claimPayment(reserved.id, "0.0.4321", tx, "test-payment");
+    assert.ok(payment);
+    await confirmFixturePayment(reserved.id, tx);
+    await database.query("UPDATE " + schema + ".taskroute_orders SET status='refund_pending' WHERE id=$1", [reserved.id]);
+    assert.equal(await reserveCheckout(unreserved, "evm", evmIntent), false);
+    balance = 16_000_000;
+    // Repeated preparation by the same buyer and proof reuses the original reservation.
+    assert.equal(await reserveCheckout(unreserved, "evm", evmIntent), true);
+    assert.equal(await reserveCheckout(unreserved, "evm", evmIntent), true);
+    assert.equal(await reserveCheckout(unreserved, "evm", { ...evmIntent, proof: "b".repeat(64) }), false);
+
+    assert.deepEqual(await recentRefundLosses(seller), { totalLoss: 0n, settledCount: 0n });
+    await database.query("UPDATE " + schema + ".taskroute_orders SET status='refunded', refund_amount=amount," +
+      " supplier_cost=1000000, refund_fee=240000 WHERE id=$1", [reserved.id]);
+    assert.deepEqual(await recentRefundLosses(seller), { totalLoss: 1_240_000n, settledCount: 1n });
+    assert.deepEqual(await recentRefundLosses("0.0.9999"), { totalLoss: 0n, settledCount: 0n });
+  } finally {
+    await database.query("DROP SCHEMA " + schema + " CASCADE");
+    await database.end();
+  }
+});

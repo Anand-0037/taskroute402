@@ -1,15 +1,16 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { x402Client, x402HTTPClient } from "@x402/core/client";
-import { createClientHederaSigner, PrivateKey, Transaction, TransferTransaction } from "@x402/hedera";
-import { ExactHederaScheme } from "@x402/hedera/exact/client";
-import { beginSupplierAttempt, claimBuyerReconciliation, claimPaidOrder, confirmPayment, finishSupplierAttempt, holdSupplierAttempt } from "./orders";
-import { mirrorPayment } from "./hedera-payments";
-import { decodeX402Header, getSupplierQuote, marketResult, mirrorContainsSupplierTransfer, supplierAsset, supplierNetwork, supplierTransactionKey } from "./worker-supplier";
+import { PrivateKey } from "@x402/hedera";
+import { prepareSupplierPayment, type WorkerWallet } from "./execution/executor";
+import { beginSupplierAttempt, claimBuyerReconciliation, claimPaidOrder, reconcileNativePayment, finishSupplierAttempt, holdSupplierAttempt } from "./orders";
+import { mirrorContainsSupplierTransfer, supplierNetwork } from "./worker-supplier";
+import { readRhizoQuote, rhizoCommitment, rhizoPrompt, rhizoResult } from "./rhizo";
+
+import { vouchBalance } from "./vouch";
+import { applyMarketTaskResult } from "./market-task";
+import { formatSupplierResult, refreshSupplierQuote, supplierTransferMatches } from "./supplier-routing";
 
 const mirrorEndpoint = "https://testnet.mirrornode.hedera.com/api/v1/transactions/";
 const hbarAccount = /^0\.0\.[1-9]\d*$/;
-
-type WorkerWallet = { account: string; key: PrivateKey };
 
 export function workerWallet(): WorkerWallet {
   const account = process.env.HEDERA_SELLER_ACCOUNT_ID?.trim();
@@ -27,15 +28,7 @@ export function workerWallet(): WorkerWallet {
   }
 }
 
-function settlementMatches(receipt: unknown, transaction: string): boolean {
-  if (typeof receipt !== "object" || receipt === null) return false;
-  const payment = receipt as Record<string, unknown>;
-  const id = payment.transaction ?? payment.transactionId;
-  return payment.success === true && payment.network === supplierNetwork &&
-    typeof id === "string" && supplierTransactionKey(id) === supplierTransactionKey(transaction);
-}
-
-async function confirmSupplierPayment(transaction: string, payer: string, payTo: string, amount: string) {
+async function confirmSupplierPayment(transaction: string, payer: string, quote: Awaited<ReturnType<typeof refreshSupplierQuote | typeof readRhizoQuote>>) {
   for (let attempt = 0; attempt < 7; attempt++) {
     try {
       const response = await fetch(mirrorEndpoint + transaction, {
@@ -43,8 +36,12 @@ async function confirmSupplierPayment(transaction: string, payer: string, payTo:
         redirect: "error",
         signal: AbortSignal.timeout(4000),
       });
-      if (response.ok && mirrorContainsSupplierTransfer(await response.json(), transaction, payer, payTo, amount)) {
-        return true;
+      if (response.ok) {
+        const record = await response.json();
+        const matched = quote.provider === "rhizo"
+          ? mirrorContainsSupplierTransfer(record, transaction, payer, quote.payTo, quote.amount)
+          : supplierTransferMatches(record, transaction, payer, quote);
+        if (matched) return true;
       }
     } catch {
       // Receipt discovery is observational. Never resend the signed payment here.
@@ -54,35 +51,11 @@ async function confirmSupplierPayment(transaction: string, payer: string, payTo:
   return false;
 }
 
-async function readSnapshot(response: Response): Promise<unknown> {
-  if (!response.headers.get("content-type")?.includes("application/json") || !response.body) {
-    throw new Error("Supplier returned the wrong result format");
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let size = 0;
-  let data = "";
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > 16_384) throw new Error("Supplier response exceeded the supported size");
-      data += decoder.decode(value, { stream: true });
-    }
-    return JSON.parse(data + decoder.decode());
-  } finally {
-    await reader.cancel().catch(() => undefined);
-  }
-}
-
 export async function runSupplierWorkerOnce(wallet: WorkerWallet): Promise<boolean> {
   const unchecked = await claimBuyerReconciliation(wallet.account);
-  if (unchecked?.payment_tx && await mirrorPayment(unchecked)) {
-    await confirmPayment(unchecked.id, unchecked.payment_tx);
-  }
+  if (unchecked) await reconcileNativePayment(unchecked);
 
-  const order = await claimPaidOrder(wallet.account);
+  const order = await claimPaidOrder(wallet.account, process.env.TASKROUTE_RHIZO_TESTNET === "true");
   if (!order) return false;
   if (order.supplierTransaction) {
     await holdSupplierAttempt(order.id, "A supplier payment attempt already exists. Reconcile it before any replacement purchase.");
@@ -93,26 +66,25 @@ export async function runSupplierWorkerOnce(wallet: WorkerWallet): Promise<boole
   let started = false;
   let paid = false;
   try {
-    const quote = await getSupplierQuote(order.supplierChoice, order.supplierBudget);
-    if (quote.payTo === wallet.account || quote.requirement.extra.feePayer === wallet.account) {
-      throw new Error("Seller account must be separate from the supplier and facilitator");
+    const prompt = order.supplierProvider === "rhizo" ? rhizoPrompt(order.task) : null;
+    const quote = order.supplierProvider === "rhizo"
+      ? await (async () => {
+        if (process.env.TASKROUTE_RHIZO_TESTNET !== "true" || !prompt || order.requestHash !== rhizoCommitment(prompt)) {
+          throw Error("The saved Rhizo request is disabled or does not match its commitment.");
+        }
+        return readRhizoQuote(prompt, BigInt(order.supplierBudget));
+      })()
+      : await refreshSupplierQuote(order.supplierProvider, order.supplierChoice, order.supplierBudget,
+        order.supplierOfferAtomic ?? undefined);
+    if (quote.provider === "vouch" && await vouchBalance(wallet.account) < BigInt(quote.amount)) {
+      throw Error("Seller has insufficient test USDC for Vouch");
     }
-    const signer = createClientHederaSigner(wallet.account, wallet.key, { network: supplierNetwork });
-    const coreClient = new x402Client()
-      .register(supplierNetwork, new ExactHederaScheme(signer))
-      .setSpendControls({ allowedAssets: [{ network: supplierNetwork, asset: supplierAsset, maxAmountPerPayment: quote.amount }] });
-    const client = new x402HTTPClient(coreClient);
-    const payment = await client.createPaymentPayload(quote.paymentRequired);
-    if (typeof payment.payload.transaction !== "string") throw new Error("Expected a native Hedera transfer");
-    const transfer = Transaction.fromBytes(Buffer.from(payment.payload.transaction, "base64"));
-    supplierTransaction = supplierTransactionKey(transfer.transactionId?.toString() ?? "");
-    if (!(transfer instanceof TransferTransaction) || !supplierTransaction) {
-      throw new Error("Could not identify the signed native transfer");
-    }
-    if (Date.now() >= quote.deadlineMs) throw new Error("Supplier quote expired before purchase");
+    const prepared = await prepareSupplierPayment(wallet, quote, quote.provider === "rhizo" ? quote.request : { method: "GET" });
+    supplierTransaction = prepared.id;
 
     // Persist the exact transaction before the only HTTP request allowed to settle it.
-    if (!await beginSupplierAttempt(order.id, supplierTransaction, quote.amount)) {
+    if (!await beginSupplierAttempt(order.id, supplierTransaction, quote.costTinybars,
+      quote.provider === 'vouch' ? quote.amount : undefined)) {
       await holdSupplierAttempt(order.id, "Order is no longer eligible for the quoted supplier purchase.");
       return true;
     }
@@ -120,23 +92,15 @@ export async function runSupplierWorkerOnce(wallet: WorkerWallet): Promise<boole
 
     let delivery: string | undefined;
     try {
-      const reply = await fetch(quote.endpoint, {
-        headers: { Accept: "application/json", ...client.encodePaymentSignatureHeader(payment) },
-        cache: "no-store",
-        redirect: "error",
-        signal: AbortSignal.timeout(18000),
-      });
-      const receipt = reply.headers.get("payment-response");
-      if (!reply.ok || !receipt || !settlementMatches(decodeX402Header(receipt), supplierTransaction)) {
-        await reply.body?.cancel();
-      } else {
-        delivery = marketResult(quote.pair, await readSnapshot(reply));
-      }
+      const earliestAggregation = Date.now() - 120_000;
+      const output = await prepared.submitOnce();
+      delivery = quote.provider === "rhizo" ? rhizoResult(output)
+        : applyMarketTaskResult(order.marketPlan, formatSupplierResult(quote, output, earliestAggregation), output);
     } catch {
       // Payment could have completed before the supplier lost the response.
     }
 
-    paid = await confirmSupplierPayment(supplierTransaction, wallet.account, quote.payTo, quote.amount);
+    paid = await confirmSupplierPayment(supplierTransaction, wallet.account, quote);
     if (!paid || delivery === undefined) {
       await holdSupplierAttempt(order.id, paid
         ? "Supplier debit confirmed. A usable delivery or matching payment receipt was not received."

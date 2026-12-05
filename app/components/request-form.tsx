@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type Rea
 import { OrderReceipt, type OrderStatus } from "./order-receipt";
 import { openWallet, useWallet } from "@/lib/wallet-session";
 import { payWithMetaMask } from "@/lib/metamask";
+import { evmHash } from "@/lib/evm-checkout";
 import { signCheckout, type FixedQuote } from "@/lib/wallet-payment";
 import { evmAttemptKey, maxReceiptBytes, orderAccess, orderAccessKey, parseOrderReceipt, pendingNativeKey, restoreCheckout, type OrderAccess } from "@/lib/wallet-receipt";
 
@@ -16,9 +17,17 @@ type Result = {
   source?: string;
   supplier?: string;
   supplierPrice?: string;
+  inputSharing?: string;
   buyerCap?: string;
-  kind: "matched" | "unavailable" | "invalid" | "budget" | "catalog" | "exchange-rate";
+  work?: { deliverable: string; steps: string[] };
+  procurement?: { selected: "oracle7" | "vouch" | null; candidates: Array<{
+    provider: "oracle7" | "vouch"; status: string; costTinybars?: string;
+  }> };
+  estimate?: { operatingCost: string; operatingCostConfigured?: boolean; refundLoss: string; contribution: string };
+  kind: "matched" | "unavailable" | "invalid" | "budget" | "catalog" | "catalog-search" | "exchange-rate";
   csv?: string;
+  query?: string;
+  listings?: Array<{ endpoint: string; description: string; asset: string; amountAtomic: string; method: string; priceEvidence: string }>;
   message: string;
   capability?: string;
   format?: string;
@@ -41,18 +50,22 @@ function fetchOrder(handle: OrderAccess, signal: AbortSignal) {
 
 type OpenedReceipt = { access: OrderAccess; order: OrderStatus };
 
-export function RequestForm({ heroCopy, checkoutReady, initialTask }: {
+export function RequestForm({ heroCopy, checkoutReady, reservePaused, initialTask, initialNetwork = paymentNetwork }: {
   heroCopy: ReactNode;
   checkoutReady: boolean;
+  reservePaused: boolean;
   initialTask?: string;
+  initialNetwork?: CapabilityNetwork;
 }) {
-  const [network, setNetwork] = useState<CapabilityNetwork>(paymentNetwork);
+  const [network, setNetwork] = useState<CapabilityNetwork>(initialNetwork);
   const isTestnet = network === paymentNetwork;
   const { accountId, mode } = useWallet();
   const [result, setResult] = useState<Result | null>(null);
   const [pending, setPending] = useState(false);
   const [payment, setPayment] = useState<"idle" | "signing" | "submitting" | "unknown">("idle");
   const [paymentMessage, setPaymentMessage] = useState("");
+  const [metaMaskRecovery, setMetaMaskRecovery] = useState<"none" | "missing" | "recorded">("none");
+  const [recoveryHash, setRecoveryHash] = useState("");
   const [access, setAccess] = useState<OrderAccess | null>(null);
   const [order, setOrder] = useState<OrderStatus | null>(null);
   const [receiptMessage, setReceiptMessage] = useState("");
@@ -73,7 +86,10 @@ export function RequestForm({ heroCopy, checkoutReady, initialTask }: {
         attempt.current = saved.attempt;
         if (attempt.current) {
           setPayment("unknown");
-          setPaymentMessage("A saved payment needs confirmation. Resume it before starting another request.");
+          const missingHash = !attempt.current.header && !JSON.parse(attempt.current.body).hash;
+          setMetaMaskRecovery(attempt.current.header ? "none" : missingHash ? "missing" : "recorded");
+          setPaymentMessage(missingHash ? "Check MetaMask activity for the original transaction." :
+            "A saved payment needs confirmation. Resume it before starting another request.");
         }
       } catch { /* The current order can still be tracked without storage. */ }
     });
@@ -232,6 +248,15 @@ export function RequestForm({ heroCopy, checkoutReady, initialTask }: {
         }
       }
       const submitted = attempt.current;
+      if (!submitted.header && !JSON.parse(submitted.body).hash) {
+        if (!evmHash.test(recoveryHash.trim())) {
+          setMetaMaskRecovery("missing");
+          throw Error("Paste the original MetaMask transaction hash.");
+        }
+        submitted.body = JSON.stringify({ ...JSON.parse(submitted.body), hash: recoveryHash.trim() });
+        setMetaMaskRecovery("recorded");
+        try { sessionStorage.setItem(evmAttemptKey, JSON.stringify(submitted)); } catch { /* The original commitment remains saved. */ }
+      }
       setPayment("submitting");
       const submit = () => fetch(submitted.path, {
         method: "POST",
@@ -254,6 +279,16 @@ export function RequestForm({ heroCopy, checkoutReady, initialTask }: {
         setResult(null);
         throw new Error("This unpaid quote expired. Check services again.");
       }
+      if (!submitted.header && response.status === 409 && next && typeof next === "object" &&
+          "kind" in next && next.kind === "unmatched" && "transaction" in next && typeof next.transaction === "string") {
+        attempt.current = null;
+        try { sessionStorage.removeItem(evmAttemptKey); } catch { /* The transfer remains recorded on the server. */ }
+        setResult(null);
+        setPayment("idle");
+        setPaymentMessage("An additional transfer was recorded for review. Save its Hedera reference " +
+          next.transaction + " and do not send another payment.");
+        return;
+      }
       if (!response.ok || !orderAccess(next)) {
         const body = next && typeof next === "object" ? next as { message?: unknown; error?: unknown } : {};
         const message = typeof body.message === "string" ? body.message : body.error;
@@ -268,8 +303,12 @@ export function RequestForm({ heroCopy, checkoutReady, initialTask }: {
       setPayment("idle");
       setResult(null);
     } catch (error) {
+      if (!attempt.current && mode === "metamask") {
+        try { attempt.current = restoreCheckout(sessionStorage).attempt; } catch { /* No saved payment. */ }
+      }
       if (attempt.current) {
         setPayment("unknown");
+        setMetaMaskRecovery(attempt.current.header ? "none" : JSON.parse(attempt.current.body).hash ? "recorded" : "missing");
         const reason = error instanceof Error ? error.message : "";
         setPaymentMessage((reason ? reason + " " : "") + (attempt.current.header ? "Retrying here resends the same signed payment." : "Retry checks the original payment in Hedera."));
       } else {
@@ -295,7 +334,9 @@ export function RequestForm({ heroCopy, checkoutReady, initialTask }: {
               <div>
                 <h2>New request</h2>
                 <p>{isTestnet
-                  ? checkoutReady ? "Check your price before connecting a wallet." : "Quote preview · checkout is unavailable here."
+                  ? checkoutReady ? "Check your price before connecting a wallet."
+                    : reservePaused ? "Quote preview · the seller cannot currently cover fulfillment and refunds."
+                    : "Quote preview · checkout is unavailable here."
                   : "Browse live mainnet data for free."}</p>
               </div>
             </div>
@@ -316,8 +357,8 @@ export function RequestForm({ heroCopy, checkoutReady, initialTask }: {
               <label className="task-label" htmlFor="task">What do you need done?</label>
               <textarea id="task" name="task" defaultValue={initialTask} placeholder="Describe the result you want…" aria-describedby="task-hint" required minLength={8} maxLength={1500} rows={4} disabled={fieldsLocked} />
               <p className="form-hint" id="task-hint">{isTestnet
-                ? "Try a USD market snapshot, x402 directory CSV, or Hedera network exchange rate."
-                : "Try an x402 directory CSV or the Hedera network exchange rate. Paid snapshots use testnet."}</p>
+                ? "Request paid work, search x402 supplier listings by task or domain, or look up the Hedera network exchange rate."
+                : "Search x402 suppliers or look up the Hedera network exchange rate. Paid checkout uses testnet."}</p>
               {isTestnet && <div className="order-fields">
                 <label htmlFor="deadline">Delivery deadline
                   <select id="deadline" name="deadline" defaultValue="asap" disabled={fieldsLocked}>
@@ -357,7 +398,9 @@ export function RequestForm({ heroCopy, checkoutReady, initialTask }: {
             </details>
             <div aria-live="polite">
               {result && <div className="result">
-                {result.kind === "matched" && <strong>{result.capability}{result.format && " · " + result.format}</strong>}
+                {result.work && <strong>{result.work.deliverable}</strong>}
+                {!result.work && result.kind === "matched" && <strong>{result.capability}{result.format && " · " + result.format}</strong>}
+                {result.inputSharing && <p>{result.inputSharing}</p>}
                 {result.quote && <>
                   <p>Fixed price <strong>{result.quote.amount} testnet HBAR</strong>{mode === "metamask" && " plus MetaMask network fees"}.</p>
                   <dl className="quote-terms">
@@ -367,7 +410,7 @@ export function RequestForm({ heroCopy, checkoutReady, initialTask }: {
                     <div><dt>Quote expires</dt><dd><time dateTime={result.quote.expiresAt}>{readableTime(result.quote.expiresAt)}</time></dd></div>
                     <div><dt>Delivery deadline</dt><dd><time dateTime={result.quote.deliveryDeadline}>{readableTime(result.quote.deliveryDeadline)}</time></dd></div>
                   </dl>
-                  <p>Includes one current USD snapshot and its source. TaskRoute reports when it retrieved the data. Failed delivery is reviewed for a refund to the paying account.</p>
+                  <p>Failed delivery is reviewed for a refund to the paying account.</p>
                 </>}
                 {!result.quote && result.supplierPrice && <p>Supplier input · {result.supplier}: {result.supplierPrice}</p>}
                 {!result.quote && !result.supplierPrice && result.supplierMinimum !== undefined &&
@@ -376,7 +419,41 @@ export function RequestForm({ heroCopy, checkoutReady, initialTask }: {
                   <strong>{result.usdPerHbar} USD per HBAR</strong>
                   <p>Expires <time dateTime={result.expiresAt}>{readableTime(result.expiresAt)}</time> · <a className="text-link" href={result.source}>Hedera Mirror Node</a></p>
                 </>}
+                {result.work && <details>
+                  <summary>How TaskRoute priced this request</summary>
+                  <ol>{result.work.steps.map(step => <li key={step}>{step}</li>)}</ol>
+                  {result.procurement && <ul>{result.procurement.candidates.map(candidate => <li key={candidate.provider}>
+                    {candidate.provider === "oracle7" ? "Oracle7" : "Vouch"} · {candidate.provider === result.procurement?.selected
+                      ? "selected" : ({
+                        eligible: "eligible", unavailable: "unavailable", "insufficient-balance": "insufficient supplier funds",
+                        expired: "quote expired", conflict: "incompatible settlement accounts",
+                      } as Record<string, string>)[candidate.status] ?? "ineligible"}
+                    {candidate.costTinybars !== undefined && " · " + new Intl.NumberFormat(undefined, { maximumFractionDigits: 8 })
+                      .format(Number(candidate.costTinybars) / 100_000_000) + " test HBAR" +
+                      (candidate.provider === "vouch" ? " equivalent (estimate)" : "")}
+                  </li>)}</ul>}
+                  {result.estimate && <p>{result.estimate.operatingCostConfigured
+                    ? "Estimated operating cost: " + result.estimate.operatingCost + " test HBAR. "
+                    : "Operating cost is unconfigured. "}
+                    Refund-loss allowance: {result.estimate.refundLoss} test HBAR. Estimated contribution
+                    {result.estimate.operatingCostConfigured ? " after configured costs: " : " before operating costs: "}
+                    {result.estimate.contribution} test HBAR.</p>}
+                </details>}
+                {result.kind === "matched" && !result.quote && <p>Price preview only. Your result is delivered after paid checkout.</p>}
+                {(result.kind === "catalog" || result.kind === "catalog-search" || result.kind === "exchange-rate") && <p>Free lookup. No wallet or payment required.</p>}
                 <p>{result.message}</p>
+                {result.kind === "catalog-search" && <>
+                  {!!result.listings?.length && <ul className="catalog-search-results">{result.listings.map((listing, index) =>
+                    <li key={listing.endpoint + ":" + index}>
+                      <strong>{new URL(listing.endpoint).hostname}</strong> {listing.description}
+                      <p>{listing.amountAtomic} atomic units of {listing.asset} · {listing.priceEvidence === "live-challenge"
+                        ? "Unsigned 402 checked" : "Advertised terms"}</p>
+                    </li>)}</ul>}
+                  <a className="text-link" href={"/capabilities/x402-directory?" +
+                    new URLSearchParams({ network: result.network ?? network, q: result.query ?? "" })}>Open full supplier search</a>
+                </>}
+                {result.kind === "unavailable" && <a className="text-link" href={"/capabilities/x402-directory?" +
+                  new URLSearchParams({ network })}>Browse suppliers on this network</a>}
                 {result.kind === "catalog" && result.csv && <button className="outline-button" type="button" onClick={() => {
                   const url = URL.createObjectURL(new Blob([result.csv!], { type: "text/csv;charset=utf-8" }));
                   const link = document.createElement("a");
@@ -392,7 +469,22 @@ export function RequestForm({ heroCopy, checkoutReady, initialTask }: {
                     accountId ? "Pay " + result.quote.amount + " testnet HBAR" : "Connect wallet to pay"}
                 </button>}
               </div>}
+              {payment === "unknown" && metaMaskRecovery === "missing" && <label htmlFor="recovery-hash">
+                Original MetaMask transaction hash
+                <input id="recovery-hash" value={recoveryHash} onChange={(event) => setRecoveryHash(event.target.value)}
+                  maxLength={66} spellCheck={false} autoComplete="off" />
+              </label>}
               {!result && payment === "unknown" && <button className="outline-button" type="button" onClick={pay}>Resume payment confirmation</button>}
+              {payment === "unknown" && metaMaskRecovery === "recorded" &&
+                <button className="outline-button" type="button" onClick={() => {
+                  const pending = attempt.current;
+                  if (!pending || pending.header) return;
+                  const { secret, hash } = JSON.parse(pending.body);
+                  pending.body = JSON.stringify({ secret });
+                  setRecoveryHash(hash ?? "");
+                  setMetaMaskRecovery("missing");
+                  try { sessionStorage.setItem(evmAttemptKey, JSON.stringify(pending)); } catch { /* Recover in this tab. */ }
+                }}>Edit transaction hash</button>}
               {paymentMessage && <p role="status">{paymentMessage}</p>}
             </div>
           </div>

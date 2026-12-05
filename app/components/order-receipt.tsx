@@ -68,11 +68,14 @@ export function OrderReceipt({ access, order }: { access: OrderAccess; order: Or
         {market ? <>
           <div className="order-market-pair">{market.pair}</div>
           <p className="order-market-price">{market.price}</p>
+          {market.threshold && <p><strong>Threshold check</strong> {market.threshold}</p>}
           <dl className="order-market-meta">
             <div><dt>Source</dt><dd>{market.source ?? "Source not supplied"}</dd></div>
+            {market.observed && <div><dt>Observed by source</dt><dd><time dateTime={market.observed}>{market.observed}</time></dd></div>}
+            {market.aggregated && <div><dt>Aggregated by supplier</dt><dd><time dateTime={market.aggregated}>{market.aggregated}</time></dd></div>}
             <div><dt>Retrieved</dt><dd>{market.retrieved ? <time dateTime={market.retrieved}>{market.retrieved.replace("T", " ").replace(/\.\d+Z$/, "Z").replace(/Z$/, " UTC")}</time> : "Retrieval time not supplied"}</dd></div>
           </dl>
-          <details className="order-raw-result"><summary>Full supplier result</summary><pre>{result}</pre></details>
+          <details className="order-raw-result"><summary>Full result</summary><pre>{result}</pre></details>
         </> : result ? <pre className="order-raw-result">{result}</pre> : null}
         {order?.failure && <p className="order-receipt-failure">{order.failure}</p>}
         {payments.length > 0 && <div className="order-payments">

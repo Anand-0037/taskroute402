@@ -36,9 +36,9 @@ export const marketSnapshot = {
 
 export const directoryExport = {
   id: "x402-directory",
-  label: "Hedera x402 directory export",
+  label: "Hedera x402 supplier search",
   page: "/capabilities/x402-directory",
-  description: "Download Blocky402 listings with endpoint, payment asset, and advertised price for the selected Hedera network.",
+  description: "Search live x402 listings on Hedera testnet or mainnet, inspect their price source, and export the results as CSV.",
   format: "CSV",
   networks: capabilityNetworks,
   requiresPayment: false,
@@ -56,7 +56,15 @@ export const networkExchangeRate = {
   exampleTask: "Show the Hedera network exchange rate",
 } as const;
 
-export const capabilities = [marketSnapshot, directoryExport, networkExchangeRate] as const;
+export const rhizoChat = {
+  id: "rhizo-chat", label: "Rhizo chat", page: "/capabilities/rhizo-chat",
+  description: "Order a short generated text answer from Rhizo on Hedera testnet.",
+  format: "Text", networks: [paymentNetwork], requiresPayment: true,
+  exampleTask: "Ask Rhizo: Write a two-sentence welcome for a community meetup.",
+} as const;
+
+const rhizoEnabled = process.env.TASKROUTE_RHIZO_TESTNET === "true";
+export const capabilities = [marketSnapshot, directoryExport, networkExchangeRate, ...(rhizoEnabled ? [rhizoChat] : [])] as const;
 export const capabilityResponse = {
   network: paymentNetwork,
   currency: paymentCurrency,
@@ -78,7 +86,7 @@ export const capabilityGuides = [{
   searchTitle: "Hedera x402 directory CSV | TaskRoute 402",
   searchDescription: directoryExport.description,
   inputs: "Choose Hedera testnet or mainnet.",
-  output: "The CSV contains the listed endpoint, HTTP method when available, network, payment asset, atomic amount, and description. Listings do not confirm availability or settlement.",
+  output: "Results include endpoint, HTTP method when available, payment asset, atomic amount, and pricing evidence. An unsigned live challenge verifies offer terms only. It does not confirm execution or settlement.",
 }, {
   capability: networkExchangeRate,
   title: networkExchangeRate.label,
@@ -86,4 +94,11 @@ export const capabilityGuides = [{
   searchDescription: networkExchangeRate.description,
   inputs: "Choose Hedera testnet or mainnet.",
   output: "The result includes the network fee conversion in USD per HBAR and when Hedera's current rate expires. This conversion differs from a traded market price.",
-}] as const;
+}, ...(rhizoEnabled ? [{
+  capability: rhizoChat,
+  title: rhizoChat.label,
+  searchTitle: "Rhizo chat on Hedera testnet | TaskRoute 402",
+  searchDescription: rhizoChat.description,
+  inputs: "Start with Ask Rhizo: and enter a non-sensitive prompt of up to 1,000 characters. Once payment is confirmed, TaskRoute shares that prompt with Rhizo.",
+  output: "A short text answer and the buyer and supplier transaction references. One response with up to 128 output tokens.",
+}] : [])] as const;

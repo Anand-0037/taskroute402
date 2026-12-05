@@ -1,10 +1,13 @@
+import { rhizoPayTo } from "./rhizo";
 import type { StoredOrder } from "./orders";
 import { mirrorAccountNet, mirrorTransferAmount, supplierPayTo, supplierTransactionKey } from "./worker-supplier";
 import { refundReceipt } from "./refunds";
+import { vouchAsset, vouchTransferMatches } from "./vouch";
 
 export type LedgerOrder = Pick<StoredOrder,
   "id" | "pair" | "status" | "amount" | "pay_to" | "buyer_account" | "payment_tx" | "settlement_verified" |
-  "supplier_tx" | "supplier_intent" | "supplier_cost" | "refund_tx" | "refund_amount" | "refund_fee" | "updated_at">;
+  "supplier_tx" | "supplier_intent" | "supplier_cost" | "refund_tx" | "refund_amount" | "refund_fee" | "updated_at"> &
+  Partial<Pick<StoredOrder,"supplier_provider" | "supplier_spend_atomic">>;
 export type Counterparty = "builder-controlled" | "independent-attested" | "unclassified";
 type TransactionRole = "buyer" | "supplier" | "refund";
 const roles = ["buyer", "supplier", "refund"] as const;
@@ -85,9 +88,13 @@ function principal(order: LedgerOrder, role: TransactionRole, record: Evidence) 
     return (native || evm) && sellerNet === paid ? paid : null;
   }
   if (role === "supplier") {
+    if (order.supplier_provider === "vouch") {
+      return order.supplier_spend_atomic && vouchTransferMatches(record.payload,
+        record.transactionId, order.pay_to, order.supplier_spend_atomic) ? 0n : null;
+    }
     const amount = BigInt(order.supplier_intent);
     return amount > 0n && record.name === "CRYPTOTRANSFER" && sellerNet === -amount &&
-      mirrorAccountNet(record.transfers, supplierPayTo) === amount ? amount : null;
+      mirrorAccountNet(record.transfers, order.supplier_provider === "rhizo" ? rhizoPayTo : supplierPayTo) === amount ? amount : null;
   }
   if (!order.buyer_account) return null;
   return refundReceipt(record.payload, record.transactionId, order.pay_to, order.buyer_account, order.amount)
@@ -110,6 +117,7 @@ export function summarizeDemoLedger(
     supplierDebits: 0n, supplierDebitsWithoutDeliveryAsOfExport: 0n, refundPrincipal: 0n,
     buyerPaymentsInPeriodAwaitingDeliveryOrRefundAsOfExport: 0n,
     sellerNetworkFees: 0n, externallyPaidNetworkFees: 0n, sellerNetTransferMovement: 0n,
+    supplierTestUsdcAtomic: 0n, vouchBudgetedHbarEquivalentTinybars: 0n,
     realRevenue: 0n,
   };
   const unresolved: { orderId: string; role: TransactionRole | "delivery"; transactionId?: string; reason: string }[] = [];
@@ -184,6 +192,13 @@ export function summarizeDemoLedger(
       observedRefs.add(record.transactionId);
 
       const amount = principal(order, role, record);
+      const isVouch = role === "supplier" && order.supplier_provider === "vouch";
+      const tokenAmount = isVouch && record.result === "SUCCESS" && amount !== null
+        ? BigInt(order.supplier_spend_atomic ?? "0") : 0n;
+      if (tokenAmount > 0n) {
+        totals.supplierTestUsdcAtomic += tokenAmount;
+        totals.vouchBudgetedHbarEquivalentTinybars += BigInt(order.supplier_intent);
+      }
       if (amount === null || record.chargedFee === null) {
         unresolved.push({ orderId: order.id, role, transactionId: record.transactionId,
           reason: amount === null ? "Indexed transfers do not match the order." : "Network fee is unavailable." });
@@ -205,8 +220,8 @@ export function summarizeDemoLedger(
         }
         if (role === "refund") totals.refundPrincipal += amount;
         const recordedPrincipal = role === "buyer" ? (order.settlement_verified ? order.amount : "0") :
-          role === "supplier" ? order.supplier_cost : order.refund_amount;
-        if (BigInt(recordedPrincipal) !== amount || (role === "refund" && amount > 0n && BigInt(order.refund_fee) !== fee)) {
+          role === "supplier" ? (isVouch ? "0" : order.supplier_cost) : order.refund_amount;
+        if (BigInt(recordedPrincipal) !== amount || (isVouch && tokenAmount > 0n && order.supplier_cost !== order.supplier_intent) || (role === "refund" && amount > 0n && BigInt(order.refund_fee) !== fee)) {
           unresolved.push({ orderId: order.id, role, transactionId: record.transactionId,
             reason: "The order record has not been reconciled to the indexed transfer." });
         }
@@ -215,6 +230,8 @@ export function summarizeDemoLedger(
         role, transactionId: record.transactionId, consensusTimestamp: record.consensusTimestamp,
         hashScan: "https://hashscan.io/testnet/transaction/" + record.consensusTimestamp,
         status: record.result, principalTinybars: amount?.toString() ?? null,
+        ...(isVouch && { token: vouchAsset, tokenAtomicAmount: amount === null ? null : tokenAmount.toString(),
+          budgetedHbarEquivalentTinybars: tokenAmount > 0n ? order.supplier_intent : null }),
         networkFeeTinybars: record.chargedFee?.toString() ?? null, feePayer: sellerPaysFee ? "seller" : "external",
       });
     }
@@ -225,12 +242,26 @@ export function summarizeDemoLedger(
     }
   }
   totals.sellerNetTransferMovement = totals.buyerPayments - totals.supplierDebits - totals.refundPrincipal - totals.sellerNetworkFees;
+  const independentOrders = rows.filter(order => {
+    if (order.counterparty !== "independent-attested" || order.statusAsOfExport !== "delivered" ||
+        BigInt(order.recognizedTestnetReceiptsTinybars) <= 0n ||
+        unresolved.some(issue => issue.orderId === order.orderId)) return false;
+    const buyer = order.entries.find(entry => entry.role === "buyer" && entry.status === "SUCCESS" &&
+      BigInt(entry.principalTinybars ?? "0") > 0n);
+    const supplier = order.entries.find(entry => entry.role === "supplier" && entry.status === "SUCCESS" &&
+      (BigInt(entry.principalTinybars ?? "0") > 0n ||
+        ("tokenAtomicAmount" in entry && BigInt(entry.tokenAtomicAmount ?? "0") > 0n)));
+    return Boolean(buyer && supplier && buyer.transactionId !== supplier.transactionId &&
+      !order.entries.some(entry => entry.role === "refund" && BigInt(entry.principalTinybars ?? "0") > 0n));
+  }).map(order => order.orderId);
   return {
     network: "hedera:testnet",
     period: { from: from.toISOString(), toExclusive: to.toISOString() },
     observedUnit: "tinybars",
     totals: Object.fromEntries(Object.entries(totals).map(([key, value]) => [key, value.toString()])),
     reconciliation: { completeForRecordedReferences: unresolved.length === 0, unresolved },
+    independentTestnetWork: { reconciledOrderIds: independentOrders,
+      note: "Buyer independence is operator-attested. Testnet activity is not real revenue." },
     orders: rows,
   };
 }

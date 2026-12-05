@@ -40,6 +40,7 @@ test("counts builder-funded testnet delivery separately from real revenue and sp
   assert.equal(report.totals.buyerPayments, "2000000");
   assert.equal(report.totals.builderControlledTestnetReceipts, "2000000");
   assert.equal(report.totals.realRevenue, "0");
+  assert.deepEqual(report.independentTestnetWork.reconciledOrderIds, []);
   assert.equal(report.totals.supplierDebits, "1000000");
   assert.equal(report.totals.sellerNetworkFees, "0");
   assert.equal(report.totals.externallyPaidNetworkFees, "700000");
@@ -91,4 +92,16 @@ test("counts a duplicate transaction fee without counting its principal transfer
   assert.equal(report.totals.buyerPayments, "2000000");
   assert.equal(report.totals.externallyPaidNetworkFees, "725000");
   assert.equal(report.orders[0].entries.filter(entry => entry.status === "DUPLICATE_TRANSACTION").length, 1);
+});
+
+test("independent work requires delivered output and both matching payments", () => {
+  const counterparties = new Map([[order.id, "independent-attested" as const]]);
+  const evidence = new Map([[buyerRef, buyerEvidence], [supplierRef, supplierEvidence]]);
+  const report = summarizeDemoLedger([order], evidence, from, to, counterparties);
+  assert.deepEqual(report.independentTestnetWork.reconciledOrderIds, [order.id]);
+  const noSupplier = summarizeDemoLedger([{ ...order, supplier_tx: null }], evidence, from, to, counterparties);
+  assert.deepEqual(noSupplier.independentTestnetWork.reconciledOrderIds, []);
+  evidence.set(supplierRef, null);
+  const unresolved = summarizeDemoLedger([order], evidence, from, to, counterparties);
+  assert.deepEqual(unresolved.independentTestnetWork.reconciledOrderIds, []);
 });

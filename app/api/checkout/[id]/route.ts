@@ -1,12 +1,18 @@
 import { VerifyError } from "@x402/core/types";
-import { accessToken, claimPayment, confirmPayment, failPayment, findOrder, type StoredOrder } from "@/server/orders";
-import { assertPayment, challenge, checkoutPath, encode, facilitator, mirrorPayment, network, paymentRequirement } from "@/server/hedera-payments";
+import { accessToken, claimPayment, reconcileNativePayment, failPayment, findOrder, reserveCheckout, type StoredOrder } from "@/server/orders";
+import { assertPayment, challenge, checkoutPath, encode, facilitator, network, paymentRequirement } from "@/server/hedera-payments";
 import { supplierTransactionKey } from "@/server/worker-supplier";
+import { workerReady } from "@/server/worker-readiness";
 
 export const runtime = "nodejs";
 
 function response(value: object, status = 200, headers: Record<string, string> = {}) {
   return Response.json(value, { status, headers: { "Cache-Control": "no-store", ...headers } });
+}
+
+function fulfillmentUnavailable() {
+  return response({ message: "Fulfillment is temporarily unavailable. No payment was submitted." }, 503,
+    { "Retry-After": "10" });
 }
 
 function orderResponse(order: StoredOrder, headers?: Record<string, string>) {
@@ -42,6 +48,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   const header = request.headers.get("payment-signature");
   if (!header) {
     if (order.status !== "quoted") return response({ message: "This quote already has a payment attempt." }, 409);
+    if (!await workerReady(order.pay_to, order.supplier_provider === "rhizo")) return fulfillmentUnavailable();
     return response({ message: "A signed testnet payment is required." }, 402,
       { "PAYMENT-REQUIRED": encode(challenge(requirement, resource)) });
   }
@@ -59,10 +66,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         order.payment_fingerprint !== signed.fingerprint) {
       return response({ message: "This quote already has a different payment attempt." }, 409);
     }
-    if (order.status === "settling" && await mirrorPayment(order)) {
-      return orderResponse(await confirmPayment(id, signed.transaction) ?? order);
-    }
-    return orderResponse(order);
+    return orderResponse(await reconcileNativePayment(order));
   }
 
   // Verification is read-only. One retry covers a transient upstream failure before the order is claimed.
@@ -84,6 +88,19 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   }
   if (!verified) return response({ message: "The testnet facilitator is unavailable. Retry the same payment." }, 503);
 
+  if (!await workerReady(order.pay_to, order.supplier_provider === "rhizo")) return fulfillmentUnavailable();
+
+  try {
+    if (!await reserveCheckout(order, "native")) {
+      const current = await findOrder(id);
+      if (current && current.buyer_account === body.accountId && current.payment_tx === signed.transaction &&
+          current.payment_fingerprint === signed.fingerprint) return orderResponse(current);
+      return response({ message: "TaskRoute cannot reserve funds for this checkout. No payment was submitted." }, 409);
+    }
+  } catch {
+    return response({ message: "TaskRoute could not verify its reserve. No payment was submitted." }, 503);
+  }
+
   const claimed = await claimPayment(id, body.accountId, signed.transaction, signed.fingerprint);
   if (!claimed) {
     const current = await findOrder(id);
@@ -93,18 +110,15 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     if (!current || current.buyer_account !== body.accountId || current.payment_tx !== signed.transaction || current.payment_fingerprint !== signed.fingerprint) {
       return response({ message: "This quote or transaction was already used." }, 409);
     }
-    if (current.status === "settling" && await mirrorPayment(current)) {
-      return orderResponse(await confirmPayment(id, signed.transaction) ?? current);
-    }
-    return orderResponse(current);
+    return orderResponse(await reconcileNativePayment(current));
   }
 
   try {
     const settlement = await facilitator.settle(signed.payload, requirement);
     if (settlement.success && settlement.network === network &&
         supplierTransactionKey(settlement.transaction) === signed.transaction) {
-      const paid = await confirmPayment(id, signed.transaction);
-      return orderResponse(paid ?? claimed, { "PAYMENT-RESPONSE": encode(settlement) });
+      const reconciled = await reconcileNativePayment(claimed);
+      return orderResponse(reconciled, reconciled.settlement_verified ? { "PAYMENT-RESPONSE": encode(settlement) } : undefined);
     }
     if (!settlement.success) {
       // A non-success response can still be ambiguous at the network boundary.

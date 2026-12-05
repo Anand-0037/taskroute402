@@ -34,8 +34,10 @@ test("worker completes a settled order after checkout disconnects, with one sign
   const oracle = "https://oracle7-production.up.railway.app/quote/ETH-USD";
   const mirror = "https://testnet.mirrornode.hedera.com/api/v1/transactions/";
   const encode = (data: object) => Buffer.from(JSON.stringify(data)).toString("base64");
-  const mirrorResult = (id: string, from: string, to: string, amount: number) => Response.json({
-    transactions: [{ transaction_id: id, name: "CRYPTOTRANSFER", result: "SUCCESS", nonce: 0,
+  const mirrorResult = (id: string, from: string, to: string, amount: number, orderId?: string) => Response.json({
+    transactions: [{ transaction_id: id, name: "CRYPTOTRANSFER", result: "SUCCESS", nonce: 0, scheduled: false,
+      memo_base64: orderId ? Buffer.from("taskroute:" + orderId).toString("base64") : null,
+      token_transfers: [], nft_transfers: [],
       transfers: [{ account: from, amount: -amount }, { account: to, amount }] }],
   });
   let signedSupplierRequests = 0;
@@ -46,7 +48,7 @@ test("worker completes a settled order after checkout disconnects, with one sign
     const url = String(input);
     if (url === mirror + buyerTransaction) {
       buyerReads++;
-      return mirrorResult(buyerTransaction, buyer, seller, 2000000);
+      return mirrorResult(buyerTransaction, buyer, seller, 2000000, offer.id);
     }
     if (url === mirror + wrongAmountTransaction) {
       wrongAmountReads++;

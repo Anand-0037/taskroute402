@@ -1,3 +1,4 @@
+import { maximumRefundFee } from "./treasury";
 import { Client, Hbar, TransactionId, TransferTransaction, type PrivateKey } from "@x402/hedera";
 import {
   beginRefundAttempt,
@@ -5,11 +6,16 @@ import {
   claimRefundRecovery,
   claimSupplierReconciliationForRefund,
   finishRefundAttempt,
+  flagExhaustedSupplierProbes,
   holdRefundAttempt,
   recordReconciledSupplierDebit,
   recordReconciledSupplierFailure,
+  type UnreconciledSupplier,
 } from "./orders";
 import { mirrorAccountNet, mirrorTransferAmount, mirrorContainsSupplierTransfer, supplierTransactionKey } from "./worker-supplier";
+
+import { vouchTransferMatches } from "./vouch";
+import { rhizoPayTo } from "./rhizo";
 
 const mirrorEndpoint = "https://testnet.mirrornode.hedera.com/api/v1/transactions/";
 const oracleRecipient = "0.0.11716440";
@@ -124,7 +130,7 @@ async function signAndSendRefund(order: RefundOrder, wallet: Wallet) {
       .setTransactionId(TransactionId.generate(wallet.account))
       .setTransactionValidDuration(refundTransactionDuration)
       .setRegenerateTransactionId(false)
-      .setMaxTransactionFee(Hbar.fromTinybars("5000000"))
+      .setMaxTransactionFee(Hbar.fromTinybars(maximumRefundFee.toString()))
       .addHbarTransfer(wallet.account, Hbar.fromTinybars((-amount).toString()))
       .addHbarTransfer(buyer, Hbar.fromTinybars(amount.toString()))
       .freezeWith(client);
@@ -166,13 +172,27 @@ export async function runRefundWorkerOnce(wallet: Wallet): Promise<boolean> {
     return true;
   }
 
+  await flagExhaustedSupplierProbes(wallet.account);
   const unresolved = await claimSupplierReconciliationForRefund(wallet.account);
   if (!unresolved) return false;
-  const record = await readTestnetRecord(unresolved.supplier_tx);
-  if (mirrorContainsSupplierTransfer(record, unresolved.supplier_tx, wallet.account, oracleRecipient, unresolved.supplier_intent)) {
-    await recordReconciledSupplierDebit(unresolved.id, wallet.account, unresolved.supplier_tx);
-  } else if (supplierTransferFailed(record, unresolved.supplier_tx, wallet.account, oracleRecipient)) {
-    await recordReconciledSupplierFailure(unresolved.id, wallet.account, unresolved.supplier_tx);
-  }
+  await reconcileSupplierReview(wallet.account, unresolved);
   return true;
+}
+
+export async function reconcileSupplierReview(seller: string, unresolved: UnreconciledSupplier) {
+  const record = await readTestnetRecord(unresolved.supplier_tx);
+  const isVouch = unresolved.supplier_provider === "vouch";
+  const recipient = unresolved.supplier_provider === "rhizo" ? rhizoPayTo : oracleRecipient;
+  const matched = isVouch ? !!unresolved.supplier_spend_atomic &&
+    vouchTransferMatches(record, unresolved.supplier_tx, seller, unresolved.supplier_spend_atomic) :
+    mirrorContainsSupplierTransfer(record, unresolved.supplier_tx, seller, recipient, unresolved.supplier_intent);
+  if (matched) {
+    await recordReconciledSupplierDebit(unresolved.id, seller, unresolved.supplier_tx);
+    return "confirmed-debit";
+  }
+  if (!isVouch && supplierTransferFailed(record, unresolved.supplier_tx, seller, recipient)) {
+    await recordReconciledSupplierFailure(unresolved.id, seller, unresolved.supplier_tx);
+    return "confirmed-failure";
+  }
+  return "unresolved";
 }

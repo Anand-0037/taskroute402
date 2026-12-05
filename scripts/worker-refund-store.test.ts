@@ -1,3 +1,4 @@
+import { confirmFixturePayment } from "./order-fixture";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -12,12 +13,13 @@ import {
   claimPayment,
   claimRefundOrder,
   claimSupplierReconciliationForRefund,
-  confirmPayment,
   findOrder,
   finishRefundAttempt,
+  flagExhaustedSupplierProbes,
   finishSupplierAttempt,
   holdSupplierAttempt,
   issueQuote,
+  listSupplierReviews,
   orderView,
   recordReconciledSupplierDebit,
   recoverStaleFulfillment,
@@ -42,7 +44,7 @@ test("refund persistence rejects a duplicate attempt and holds an ambiguous supp
     });
     const payment = "0.0.7162784-1796400000-" + String(number).padStart(9, "0");
     assert.equal((await claimPayment(order.id, buyer, payment, "test-fingerprint"))?.id, order.id);
-    assert.equal((await confirmPayment(order.id, payment))?.status, "paid");
+    assert.equal((await confirmFixturePayment(order.id, payment))?.status, "paid");
     assert.equal((await claimPaidOrder(seller))?.id, order.id);
     return order.id;
   }
@@ -123,6 +125,7 @@ test("refund persistence rejects a duplicate attempt and holds an ambiguous supp
     assert.equal(await runRefundWorkerOnce(wallet), true);
     await age(failed);
     assert.equal(await claimRefundOrder(seller), null, "Missing mirror data cannot trigger a refund");
+    await isolated.query("UPDATE taskroute_orders SET supplier_checked_at=now()-interval '2 minutes' WHERE id=$1", [failed]);
     indexed = true;
     assert.equal(await runRefundWorkerOnce(wallet), true);
     assert.equal((await findOrder(failed))?.supplier_tx, failedSupplier);
@@ -130,6 +133,29 @@ test("refund persistence rejects a duplicate attempt and holds an ambiguous supp
     await age(failed);
     assert.equal((await claimRefundOrder(seller))?.id, failed);
     assert.equal(await beginRefundAttempt(failed, seller, buyer, "2000000", "0.0.1234-1796400000-000000008"), true);
+
+    const ambiguous = await paidOrder(5);
+    const transaction = "0.0.7162784-1796400000-000000009";
+    assert.equal(await beginSupplierAttempt(ambiguous, transaction, "1000000"), true);
+    assert.equal(await beginSupplierAttempt(ambiguous, "0.0.7162784-1796400000-000000010", "1000000"), false);
+    await holdSupplierAttempt(ambiguous, "Supplier settlement pending.");
+    await age(ambiguous);
+    await isolated.query("UPDATE taskroute_orders SET supplier_probe_count=11 WHERE id=$1", [ambiguous]);
+    assert.equal((await claimSupplierReconciliationForRefund(seller))?.supplier_tx, transaction);
+    assert.equal(await claimSupplierReconciliationForRefund(seller), null);
+    await isolated.query("UPDATE taskroute_orders SET supplier_checked_at=now()-interval '2 minutes' WHERE id=$1", [ambiguous]);
+    await flagExhaustedSupplierProbes(seller);
+    assert.match((await findOrder(ambiguous))?.failure ?? "", /manual review/i);
+    assert.equal(await claimRefundOrder(seller), null);
+    assert.deepEqual((await listSupplierReviews(seller, ambiguous)).map(row => row.supplier_tx), [transaction]);
+    assert.deepEqual(await listSupplierReviews(buyer, ambiguous), []);
+    let attempt = await isolated.query("SELECT status FROM taskroute_supplier_attempts WHERE order_id=$1", [ambiguous]);
+    assert.deepEqual(attempt.rows, [{ status: "operator_review" }]);
+    await recordReconciledSupplierDebit(ambiguous, seller, transaction);
+    attempt = await isolated.query("SELECT status FROM taskroute_supplier_attempts WHERE order_id=$1", [ambiguous]);
+    assert.deepEqual(attempt.rows, [{ status: "confirmed" }]);
+    assert.deepEqual(await listSupplierReviews(seller, ambiguous), []);
+
   } finally {
     if (originalDb === undefined) delete process.env.DATABASE_URL;
     else process.env.DATABASE_URL = originalDb;

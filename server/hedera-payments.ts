@@ -39,7 +39,7 @@ export function challenge(requirement: PaymentRequirements, resource: string): P
   return {
     x402Version: 2,
     error: "Payment required to place this order.",
-    resource: { url: resource, description: "TaskRoute market snapshot", mimeType: "application/json" },
+    resource: { url: resource, description: "TaskRoute paid order", mimeType: "application/json" },
     accepts: [requirement],
   };
 }
@@ -81,12 +81,24 @@ export function assertPayment(header: string, requirement: PaymentRequirements, 
 }
 
 export async function mirrorPayment(order: StoredOrder) {
-  if (!order.payment_tx || !order.buyer_account) return false;
+  if (order.payment_network !== network || !order.payment_tx || !order.buyer_account ||
+      supplierTransactionKey(order.payment_tx) !== order.payment_tx ||
+      !order.payment_tx.startsWith(order.fee_payer + "-")) return false;
   try {
     const response = await fetch("https://testnet.mirrornode.hedera.com/api/v1/transactions/" + order.payment_tx, {
       cache: "no-store", redirect: "error", signal: AbortSignal.timeout(3500),
     });
-    return response.ok && mirrorContainsSupplierTransfer(await response.json(), order.payment_tx, order.buyer_account, order.pay_to, order.amount);
+    if (!response.ok) return false;
+    const payload = await response.json() as { transactions?: Record<string, unknown>[] };
+    if (!Array.isArray(payload?.transactions)) return false;
+    const memo = Buffer.from("taskroute:" + order.id).toString("base64");
+    const indexed = payload.transactions.filter(row => row?.transaction_id === order.payment_tx &&
+      row.result === "SUCCESS" && row.scheduled === false && row.nonce === 0);
+    const [record] = indexed;
+    return indexed.length === 1 && record.memo_base64 === memo &&
+      Array.isArray(record.token_transfers) && record.token_transfers.length === 0 &&
+      Array.isArray(record.nft_transfers) && record.nft_transfers.length === 0 &&
+      mirrorContainsSupplierTransfer({ transactions: indexed }, order.payment_tx, order.buyer_account, order.pay_to, order.amount);
   } catch {
     return false;
   }

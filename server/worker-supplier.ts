@@ -22,7 +22,7 @@ export function pickMarketPair(task: string): MarketPair | null {
   return matches.length === 1 ? matches[0] : null;
 }
 
-function isMarketPair(pair: string): pair is MarketPair {
+export function isMarketPair(pair: string): pair is MarketPair {
   return marketPairs.some((value) => value === pair);
 }
 
@@ -33,6 +33,8 @@ export function decodeX402Header(header: string): unknown {
 
 export type SupplierQuote = {
   pair: MarketPair;
+  provider: "oracle7" | "vouch";
+  costTinybars: string;
   endpoint: string;
   amount: string;
   asset: string;
@@ -77,6 +79,8 @@ export async function getSupplierQuote(pair: string, maximumAmount = supplierPri
 
   return {
     pair,
+    provider: "oracle7",
+    costTinybars: requirement.amount,
     endpoint,
     amount: requirement.amount,
     asset: requirement.asset,
@@ -88,7 +92,7 @@ export async function getSupplierQuote(pair: string, maximumAmount = supplierPri
   };
 }
 
-export function marketResult(pair: MarketPair, input: unknown): string {
+export function marketResult(pair: MarketPair, input: unknown, name = supplierName): string {
   if (typeof input !== "object" || input === null) throw new Error("Supplier returned no market snapshot");
   const data = input as Record<string, unknown>;
   const price = data.price;
@@ -107,10 +111,17 @@ export function marketResult(pair: MarketPair, input: unknown): string {
     lines.push("Reported annualised volatility: " + data.volatility1hAnnualised);
   }
   const source = typeof data.source === "string" ? data.source.replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 120) : "";
-  lines.push("Supplier: " + supplierName + (source ? " (" + source + ")" : ""));
+  lines.push("Supplier: " + name + (source ? " (" + source + ")" : ""));
+  const observedAt = snapshotTimestamp(data.observedAt);
+  if (observedAt) lines.push("Observed: " + observedAt);
   lines.push("Retrieved: " + new Date().toISOString());
   lines.push("Paid on Hedera testnet. Supplier data is informational.");
   return lines.join("\n");
+}
+
+export function snapshotTimestamp(value: unknown) {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value) &&
+    Number.isFinite(Date.parse(value)) && Date.parse(value) <= Date.now() ? value : undefined;
 }
 
 export function supplierTransactionKey(transaction: string): string | null {

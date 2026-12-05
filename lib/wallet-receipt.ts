@@ -49,6 +49,14 @@ export function restoreCheckout(storage: Pick<Storage, "getItem">) {
         Boolean(header) !== native || !path.startsWith("/api/checkout/")) return null;
     const id = path.slice("/api/checkout/".length, native ? undefined : -"/evm".length);
     if (!orderIdPattern.test(id) || (!native && !path.endsWith("/evm"))) return null;
+    if (!native) {
+      try {
+        const payload: unknown = JSON.parse(body);
+        if (!payload || typeof payload !== "object") return null;
+      } catch {
+        return null;
+      }
+    }
     return { path, body, header };
   }
 

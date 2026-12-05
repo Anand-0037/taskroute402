@@ -5,8 +5,14 @@ export function parseMarketReceipt(text: string) {
   const price = field("Reported price: ");
   if (!pair || !price || !/^\$\d[\d,]*(?:\.\d+)?$/.test(price)) return null;
   const retrieved = field("Retrieved: ");
+  const observed = field("Observed: ");
+  const aggregated = field("Aggregated: ");
+  const threshold = field("Threshold check: ");
   return {
     pair: pair + "/USD",
+    ...(observed && { observed }),
+    ...(aggregated && { aggregated }),
+    ...(threshold && { threshold }),
     price,
     source: field("Supplier: ") || undefined,
     retrieved: retrieved && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(retrieved) &&
