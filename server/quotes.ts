@@ -30,6 +30,7 @@ export async function quoteRequest(input: unknown) {
     return response({ kind: "unavailable", message: "TaskRoute currently supports current USD snapshots for one supported asset. Historical prices, other quote currencies, and other source requirements are unavailable." });
   }
 
+  let stage = "supplier";
   try {
     const supplier = await getSupplierQuote(pair);
     const cost = BigInt(supplier.amount);
@@ -43,10 +44,13 @@ export async function quoteRequest(input: unknown) {
       return response({ ...base, message: "Live supplier price verified. This environment has no configured Hedera testnet seller yet." });
     }
 
+    stage = "facilitator";
+    const feePayer = await getFeePayer();
+    stage = "storage";
     const now = Date.now();
     const order = await issueQuote({
       task: task.trim(), pair, amount: price.toString(), supplierBudget: cost.toString(),
-      payTo: process.env.HEDERA_SELLER_ACCOUNT_ID!, feePayer: await getFeePayer(),
+      payTo: process.env.HEDERA_SELLER_ACCOUNT_ID!, feePayer,
       deadlineAt: new Date(now + timeLimits[deadline]), expiresAt: new Date(Math.min(now + 100_000, supplier.deadlineMs)),
     });
     return response({ ...base, message: "Fixed testnet quote. The worker checks the supplier again before purchase.",
@@ -55,6 +59,7 @@ export async function quoteRequest(input: unknown) {
         checkoutPath: checkoutPath(order.id) },
     });
   } catch {
+    console.warn("Testnet quote unavailable.", { stage });
     return response({ kind: "unavailable", message: "A live testnet quote could not be prepared. Try again shortly." }, 503);
   }
 }

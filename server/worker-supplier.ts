@@ -1,3 +1,4 @@
+import { readQuoteMetadata } from "./upstream-quote";
 import { marketAssets, marketPairs, paymentNetwork } from "../lib/capabilities";
 import type { PaymentRequired, PaymentRequirements } from "@x402/core/types";
 
@@ -48,13 +49,7 @@ export async function getSupplierQuote(pair: string, maximumAmount = supplierPri
   }
 
   const endpoint = supplierOrigin + "/quote/" + pair;
-  const probe = () => fetch(endpoint, {
-    headers: { Accept: "application/json" },
-    redirect: "error",
-    cache: "no-store",
-    signal: AbortSignal.timeout(5000),
-  });
-  const response = await probe().catch(() => probe());
+  const response = await readQuoteMetadata(endpoint);
   const header = response.headers.get("payment-required");
   await response.body?.cancel();
   if (response.status !== 402 || !header) throw new Error("Supplier did not return an x402 quote");

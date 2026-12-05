@@ -1,3 +1,4 @@
+import { readQuoteMetadata } from "./upstream-quote";
 import { paymentNetwork } from "../lib/capabilities";
 import { createHash } from "node:crypto";
 import { HTTPFacilitatorClient } from "@x402/core/server";
@@ -14,9 +15,7 @@ let supported: { payer: string; cacheUntil: number } | undefined;
 
 export async function getFeePayer() {
   if (supported && supported.cacheUntil > Date.now()) return supported.payer;
-  const response = await fetch("https://api.testnet.blocky402.com/supported", {
-    signal: AbortSignal.timeout(8000), cache: "no-store", redirect: "error",
-  });
+  const response = await readQuoteMetadata("https://api.testnet.blocky402.com/supported");
   if (!response.ok) throw Error("The Hedera testnet facilitator is unavailable.");
   const data = await response.json();
   const kind = data.kinds?.find((item: { scheme: string; network: string; x402Version: number }) =>

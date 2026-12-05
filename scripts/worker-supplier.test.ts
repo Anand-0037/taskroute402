@@ -99,3 +99,20 @@ test("the approved supplier quote produces a native Hedera payment payload witho
   assert.equal(transaction.transactionId?.accountId?.toString(), sample.extra.feePayer);
   assert.ok(supplierTransactionKey(transaction.transactionId?.toString() ?? ""));
 });
+
+test("retries an unsigned quote after a transient upstream status and stops on rejected terms", async (context) => {
+  const header = Buffer.from(JSON.stringify({ x402Version: 2, resource, accepts: [sample] })).toString("base64");
+  let attempts = 0;
+  context.mock.method(globalThis, "fetch", async (_url: string, init?: RequestInit) => {
+    assert.equal(init?.method, undefined);
+    assert.equal(new Headers(init?.headers).has("payment-signature"), false);
+    attempts++;
+    if (attempts === 1) return new Response("Temporarily unavailable", { status: 503 });
+    if (attempts === 2) return new Response(null, { status: 402, headers: { "payment-required": header } });
+    return new Response(null, { status: 429 });
+  });
+  assert.equal((await getSupplierQuote("ETH-USD")).amount, "1000000");
+  assert.equal(attempts, 2);
+  await assert.rejects(getSupplierQuote("ETH-USD"), /did not return an x402 quote/);
+  assert.equal(attempts, 3);
+});
