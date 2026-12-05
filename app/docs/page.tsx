@@ -1,3 +1,4 @@
+import { evmIntentMessage } from "@/lib/evm-checkout";
 import Link from "next/link";
 import { apiExamples } from "@/lib/api-examples";
 import { marketAssetNames, marketSnapshot } from "@/lib/capabilities";
@@ -47,8 +48,14 @@ export default function DocsPage() {
         Use the <a href="https://portal.hedera.com/faucet">Hedera faucet</a> to get test HBAR for the account you connected.
         HashPack and Kabila need a testnet account selected before you pair.</p>
       <h2>Download the testnet catalog</h2>
-      <p>Ask TaskRoute to list Hedera testnet x402 endpoints as CSV. The result includes HTTPS listings from Blocky402 and their advertised payment terms.
+      <p>Ask TaskRoute to list Hedera testnet x402 endpoints as CSV. Search queries can use either Hedera network. Results show all connected sources that responded, advertised terms, and separately labeled unsigned supplier quotes.
         The export does not need a wallet, budget, or payment.</p>
+
+      {process.env.TASKROUTE_RHIZO_TESTNET === "true" && <>
+        <h2>Order a Rhizo chat answer</h2>
+        <p>Enter a task beginning with <code>Ask Rhizo:</code>. The quote checks a public sample, and TaskRoute
+          shares the actual prompt with Rhizo after buyer settlement. Keep confidential details out of the prompt.</p>
+      </>}
 
       <h2 id="agent-client">Run the agent client</h2>
       <p>From a TaskRoute checkout with dependencies installed, run this command against your TaskRoute origin. It starts at <a href="/llms.txt">/llms.txt</a>, reads the capability API and requests a quote. The default command does not sign or pay.</p>
@@ -79,9 +86,12 @@ export default function DocsPage() {
       <p>Pass <code>network: &quot;hedera:mainnet&quot;</code> to <code>POST /api/quote</code> for a free directory export or network exchange rate. Requests without a network default to testnet. Market snapshot checkout uses test HBAR.</p>
 
       <h3 id="quote">POST /api/quote</h3>
-      <p>Send JSON with an 8–1,500 character <code>task</code>, a positive decimal <code>maxPrice</code> string in HBAR with up to eight decimal places, and <code>deadline</code> set to <code>asap</code>, <code>hour</code>, <code>today</code>, or <code>tomorrow</code>. Those deadline options give the worker 15 minutes or 1, 8, or 24 hours from the quote. Requesting a quote does not charge the wallet.</p>
+      <p>Send JSON with an 8–1,500 character <code>task</code>, a positive decimal <code>maxPrice</code> string in HBAR with up to eight decimal places, and <code>deadline</code> set to <code>hour</code>, <code>today</code>, or <code>tomorrow</code>. Those deadline options give the worker 1, 8, or 24 hours from the quote. Requesting a quote does not charge the wallet.</p>
       <p>A purchasable <code>matched</code> response includes <code>quote.id</code>, <code>amount</code>, <code>currency</code>, <code>network</code>, <code>expiresAt</code>, <code>deliveryDeadline</code>, and <code>checkoutPath</code>. Set <code>QUOTE_ID</code> to <code>quote.id</code> and <code>HEDERA_ACCOUNT_ID</code> to your numeric testnet account. A matched response without <code>quote</code> means checkout is unavailable. HTTP 200 may also contain <code>budget</code> or <code>unavailable</code>. Check <code>kind</code> before continuing. HTTP 400 indicates invalid input, and 503 means a live quote could not be prepared.</p>
 
+      <p>For a one-time decision, ask whether a supported asset is above or below a USD threshold. The quote lists
+        the work and the evaluated supplier routes. The receipt gives the answer from the purchased snapshot.
+        If the fulfillment worker is unavailable, a quote preview never includes a checkout link.</p>
       <EndpointExample example={apiExamples.quote} />
 
       <h3 id="native-checkout">POST /api/checkout/{"{id}"} · native x402</h3>
@@ -95,9 +105,10 @@ export default function DocsPage() {
       <EndpointExample example={apiExamples.native} />
 
       <h3 id="metamask">POST /api/checkout/{"{id}"}/evm · MetaMask</h3>
-      <p>The browser sends <code>{"{\"prepare\":true}"}</code> to get the recipient <code>to</code> and hex <code>value</code> in wei. Use Hedera testnet chain ID 296 (<code>0x128</code>). This is an EVM transaction flow with its own proof.</p>
-      <p>Generate a private random 32-byte secret, encoded as 64 lowercase hex characters. The transaction data is <code>0x7461736b726f757465</code> followed by the quote UUID without hyphens, then the lowercase SHA-256 hex digest of the UTF-8 secret string. Pay the quoted recipient and value, then POST JSON with <code>hash</code> and the original <code>secret</code>. Keep the secret private. HTTP 200 returns the order ID, status and access token.</p>
-      <p>HTTP 425 means the Mirror Node has yet to index the transfer. Retry with the same hash and secret. A 400 means malformed proof, 404 an unknown quote, 409 a conflict, 410 an expired or unavailable quote during preparation, 422 an invalid transfer, and 503 a temporary verification or configuration problem.</p>
+      <p>The browser first asks MetaMask to sign a preparation message. This signature moves no funds. It binds the wallet address, quote ID, price in tinybars, and recovery commitment. The prepare request contains <code>prepare: true</code>, <code>from</code>, <code>proof</code>, and the <code>personal_sign</code> signature. The response returns the recipient, hex value in wei, and the hold expiry. A hold lasts up to two minutes. Use Hedera testnet chain ID 296 (<code>0x128</code>).</p>
+      <pre><code>{evmIntentMessage("00000000-0000-4000-8000-000000000001", "a".repeat(64), "2000000")}</code></pre>
+      <p>The browser saves a private random 32-byte secret, encoded as 64 lowercase hex characters. Its commitment is the lowercase SHA-256 hex digest of the UTF-8 secret string. Transaction data is <code>0x7461736b726f757465</code>, the quote UUID without hyphens, then the commitment. After paying, submit the original <code>hash</code> and <code>secret</code> to confirm the order. Keep the secret private.</p>
+      <p>HTTP 425 means Mirror Node is still indexing. Resume with the original hash and secret. If the browser lost the hash, copy it from MetaMask activity into the recovery field. Late verified payments enter refund review. A 409 with <code>kind: unmatched</code> means an additional transfer was verified and saved for operator review. Save its transaction reference. Do not pay again while the first transfer is unresolved.</p>
 
       <EndpointExample example={apiExamples.metamask} />
 

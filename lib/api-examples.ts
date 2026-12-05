@@ -11,8 +11,17 @@ export const quoteInput = {
 } as const;
 
 export const nativeInput = { accountId: "0.0.1234" };
-export const evmPrepareInput = { prepare: true } as const;
-export const evmPreparation = { to: "0x" + "0".repeat(39) + "1", value: "0x470de4df820000" };
+export const evmPrepareInput = {
+  prepare: true,
+  from: "0x" + "0".repeat(39) + "2",
+  proof: "a".repeat(64),
+  signature: "<result of MetaMask personal_sign>",
+} as const;
+export const evmPreparation = {
+  to: "0x" + "0".repeat(39) + "1",
+  value: "0x470de4df820000",
+  expiresAt: "2026-12-05T12:01:40.000Z",
+};
 export const exampleOrderAccess = { orderId: quoteId, status: "settling", accessToken: "<private token>" };
 export const exampleQuote = {
   kind: "matched",

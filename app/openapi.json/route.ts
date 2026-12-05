@@ -29,6 +29,17 @@ const quote = object({
   id: { ...string, format: "uuid" }, amount: decimal, currency, network, expiresAt: timestamp,
   deliveryDeadline: timestamp, checkoutPath: string,
 });
+const discoverySources = { type: "array", items: object({
+  name: string, url: string, evidence: { ...string, enum: ["directory", "operator-manifest", "live-challenge"] },
+  status: { ...string, enum: ["ok", "partial", "unavailable"] }, offers: { type: "integer", minimum: 0 },
+}) };
+const discoveryListings = { type: "array", items: object({
+  endpoint: string, method: string, network: string, asset: string, amountAtomic: string, description: string,
+  scheme: string, payTo: string, operator: string, mimeType: string, reportedAt: timestamp,
+  priceEvidence: { ...string, enum: ["directory", "operator-manifest", "live-challenge"] },
+  sources: { type: "array", items: object({ name: string, url: string, evidence: string }) },
+}, ["endpoint", "method", "network", "asset", "amountAtomic", "description", "priceEvidence", "sources"]) };
+const coverage = { sources: discoverySources, partial: { type: "boolean" }, observedAt: timestamp };
 const quoteProblem = (kind: "budget" | "unavailable" | "invalid") =>
   object({ kind: { ...string, const: kind }, message: string });
 const orderAccess = object({ orderId: { ...string, format: "uuid" }, status, accessToken: string });
@@ -42,7 +53,7 @@ const spec = {
   info: {
     title: "TaskRoute 402 API",
     version: "1.0.0",
-    description: "Quote, purchase and retrieve market price snapshots on Hedera testnet. All payments use test HBAR.",
+    description: "Quote, purchase and retrieve market price snapshots and one-time USD threshold checks on Hedera testnet. All payments use test HBAR.",
   },
   servers: [{ url: publicOrigin ?? "/" }],
   externalDocs: { url: (publicOrigin ?? "") + "/docs", description: "TaskRoute integration guide" },
@@ -63,6 +74,38 @@ const spec = {
               },
             },
           },
+        },
+      },
+    },
+    "/api/readiness": {
+      get: {
+        operationId: "getReadiness",
+        summary: "Check configuration, worker presence, seller reserve and catalog freshness",
+        responses: { "200": reply("This check does not reserve funds or prepare a quote.", object({
+          version: { type: ["string", "null"] },
+          databaseReady: { type: "boolean" },
+          catalogFresh: object({ testnet: { type: "boolean" }, mainnet: { type: "boolean" } }),
+          workerReady: object({ testnet: { type: "boolean" }, mainnet: { type: "boolean", const: false } }),
+          checkoutAvailable: object({ testnet: { type: "boolean" }, mainnet: { type: "boolean", const: false } }),
+          testnetCheckoutBlocker: { enum: ["configuration", "worker", "reserve", "reserve_unverified", null] },
+        })) },
+      },
+    },
+    "/api/catalog": {
+      get: {
+        operationId: "searchCatalog",
+        summary: "Search advertised x402 endpoints on the selected Hedera network",
+        parameters: [
+          { in: "query", name: "network", schema: { ...string, enum: capabilityNetworks, default: paymentNetwork } },
+          { in: "query", name: "q", schema: { ...string, maxLength: 120 } },
+        ],
+        responses: {
+          "200": reply("Free search across connected x402 sources. Price evidence describes the strongest observed claim.", object({
+            network: string, query: string, ...coverage, paymentRequired: { type: "boolean", const: false },
+            listings: discoveryListings,
+          })),
+          "400": reply("Invalid filters", object({ message: string })),
+          "503": reply("Catalog unavailable", object({ message: string })),
         },
       },
     },
@@ -88,10 +131,20 @@ const spec = {
           "200": reply("Check kind. A matched response is purchasable only when it includes quote.", { oneOf: [
             object({
               kind: { ...string, const: "matched" }, message: string, capability: string,
-              format: string, supplierMinimum: decimal, network, quote,
+              format: string, supplierMinimum: decimal, network, quote, inputSharing: string,
+              work: object({ deliverable: string, steps: { type: "array", items: string } }),
+              procurement: object({
+                strategy: string, selected: { type: ["string", "null"] },
+                candidates: { type: "array", items: object({ provider: string, status: string,
+                  costTinybars: tinybars, amount: tinybars, asset: string }, ["provider", "status"]) },
+              }),
+              estimate: object({ operatingCost: decimal, operatingCostConfigured: { type: "boolean" }, refundLoss: decimal, contribution: decimal }),
             }, ["kind", "message", "capability", "format", "supplierMinimum", "network"]),
             object({ kind: { ...string, const: "catalog" }, message: string, csv: string,
-              offers: { type: "integer", minimum: 0 }, network: { ...string, enum: capabilityNetworks } }),
+              offers: { type: "integer", minimum: 0 }, network: { ...string, enum: capabilityNetworks }, ...coverage }),
+            object({ kind: { ...string, const: "catalog-search" }, message: string, query: string,
+              offers: { type: "integer", minimum: 0 }, network: { ...string, enum: capabilityNetworks },
+              listings: discoveryListings, ...coverage }),
             object({ kind: { ...string, const: "exchange-rate" }, message: string,
               network: { ...string, enum: capabilityNetworks }, usdPerHbar: decimal, expiresAt: { ...string, format: "date-time" },
               source: { ...string, format: "uri" } }),
@@ -140,7 +193,12 @@ const spec = {
         summary: "Prepare or confirm a Hedera testnet EVM payment",
         description: "Use chain ID 296. See the guide for transaction data and how to resume with the same hash and secret.",
         requestBody: body({ oneOf: [
-          object({ prepare: { type: "boolean", const: true } }),
+          object({
+            prepare: { type: "boolean", const: true },
+            from: { ...string, pattern: "^0x[0-9a-fA-F]{40}$" },
+            proof: { ...string, pattern: "^[a-f0-9]{64}$", description: "Lowercase SHA-256 hex digest of the UTF-8 secret." },
+            signature: { ...string, pattern: "^0x[0-9a-fA-F]{130}$", description: "Wallet signature of the TaskRoute preparation message." },
+          }),
           object({
             hash: { ...string, pattern: "^0x[0-9a-fA-F]{64}$" },
             secret: { ...string, pattern: "^[a-f0-9]{64}$", description: "Private random secret. Never disclose it publicly." },
@@ -150,12 +208,12 @@ const spec = {
           "200": reply("Preparation terms or order access", { oneOf: [
             object({ to: { ...string, pattern: "^0x[0-9a-fA-F]{40}$" }, value: {
               ...string, pattern: "^0x[0-9a-f]+$", description: "Transaction value in wei, encoded as hex.",
-            } }),
+            }, expiresAt: { ...string, format: "date-time", description: "Expiry of the preparation lease." } }),
             { ...orderAccess, properties: { ...orderAccess.properties, accessToken: { type: ["string", "null"] } } },
           ] }, evmPreparation),
           "400": reply("Malformed proof"),
           "404": reply("Quote not found"),
-          "409": reply("Conflicting payment"),
+          "409": reply("Reservation unavailable, conflicting payment, or an additional payment recorded for review"),
           "410": reply("Quote is no longer payable during preparation"),
           "422": reply("On-chain transfer did not match the expected payment"),
           "425": reply("Mirror Node is indexing. Retry with the same hash and secret."),

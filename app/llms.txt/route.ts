@@ -14,6 +14,7 @@ export function GET() {
       `- [${label}](${url(page)}): ${description} Example task: ${exampleTask}.`),
     `- [Endpoint guide](${url("/docs")}): Copyable requests, example responses and errors, plus recovery steps.`,
     `- [OpenAPI](${url("/openapi.json")}): Request and response schemas for all commerce routes.`,
+    `- [Search the Hedera x402 catalog](${url("/api/catalog")}): Free listings from public catalogs, operator manifests, and unsigned supplier challenges. Set network to hedera:testnet or hedera:mainnet and use q for optional keywords.`,
     `- [Capabilities API](${url("/api/capabilities")}): Approved capabilities and the active quote endpoint.`,
     "",
     `- [Runnable agent client](${url("/docs#agent-client")}): Discover, quote, pay with an explicit cap, or reopen an existing order.`,
