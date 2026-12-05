@@ -86,12 +86,12 @@ export function WalletButton({ checkoutReady }: { checkoutReady: boolean }) {
         <span className="chain"><span aria-hidden="true">H</span> Hedera testnet</span>
         <h2 id="wallet-title">{accountId ? "Connected wallet" : "Connect wallet"}</h2>
         <p>{checkoutReady ? "Use a wallet with test HBAR. TaskRoute orders use HBAR, even when we pay a supplier in another asset."
-          : "This deployment is quote preview only. You can check a price or download the catalog without a wallet."}</p>
+          : "You can connect a wallet now. Payments are temporarily unavailable while checkout is offline."}</p>
         {accountId && <p>{accountId}</p>}
         {message && <div className="wallet-status" role="status">{message}</div>}
         {pairing && <PairingActions key={pairing.uri} pairing={pairing} />}
         {accountId && <button className="outline-button wallet-action" type="button" onClick={disconnectWallet}>Disconnect wallet</button>}
-        {checkoutReady && !accountId && !connecting && !pairing && <div className="wallet-options">
+        {!accountId && !connecting && !pairing && <div className="wallet-options">
           <button className="outline-button wallet-action" type="button" disabled={switching} onClick={connectMetaMask}>MetaMask</button>
           <button className="text-link" type="button" disabled={switching} onClick={setupMetaMask}>Add or switch to Hedera Testnet</button>
           {walletConnectAvailable && <button className="outline-button wallet-action" type="button" disabled={switching}
