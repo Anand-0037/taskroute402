@@ -42,8 +42,14 @@ export default function DocsPage() {
         <li>Open the order for the result and HashScan links. Save the order receipt privately. Anyone with its access token can read the order.</li>
       </ol>
 
+      <h2 id="agent-client">Run the agent client</h2>
+      <p>From a TaskRoute checkout with dependencies installed, run this command against your TaskRoute origin. It starts at <a href="/llms.txt">/llms.txt</a>, reads the capability API and requests a quote. The default command does not sign or pay.</p>
+      <pre><code>{'npm run agent:buy -- --url http://127.0.0.1:3000 --max-hbar 0.05 "' + marketSnapshot.exampleTask + '"'}</code></pre>
+      <p>Add <code>--challenge</code> with <code>HEDERA_BUYER_ACCOUNT_ID</code> configured to verify the unsigned x402 challenge. To pay, use a funded testnet-only buyer and set <code>HEDERA_BUYER_PRIVATE_KEY</code>, <code>HEDERA_SELLER_ACCOUNT_ID</code>, and <code>HEDERA_X402_FEE_PAYER_ACCOUNT_ID</code> in a private local environment file at <code>.local/agent-buyer.env</code>. Verify the seller and fee payer separately before pinning them.</p>
+      <pre><code>{'npm run agent:buy -- --url http://127.0.0.1:3000 --max-hbar 0.05 --pay --payment-file .local/eth-pilot.json "' + marketSnapshot.exampleTask + '"'}</code></pre>
+      <p>The client saves the signed payment before submission. After an interrupted response, rerun the same command with the same file to send the original signature. For a new order, choose a new payment file. Keep payment and receipt files private. Once you have an order receipt, use <code>--receipt .local/order-&lt;ID&gt;.json</code> with the original <code>--url</code> to check delivery without paying.</p>
 
-      <h2>Order from an agent</h2>
+      <h2>Order from an agent over HTTP</h2>
       <p>Discover the capability, request a quote, and follow its checkout path. Use the same original signed payment if the response is interrupted. Once checkout returns an access token, poll the order with that token.</p>
       <p>Set <code>TASKROUTE_URL</code> to your TaskRoute origin without a trailing slash. Use IDs and terms from live responses. The response values below are illustrative. Payment submission requires a signed transaction or the reference to a transfer you already sent.</p>
       <pre><code>{'export TASKROUTE_URL="http://localhost:3000"'}</code></pre>

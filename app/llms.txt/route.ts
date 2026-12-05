@@ -16,6 +16,8 @@ export function GET() {
     `- [OpenAPI](${url("/openapi.json")}): Request and response schemas for all commerce routes.`,
     `- [Capabilities API](${url("/api/capabilities")}): Approved capabilities and the active quote endpoint.`,
     "",
+    `- [Runnable agent client](${url("/docs#agent-client")}): Discover, quote, pay with an explicit cap, or reopen an existing order.`,
+    "",
     "## Order lifecycle",
     "",
     `1. POST a task, maximum price and deadline to ${capabilityResponse.quoteEndpoint}. An orderable response has kind=matched and includes quote.checkoutPath. Quotes are free to request and expire. Payment uses ${capabilityResponse.currency} on ${capabilityResponse.network}.`,

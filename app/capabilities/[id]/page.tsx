@@ -41,8 +41,9 @@ export default async function CapabilityPage({ params }: RouteProps) {
       <h2>What if delivery fails?</h2>
       <p>Check the original order for review or refund status. Use its saved receipt to reopen it. The order displays a refund transaction once Hedera confirms it.</p>
 
-
-      <p><Link href="/docs">Read the wallet and HTTP integration guide</Link></p>
+      <h2>Call from an agent</h2>
+      <pre><code>{'npm run agent:buy -- --capability ' + capability.id + ' --max-hbar 0.05 "' + capability.exampleTask + '"'}</code></pre>
+      <p><Link href="/docs#agent-client">Configure the agent client or read the full integration guide</Link></p>
     </main>
   );
 }
