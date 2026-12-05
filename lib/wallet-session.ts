@@ -22,6 +22,7 @@ const initial = {
 let snapshot = initial;
 let clientPromise: Promise<SignClient> | undefined;
 let activeTopic: string | null = null;
+let pairingAttempt = 0;
 let stopMetaMask: (() => void) | undefined;
 const listeners = new Set<() => void>();
 
@@ -135,9 +136,11 @@ export async function connectWalletConnect() {
     return;
   }
 
+  const attempt = ++pairingAttempt;
   update({ connecting: true, message: "Preparing WalletConnect…" });
   try {
     const client = await loadClient();
+    if (attempt !== pairingAttempt) return;
     for (const session of client.session.getAll()) {
       if (session.expiry > Date.now() / 1000 && activate(session.topic, session.namespaces.hedera)) return;
     }
@@ -147,22 +150,33 @@ export async function connectWalletConnect() {
         hedera: { chains: [testnet], methods: [signMethod], events: [] },
       },
     });
-    if (uri) {
+    if (uri && attempt === pairingAttempt) {
       const { default: QRCode } = await import("qrcode");
       const qr = await QRCode.toDataURL(uri, { width: 240, margin: 2 });
-      update({ pairing: { uri, qr }, message: "Scan this code with your wallet, or copy the pairing link." });
+      if (attempt === pairingAttempt) update({ pairing: { uri, qr }, message: "" });
     }
-    if (!uri) update({ message: "Approve the connection in your wallet." });
+    if (!uri && attempt === pairingAttempt) update({ message: "Approve the connection in your wallet." });
     const session = await approval();
+    if (attempt !== pairingAttempt) {
+      if (session.topic !== activeTopic) {
+        await client.disconnect({ topic: session.topic, reason: { code: 6000, message: "Pairing cancelled" } }).catch(() => {});
+      }
+      return;
+    }
     if (!activate(session.topic, session.namespaces.hedera)) {
       await client.disconnect({ topic: session.topic, reason: { code: 6000, message: "Testnet signing required" } }).catch(() => {});
       update({ message: "The wallet did not authorize Hedera testnet transaction signing. Select a compatible testnet account and try again." });
     }
   } catch {
-    update({ message: "WalletConnect did not finish pairing. Try again with your wallet open." });
+    if (attempt === pairingAttempt) update({ message: "WalletConnect did not finish pairing. Try again with your wallet open." });
   } finally {
-    update({ connecting: false, pairing: null });
+    if (attempt === pairingAttempt) update({ connecting: false, pairing: null });
   }
+}
+
+export function backToWallets() {
+  pairingAttempt++;
+  update({ connecting: false, pairing: null, message: "" });
 }
 
 export function closeWallet() {

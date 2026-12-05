@@ -9,7 +9,7 @@ export default function DocsPage() {
       <h2>Pay and retrieve your result</h2>
       <ol>
         <li>Describe the task, deadline, and maximum price. Review the fixed quote and when it expires.</li>
-        <li>Choose HashPack or Kabila through WalletConnect, or use the MetaMask browser extension. All payments use test HBAR. MetaMask shows its network fees separately.</li>
+        <li>Choose HashPack or Kabila through WalletConnect, or use the MetaMask browser extension. On desktop, scan the pairing QR or paste the pairing code into WalletConnect in your Hedera wallet. On mobile, choose the installed wallet by name. All payments use test HBAR. MetaMask shows its network fees separately.</li>
         <li>Open the order to see the result and HashScan links. Download the private order receipt to reopen it later. Keep the file private because it grants access to your order.</li>
       </ol>
       <h2>If payment is still being checked</h2>

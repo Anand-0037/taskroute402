@@ -268,7 +268,10 @@ textarea::placeholder, .price-field input::placeholder { color: #725e83; opacity
 .wallet-action { width: 100%; }
 .wallet-picker-links { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 4px; }
 .wallet-picker-links a { display: inline-flex; gap: 6px; margin-right: 10px; padding: 5px 0; font-size: 13px; color: var(--purple); font-weight: 800; text-decoration: underline; text-underline-offset: 3px; }
-.wallet-deep-link { margin-inline-start: 8px; }
+.wallet-pairing-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.wallet-pairing-actions .outline-button { flex: 1 0 auto; justify-content: center; }
+.wallet-pairing-code { width: 100%; padding: 8px; border: 1px solid var(--line); border-radius: 8px; font-family: monospace; }
+.wallet-back { border: 0; background: none; padding: 6px 0; cursor: pointer; }
 
 .quote-terms { display: grid; gap: .45rem; margin: .75rem 0; }
 .quote-terms div { display: flex; flex-wrap: wrap; gap: .25rem .75rem; justify-content: space-between; }
