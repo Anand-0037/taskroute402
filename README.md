@@ -1,6 +1,30 @@
 # TaskRoute 402
 
-TaskRoute 402 will let people and AI agents order work through one x402 endpoint. Buyers describe the task, set a budget and deadline, and receive a fixed quote. The seller agent pays suppliers on Hedera and delivers the finished result.
+TaskRoute lets people and agents request a USD crypto market snapshot, approve a fixed price on Hedera testnet, and receive the result after the seller agent buys the upstream snapshot. The current release uses Oracle7 for HBAR, BTC, ETH, SOL, and USDC.
+
+## Run locally
+
+Use Node.js 22 (see `.nvmrc`) in Linux or WSL. Install with `npm ci` and copy `.env.example` to `.env.local`. Run `npm run db` unless you already have PostgreSQL configured. Run `npm run dev` for the web app.
+
+- **Web service:** set `DATABASE_URL`, `HEDERA_SELLER_ACCOUNT_ID`, and `ORDER_ACCESS_SECRET` (at least 32 characters). Set `NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID` for WalletConnect. Native x402 agents and the MetaMask browser path can use the API independently of WalletConnect.
+- **Fulfillment worker:** run `npm run worker` in a separate process with the same database and seller account. Set the seller's testnet private key in the worker environment, or in the ignored `.local/testnet-seller.env` for local development. Keep the key out of the web service.
+- **Agent buyer:** open `/docs#agent-client` for quote-only, explicit-payment, and receipt commands. `/llms.txt` links to public discovery, and `/openapi.json` describes the HTTP contract.
+
+## Architecture
+
+The Next.js app serves the buyer interface, quote API, checkout, and protected order results. PostgreSQL holds quotes, confirmed settlements, supplier attempts, results, and refunds. A separate Node.js worker claims confirmed orders, purchases the approved supplier input, and records the result or reconciles a failure. The browser and agent use the same order records.
+
+### Hosted setup
+
+| Service | Runtime | Required configuration |
+| --- | --- | --- |
+| Vercel web app | Next.js on Node.js 22 | Set `DATABASE_URL`, `HEDERA_SELLER_ACCOUNT_ID`, `ORDER_ACCESS_SECRET`, `TASKROUTE_ORIGIN`, and `TASKROUTE_PUBLIC_URL`. Set `NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID` before building if the browser needs WalletConnect. |
+| Render background worker | Node.js 22, build with `npm ci --include=dev`, start with `npm run worker` | Set `DATABASE_URL`, `HEDERA_SELLER_ACCOUNT_ID`, `HEDERA_NETWORK=hedera:testnet`, and `HEDERA_SELLER_PRIVATE_KEY`. Put the seller signer in the worker environment only. |
+| Durable PostgreSQL | One database for both processes | Use connection URLs reachable from the respective hosts, with the database provider's TLS settings. Both connection roles need to be able to initialize the order schema. The worker uses PostgreSQL as its queue. |
+
+Set `TASKROUTE_ORIGIN` and `TASKROUTE_PUBLIC_URL` to the same public HTTPS origin. The former sets the resource URL signed by x402 clients. Enable `TASKROUTE_ALLOW_INDEXING=true` on the public release when its canonical hostname is ready.
+
+Before recording, use a signed-out browser to open the public app and docs. Request a quote and check that the unsigned x402 challenge names the public HTTPS origin. Then verify an authorized purchase through delivery and reconcile its buyer and supplier transfers in the demo ledger.
 
 ## Economics and evidence
 
