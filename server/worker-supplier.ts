@@ -6,7 +6,7 @@ export const supplierNetwork = paymentNetwork;
 export const supplierPriceCap = "1000000";
 export const supplierName = "Oracle7";
 const supplierOrigin = "https://oracle7-production.up.railway.app";
-const supplierPayTo = "0.0.11716440";
+export const supplierPayTo = "0.0.11716440";
 const approvedFeePayer = "0.0.7162784";
 
 export type MarketPair = (typeof marketPairs)[number];

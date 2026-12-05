@@ -10,6 +10,7 @@
     "lint": "eslint .",
     "db": "node --import tsx scripts/db-local.ts",
     "worker": "node --env-file-if-exists=.env.local --env-file-if-exists=.local/testnet-web.env --env-file-if-exists=.local/testnet-seller.env --import tsx scripts/worker.ts",
+    "demo:ledger": "node --env-file-if-exists=.env.local --env-file-if-exists=.local/testnet-web.env --import tsx scripts/export-demo-ledger.ts",
     "agent:buy": "node --env-file-if-exists=.local/agent-buyer.env --import tsx scripts/agent-buy.ts",
     "testnet:pay": "node --env-file-if-exists=.env.local --env-file-if-exists=.local/testnet-buyer.env --import tsx scripts/testnet-pay.ts",
     "testnet:keys": "node --import tsx scripts/testnet-keys.ts"
