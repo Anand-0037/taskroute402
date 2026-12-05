@@ -57,6 +57,9 @@ const schema = `
   ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS payment_fingerprint text;
   ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS refund_fee bigint NOT NULL DEFAULT 0;
   CREATE INDEX IF NOT EXISTS taskroute_queue_idx ON taskroute_orders(status, updated_at);
+  ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS payment_checked_at timestamptz;
+  CREATE INDEX IF NOT EXISTS taskroute_buyer_reconciliation_idx ON taskroute_orders(pay_to, payment_checked_at, updated_at)
+    WHERE NOT settlement_verified AND status IN ('settling','needs_review') AND payment_tx IS NOT NULL;
 `;
 
 let pool: Pool | undefined;
@@ -127,7 +130,7 @@ export async function claimPayment(id: string, buyer: string, transaction: strin
 export async function confirmPayment(id: string, transaction: string) {
   const result = await (await database()).query<StoredOrder>(
     `UPDATE taskroute_orders SET status='paid',settlement_verified=true,failure=NULL,updated_at=now()
-     WHERE id=$1 AND payment_tx=$2 AND status='settling' RETURNING *`, [id, transaction],
+     WHERE id=$1 AND payment_tx=$2 AND NOT settlement_verified AND status IN ('settling','needs_review') RETURNING *`, [id, transaction],
   );
   return result.rows[0] ?? findOrder(id);
 }
@@ -151,6 +154,20 @@ export function checkAccessToken(order: StoredOrder, bearer: string | null) {
   const candidate = Buffer.from(bearer.slice(7), "utf8");
   const expected = Buffer.from(token, "utf8");
   return candidate.length === expected.length && timingSafeEqual(candidate, expected);
+}
+
+export async function claimBuyerReconciliation(seller: string) {
+  const result = await (await database()).query<StoredOrder>(
+    `UPDATE taskroute_orders SET payment_checked_at=now()
+     WHERE id=(
+       SELECT id FROM taskroute_orders WHERE pay_to=$1 AND NOT settlement_verified
+         AND status IN ('settling','needs_review') AND payment_tx IS NOT NULL AND buyer_account IS NOT NULL
+         AND (payment_checked_at IS NULL OR payment_checked_at < now()-interval '30 seconds')
+       ORDER BY payment_checked_at ASC NULLS FIRST, updated_at, id
+       FOR UPDATE SKIP LOCKED LIMIT 1
+     ) RETURNING *`, [seller],
+  );
+  return result.rows[0] ?? null;
 }
 
 export async function claimPaidOrder(seller: string) {

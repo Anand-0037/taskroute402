@@ -2,7 +2,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { x402Client, x402HTTPClient } from "@x402/core/client";
 import { createClientHederaSigner, PrivateKey, Transaction, TransferTransaction } from "@x402/hedera";
 import { ExactHederaScheme } from "@x402/hedera/exact/client";
-import { beginSupplierAttempt, claimPaidOrder, finishSupplierAttempt, holdSupplierAttempt } from "./orders";
+import { beginSupplierAttempt, claimBuyerReconciliation, claimPaidOrder, confirmPayment, finishSupplierAttempt, holdSupplierAttempt } from "./orders";
+import { mirrorPayment } from "./hedera-payments";
 import { decodeX402Header, getSupplierQuote, marketResult, mirrorContainsSupplierTransfer, supplierAsset, supplierNetwork, supplierTransactionKey } from "./worker-supplier";
 
 const mirrorEndpoint = "https://testnet.mirrornode.hedera.com/api/v1/transactions/";
@@ -76,6 +77,11 @@ async function readSnapshot(response: Response): Promise<unknown> {
 }
 
 export async function runSupplierWorkerOnce(wallet: WorkerWallet): Promise<boolean> {
+  const unchecked = await claimBuyerReconciliation(wallet.account);
+  if (unchecked?.payment_tx && await mirrorPayment(unchecked)) {
+    await confirmPayment(unchecked.id, unchecked.payment_tx);
+  }
+
   const order = await claimPaidOrder(wallet.account);
   if (!order) return false;
   if (order.supplierTransaction) {
