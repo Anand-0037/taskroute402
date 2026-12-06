@@ -78,7 +78,7 @@ export function usesTextSupplier(task: string) {
 
 // Open-ended text work ("Plan a 3-day Tokyo itinerary", "Write a haiku about ETH") that no specialised
 // route claims. It is subcontracted to the approved Rhizo text supplier with a length limit, because
-// Rhizo answers are capped at 1,024 tokens and an incomplete answer is rejected and refunded.
+// Rhizo answers are capped at 4,096 tokens and an incomplete answer is rejected and refunded.
 const needsLiveData = /\b(?:today|tonight|tomorrow|yesterday|current(?:ly)?|right now|live|latest|breaking|news|weather|stocks?|prices?|pricing|worth|exchange rates?|scores?|this (?:week|month|year)|market|snapshot)\b/i;
 const sensitiveText = /\b(?:passwords?|passphrase|seed phrase|mnemonic|private keys?|secret keys?|api keys?|ssn|social security|credit card|cvv|bank account)\b/i;
 const moneyAction = /\b(?:send|transfer|pay|buy|sell|trade|swap|deploy|withdraw|deposit|purchase|stake)\b/i;
@@ -89,7 +89,9 @@ export function generalTextPrompt(task: string) {
   if (isRhizoRequest(task) || isTextDraft(task) || passageTask(task) || explanationPrompt(task)) return null;
   const text = withoutRequestNetwork(task).replace(/\s+/g, " ").trim();
   if (text.length < 8 || text.length > 900 || text.split(" ").length < 3) return null;
-  if (requestKind(text) !== "order" || isScoutbookTask(text) || marketAssets.some(({ matches }) => matches.test(text))) return null;
+  // A coin mentioned with a price word belongs to the market routes; "write a tweet about Hedera" is ordinary text work.
+  if (requestKind(text) !== "order" || isScoutbookTask(text) || marketAssets.some(({ matches }) => matches.test(text)) &&
+    /(?:\/|-)\s*usd\b|\b(?:prices?|pricing|quote|market|snapshot|volatility|cost|worth|trading at|how much|above|below|rate|value)\b/i.test(text)) return null;
   if (needsLiveData.test(text) || sensitiveText.test(text) || moneyAction.test(text) || mediaOutput.test(text) ||
       /https?:\/\/|\bx\s*402\b/i.test(text) || splitTaskCommands(text)) return null;
   return generalTextInstruction + text;

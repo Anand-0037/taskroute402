@@ -42,7 +42,20 @@ function snapshotAsset(normalized: string) {
     .replace(/(?: right now| now| today)$/i, "")
     .replace(/ in (?:usd|(?:us )?dollars?)$/i, "");
   const match = snapshotBody.exec(body);
-  return match?.[1] ?? match?.[2] ?? match?.[3];
+  return match?.[1] ?? match?.[2] ?? match?.[3] ?? looseSnapshotAsset(normalized);
+}
+
+// Typed buyer requests are often loose ("tellm e market price or btc"). Accept a short price question that names
+// exactly one supported asset and asks for nothing else: no trading, automation, analysis or other deliverable.
+const looseAction = /\b(?:buy|sell|trade|trading|swap|send|transfer|stake|bridge|mint|alert|notify|remind|monitor|watch|track|every|daily|chart|graph|predict|predictions?|forecasts?|should|invest|convert|exchange|order|limit|leverage|news|analy[sz]e|analysis|explain|compare|vs|versus|and|plus|with|write|summar|video|image|tweet|post|email)\b/i;
+function looseSnapshotAsset(normalized: string) {
+  const text = normalized.replace(/[.!?]+$/, "");
+  const words = text.split(" ");
+  if (words.length > 10 || !/\b(?:price|prices|pricing|quote|rate|value|snapshot|worth|cost|trading at|how much)\b/i.test(text) || looseAction.test(text) ||
+      historical.test(text) || otherCurrency.test(text) || /[$€£₹¥]|\d/.test(text) || /,|\bin (?!usd\b|us dollars?\b|dollars?\b|right now\b)[a-z]+/i.test(text) ||
+      /\b(?:my|our|wallet|portfolio|holdings?|balance|was|were|will|tomorrow|futures|options|perps?|interval|confidence|from|via|source|exchange|coinbase|kraken|binance|if|whether|above|below|over|under|than|historical)\b/i.test(text)) return undefined;
+  const assets = [...new Set([...text.matchAll(new RegExp("\\b" + asset + "\\b", "gi"))].map(found => found[1].toLowerCase()))];
+  return assets.length === 1 ? assets[0] : undefined;
 }
 
 export type MarketTaskPlan = {
