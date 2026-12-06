@@ -81,6 +81,7 @@ export function PaidAvailability({ requiresRhizo, conditional = false, scoutbook
   const status = useContext(Checkout)?.status ?? null;
   const ready = status?.kind === "checked" &&
     (conditional ? status.conditional : scoutbook ? status.scoutbook : requiresRhizo ? status.rhizo : status.ready);
-  return <span className="format">{ready ? "Paid · Hedera testnet"
+  return <span className="format">{conditional && status?.kind === "checked" ? "Live supplier check · Hedera testnet"
+    : ready ? "Paid · Hedera testnet"
     : status?.kind === "checked" ? "Preview · Hedera testnet" : "Hedera testnet"}</span>;
 }

@@ -31,12 +31,12 @@ export const marketSnapshot = {
   id: "market-snapshot",
   label: "Market price snapshots",
   page: "/capabilities/market-snapshot",
-  description: `A reported ${marketAssetNames} price in USD, with the supplier and retrieval time. Market observation time may be unavailable.`,
+  description: `A sourced ${marketAssetNames} price in USD, with supplier and retrieval time. BTC/USD has a tested Vouch route; other pairs depend on live supplier availability. Market observation time may be unavailable.`,
   pairs: marketPairs,
   format: "Text",
   networks: [paymentNetwork],
   requiresPayment: true,
-  exampleTask: "Get a current ETH/USD market snapshot",
+  exampleTask: "Get a BTC/USD market snapshot",
 } as const;
 
 export const directoryExport = {
