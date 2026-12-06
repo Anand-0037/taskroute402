@@ -235,6 +235,15 @@ test("operator pause stops new checkout and preserves payment recovery and fulfi
     assert.notEqual(resumed.id, untouched.id);
     assert.equal((await callNative(resumed.id)).status, 402);
     assert.equal(settle.mock.callCount(), 1);
+
+    // A paused quote still needs the historical refund allowance used by payable quotes.
+    await admin.query("UPDATE " + schema + ".taskroute_orders SET status='refunded', settlement_verified=true, " +
+      "refund_fee=200000, updated_at=now() WHERE id=$1", [untouched.id]);
+    await setCheckoutPaused(seller, true);
+    const pausedEstimate = await (await quoteSnapshot()).json();
+    assert.equal(pausedEstimate.quote, undefined);
+    assert.equal(pausedEstimate.estimate.refundLoss, "0.002");
+    assert.equal(pausedEstimate.estimatedTotal, "0.017");
   } finally {
     for (const env of previous) {
       if (env.previousValue === undefined) delete process.env[env.key];

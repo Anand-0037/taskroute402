@@ -364,7 +364,8 @@ export async function quoteRequest(input: unknown, useRemoteCheckout = false): P
       : await workerReady(configuredSeller, isChatRequest || !!briefOffers));
     const seller = ready ? configuredSeller : null;
     stage = "pricing";
-    const recent = seller ? await recentRefundLosses(seller) : null;
+    // Pricing must include observed losses even while checkout is paused or a worker is stale.
+    const recent = configuredSeller ? await recentRefundLosses(configuredSeller) : null;
     const risk = recent ? averageRefundLoss(recent.totalLoss, recent.deliveredCount) : 0n;
     const operatingCost = sellerJobCost();
     const operatingCostConfigured = process.env.TASKROUTE_JOB_COST_TINYBARS !== undefined;
