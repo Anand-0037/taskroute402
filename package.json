@@ -4,9 +4,9 @@
   "private": true,
   "scripts": {
     "test": "node --test-concurrency=4 --test-force-exit --import tsx --test \"scripts/*.test.ts\"",
-    "dev": "next dev",
-    "build": "next build",
-    "start": "next start",
+    "dev": "node init && next dev",
+    "build": "node init && next build",
+    "start": "node init && next start",
     "release:check": "node --import tsx scripts/release-preflight.ts",
     "checkout:control": "node --env-file-if-exists=.env.local --env-file-if-exists=.local/testnet-web.env --import tsx scripts/checkout-control.ts",
     "typecheck": "tsc --noEmit",

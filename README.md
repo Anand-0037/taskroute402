@@ -11,6 +11,7 @@
 
 <p align="center">
   <a href="https://taskroute402.0xpay.fun">Live app</a> ·
+  <a href="https://ethglobal.com/showcase/taskroute-402-d2db8">Demo video and showcase</a> ·
   <a href="https://taskroute402.0xpay.fun/docs">API docs</a> ·
   <a href="https://taskroute402.0xpay.fun/openapi.json">OpenAPI</a> ·
   <a href="https://taskroute402.0xpay.fun/llms.txt">llms.txt</a> ·
@@ -37,23 +38,9 @@ TaskRoute then works like a general contractor:
 
 The buyer never handles supplier wallets, prices or failures. TaskRoute keeps the difference between what it charges and what delivery costs.
 
-```text
- Buyer (person or agent)
-        │  "Write a short welcome note"
-        ▼
- ┌──────────────┐   fixed quote    ┌────────────────────┐
-  │ TaskRoute    │ ───────────────▶ │ Buyer pays on      │
- │ quote engine │                  │ Hedera (x402)      │
- └──────┬───────┘                  └─────────┬──────────┘
-        │ live 402 challenges                │ settlement verified
-        ▼                                    ▼
- ┌──────────────┐  x402 payments   ┌────────────────────┐
- │ Approved     │ ◀─────────────── │ Seller worker      │
- │ x402 agents  │ ───────────────▶ │ validates + stores │
- └──────────────┘     results      └─────────┬──────────┘
-                                             ▼
-                          Result + HashScan-linked receipt + ledger
-```
+![TaskRoute flow: request, fixed quote, Hedera buyer payment, supplier purchase, checked result or no-charge refusal](public/taskroute-architecture.png)
+
+The diagram shows the order flow. The completed BTC/USD testnet order below used one paid supplier; it does not prove that every requested job or supplier combination can be delivered.
 
 ## Try it
 
