@@ -22,13 +22,14 @@ const links = [
   { name: "Docs", href: "/docs" },
 ];
 
-export default async function Home({ searchParams }: { searchParams: Promise<{ capability?: string; network?: string; pair?: string }> }) {
-  const { capability, network, pair } = await searchParams;
+export default async function Home({ searchParams }: { searchParams: Promise<{ capability?: string; network?: string; pair?: string; task?: string }> }) {
+  const { capability, network, pair, task } = await searchParams;
+  const requestedTask = typeof task === "string" && task.trim().length >= 2 && task.length <= 1500 ? task.trim() : undefined;
   const initialNetwork = isCapabilityNetwork(network) ? network : paymentNetwork;
   const marketPair = capability === marketSnapshot.id && marketPairs.find(value => value === pair);
   const selected = capabilities.find(({ id }) => id === capability);
-  const initialTask = marketPair ? "Get a current " + marketPair.replace("-", "/") + " market snapshot"
-    : selected?.exampleTask;
+  const initialTask = requestedTask ?? (marketPair ? "Get a current " + marketPair.replace("-", "/") + " market snapshot"
+    : selected?.exampleTask);
   const website = publicOrigin && { "@context": "https://schema.org", "@type": "WebSite", name: siteName, url: publicOrigin + "/", description: homeDescription };
   return (
     <HomeCheckout>
@@ -47,7 +48,7 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ c
         </div>
       </header>
       <main>
-        <HomeRequest key={[capability, initialNetwork, marketPair].join(":")} initialTask={initialTask} initialNetwork={initialNetwork} marketBriefEnabled={capabilities.some(service => service.id === "market-brief")} heroCopy={
+        <HomeRequest key={[capability, initialNetwork, marketPair, requestedTask].join(":")} initialTask={initialTask} initialNetwork={initialNetwork} marketBriefEnabled={capabilities.some(service => service.id === "market-brief")} heroCopy={
           <div className="hero-copy">
             <h1 id="headline">{selected?.label ?? "Hire an agent to get work done."}</h1>
             <p>{selected?.description ?? "Describe the result you need. TaskRoute checks which jobs it can fulfill, quotes a fixed price, and pays the suppliers needed to deliver it."}</p>

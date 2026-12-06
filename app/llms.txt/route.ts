@@ -37,6 +37,8 @@ export function GET() {
     "",
     `- [Runnable agent client](${url("/docs#agent-client")}): Discover, quote, pay with an explicit cap, or reopen an existing order.`,
     "",
+    "Big jobs such as UGC video ads return kind=job-plan from POST /api/quote. This is a sourcing preview, not a payable quote or a promise of combined delivery. Only a separately approved capability with a fresh quote and available checkout can be purchased.",
+    "",
     "An unavailable quote can include supplierDiscovery with indexed supplier leads for the requested tasks and selected network. Treat it as read-only discovery. A lead cannot initiate payment.",
     "Free tasks can combine up to four independent same-network lookups through POST /api/quote. A combined response has one result per step. Check complete before treating the work as finished.",
     "",

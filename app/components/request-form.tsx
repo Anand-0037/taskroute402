@@ -17,6 +17,8 @@ import { backupCheckout, forgetCheckout, receiptPollDelay, remainingQuoteSeconds
 
 import { conditionalMarket, isCapabilityNetwork, lookupComposition, marketPairs, paymentNetwork, type CapabilityNetwork } from "@/lib/capabilities";
 import { marketBriefPair } from "@/lib/market-brief";
+import { JobPlanView } from "./job-plan";
+import type { JobPlan } from "@/lib/job-plan";
 import { isFreeLookup as isLookupKind, mayNeedOrderBudget, requestKind, requestNetworkHint, splitLookupRequest, splitTaskCommands, usesTextSupplier, withoutRequestNetwork } from "@/lib/request-kind";
 
 import { requestsVideo } from "@/lib/video-task";
@@ -44,7 +46,8 @@ type Result = {
     provider: "oracle7" | "vouch"; status: string; costTinybars?: string;
   }> };
   estimate?: { operatingCost: string; operatingCostConfigured?: boolean; refundLoss: string; contribution: string };
-  kind: "matched" | "clarify" | "unavailable" | "invalid" | "budget" | "catalog" | "catalog-search" | "exchange-rate" | "combined";
+  kind: "matched" | "clarify" | "unavailable" | "invalid" | "budget" | "catalog" | "catalog-search" | "exchange-rate" | "combined" | "job-plan";
+  plan?: JobPlan;
   results?: Array<{ task: string; result: Result }>;
   complete?: boolean;
   csv?: string;
@@ -681,6 +684,7 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
   const processing = payment === "signing" || payment === "submitting";
   const fieldsLocked = payment !== "idle";
   const quoteStatus = pending ? "Checking request…" :
+    result?.kind === "job-plan" ? "Job plan ready" :
     result?.kind === "unavailable" ? "Request unavailable" :
       result?.kind === "matched" && result.quote ? secondsLeft === 0 ? "Quote expired" : "Quote received" :
         result?.kind === "matched" && result.estimatedTotal ? "Estimate ready" : "";
@@ -846,6 +850,7 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
                 {!result.quote && !result.supplierPrice && result.supplierMinimum !== undefined &&
                   <p>Supplier price from {result.supplierMinimum} HBAR.</p>}
                 {result.kind === "exchange-rate" && <FeeRate result={result} />}
+                {result.kind === "job-plan" && result.plan && <JobPlanView plan={result.plan} />}
                 {result.work && <details>
                   <summary>{result.estimate ? "How TaskRoute priced this request" : "Work requested"}</summary>
                   <ol>{result.work.steps.map((step, index) => <li key={index}>{step}</li>)}</ol>
@@ -869,7 +874,7 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
                 {(result.kind === "catalog" || result.kind === "catalog-search" || result.kind === "exchange-rate" || result.kind === "combined") && <p>Free lookup. No wallet or payment required.</p>}
                 {result.kind === "matched" && !result.quote && result.estimatedTotal && checkoutReady && resultStartedInPreview
                   ? <p>Checkout is available. {orderLimit ? "Check the quote again for a fixed price." : "Set a budget and deadline to check a fixed price."}</p>
-                  : result.kind === "clarify" ? <strong>{result.message}</strong> : <p>{result.message}</p>}
+                  : result.kind === "clarify" ? <strong>{result.message}</strong> : result.kind === "job-plan" ? null : <p>{result.message}</p>}
                 {result.supplierDiscovery && !result.quote &&
                   <InlineSupplierShortlist discovery={result.supplierDiscovery} selectedNetwork={requestNetwork} />}
                 {result.requiresTestnetConfirmation && <button className="primary-button" type="button"

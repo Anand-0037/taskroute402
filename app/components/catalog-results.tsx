@@ -48,12 +48,13 @@ export function CatalogListings({ listings }: { listings: CatalogListing[] }) {
         const price = catalogPrice(listing);
         const sample = catalogUnsignedCommand(listing);
         return (
-          <li key={JSON.stringify([listing.endpoint, listing.method, listing.asset, listing.payTo, listing.scheme])}>
+          <li key={JSON.stringify([listing.endpoint, listing.method, listing.asset, listing.payTo, listing.scheme, listing.model])}>
             {listing.operator && <span className={styles.operator}>{listing.operator}</span>}
             <a className="text-link" href={listing.endpoint} target="_blank" rel="noreferrer">{listing.endpoint}</a>
+            {listing.model && <code>{listing.model}</code>}
             {listing.description && <p>{listing.description}</p>}
             <p className={styles.summary}>
-              <strong>{price ?? listing.amountAtomic + " atomic units"}</strong>
+              <strong>{listing.priceNote ?? price ?? listing.amountAtomic + " atomic units"}</strong>
               <span>{listing.method || "Incomplete listing · HTTP method missing"}</span>
             </p>
             <p className={styles.evidence}>{listing.priceEvidence === "live-challenge" ? "Unsigned 402 checked" : "Advertised terms"}

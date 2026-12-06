@@ -11,12 +11,16 @@ export type SourceOffer = {
   reportedAt?: unknown;
   checkedAt?: string;
   requestExample?: CatalogRequestExample;
+  model?: string;
+  priceNote?: string;
 };
 
 export type CatalogSource = {
   name: string;
   url: string;
   evidence: "directory" | "operator-manifest" | "live-challenge";
+  /** Served by a supplier's own host: read only in full refreshes, never in index-only discovery. */
+  supplierHosted?: boolean;
   read: () => Promise<{ offers: SourceOffer[]; complete: boolean }>;
 };
 
@@ -161,6 +165,102 @@ function rhizoChallenge(path: string, label: string, description: string, exampl
   };
 }
 
+// Rhizo publishes its live model catalog with per-network availability and USD pricing.
+const rhizoRoutes = {
+  [paymentNetwork]: { payTo: "0.0.11716689", feePayer: "0.0.7162784", usdc: "0.0.429274", key: "testnet" },
+  "hedera:mainnet": { payTo: "0.0.10976418", feePayer: "0.0.10571514", usdc: "0.0.456858", key: "mainnet" },
+} satisfies Record<CapabilityNetwork, { payTo: string; feePayer: string; usdc: string; key: string }>;
+
+const rhizoKinds: Record<string, { path: string; label: string; example: (model: string) => object }> = {
+  chat: { path: "chat/completions", label: "LLM chat completion",
+    example: model => ({ model, messages: [{ role: "user", content: "Say hello." }], max_tokens: 16 }) },
+  image: { path: "images/generations", label: "Image generation",
+    example: model => ({ model, prompt: "A simple blue circle on a white background", n: 1 }) },
+  speech: { path: "audio/speech", label: "Text-to-speech",
+    example: model => ({ model, input: "Hello world.", voice: "sarah", response_format: "mp3" }) },
+};
+
+function usdAtomic(value: unknown) {
+  if (typeof value !== "string" || !/^\d{1,6}(?:\.\d{1,12})?$/.test(value)) return null;
+  const [whole, fraction = ""] = value.split(".");
+  if (fraction.slice(6).replace(/0/g, "")) return null;
+  const atomic = BigInt(whole) * 1_000_000n + BigInt((fraction + "000000").slice(0, 6));
+  return atomic > 0n ? atomic.toString() : null;
+}
+
+function perMillion(value: unknown) {
+  const rate = typeof value === "string" ? Number(value) : NaN;
+  return Number.isFinite(rate) && rate > 0 ? "$" + (rate * 1_000_000).toFixed(2) : null;
+}
+
+function rhizoModelCatalog(network: CapabilityNetwork): CatalogSource {
+  const url = "https://api.rhizo.reza.dev/v1/models";
+  const route = rhizoRoutes[network];
+  return {
+    name: "Rhizo model catalog", url, evidence: "operator-manifest", supplierHosted: true,
+    async read() {
+      const reply = await fetch(url, { headers: { Accept: "application/json" }, redirect: "error", cache: "no-store", signal: AbortSignal.timeout(4500) });
+      if (!reply.ok) throw Error("Rhizo model catalog unavailable");
+      const data = object(await boundedJson(reply));
+      if (!Array.isArray(data.data)) throw Error("Invalid Rhizo model catalog");
+      const offers: SourceOffer[] = [];
+      for (const value of data.data.slice(0, 500)) {
+        const model = object(value);
+        const rhizo = object(model.rhizo);
+        const kind = rhizoKinds[typeof rhizo.kind === "string" ? rhizo.kind : ""];
+        if (!kind || typeof model.id !== "string" || !/^[\w.-]{1,64}\/[\w.:-]{1,96}$/.test(model.id) ||
+            !Array.isArray(rhizo.networks) || !rhizo.networks.includes(route.key)) continue;
+        const pricing = object(model.pricing);
+        const byNetwork = object(rhizo.request_by_network);
+        const fixed = usdAtomic(byNetwork[route.key] ?? pricing.request) ?? usdAtomic(pricing.per_image) ?? usdAtomic(pricing.per_1k_chars);
+        const unit = pricing.per_image !== undefined ? " per image" : pricing.per_1k_chars !== undefined ? " per 1,000 characters" : " per request";
+        const input = perMillion(pricing.prompt);
+        const output = perMillion(pricing.completion);
+        const priceNote = fixed ? undefined : input && output ? input + " / 1M input tokens · " + output + " / 1M output tokens" : null;
+        if (priceNote === null) continue;
+        const name = typeof model.name === "string" ? model.name.slice(0, 80) : model.id;
+        const about = typeof model.description === "string" ? model.description.slice(0, 280) : "";
+        const endpoint = "https://api.rhizo.reza.dev/v1/" + kind.path;
+        offers.push({
+          resource: endpoint, method: "POST", operator: "Rhizo", model: model.id, mimeType: "application/json",
+          description: kind.label + " · " + name + (about ? ". " + about : "") + (fixed ? " Priced" + unit + "." : ""),
+          priceNote, requestExample: { method: "POST", body: JSON.stringify(kind.example(model.id)) },
+          terms: { scheme: "exact", network, asset: route.usdc, amount: fixed ?? "0", payTo: route.payTo,
+            maxTimeoutSeconds: 300, extra: { feePayer: route.feePayer } },
+        });
+      }
+      return { offers, complete: true };
+    },
+  };
+}
+
+// Read a supplier's unsigned 402 challenge directly. Nothing is signed or paid.
+function liveChallenge(name: string, url: string, operator: string, description: string): CatalogSource {
+  return {
+    name, url, evidence: "live-challenge",
+    async read() {
+      const reply = await fetch(url, { headers: { Accept: "application/json" }, redirect: "error", cache: "no-store", signal: AbortSignal.timeout(6000) });
+      const header = reply.headers.get("payment-required");
+      await reply.body?.cancel();
+      if (reply.status !== 402 || !header || header.length > 32768 || !/^[A-Za-z0-9+/]+={0,2}$/.test(header)) throw Error("Missing unsigned x402 challenge");
+      const challenge = object(JSON.parse(Buffer.from(header, "base64").toString("utf8")));
+      const resource = object(challenge.resource);
+      const expected = new URL(url);
+      const observed = typeof resource.url === "string" ? URL.parse(resource.url) : null;
+      if (challenge.x402Version !== 2 || !Array.isArray(challenge.accepts) || !observed ||
+          observed.hostname !== expected.hostname || observed.pathname !== expected.pathname) throw Error("Invalid x402 challenge");
+      const checkedAt = new Date().toISOString();
+      return {
+        offers: challenge.accepts.filter(terms => object(terms).scheme === "exact").map(terms => ({
+          resource: url, method: "GET", operator, description, checkedAt,
+          mimeType: typeof resource.mimeType === "string" ? resource.mimeType : "application/json", terms,
+          requestExample: { method: "GET" as const } })),
+        complete: true,
+      };
+    },
+  };
+}
+
 export function catalogSources(network: CapabilityNetwork) {
   const [blocky, amnt] = hosts[network];
   const feeds = [
@@ -170,7 +270,14 @@ export function catalogSources(network: CapabilityNetwork) {
       model: "nvidia/nemotron-3-super-120b", messages: [{ role: "user", content: "Say hello." }], max_tokens: 16,
     }),
   ];
+  feeds.push(
+    rhizoModelCatalog(network),
+    liveChallenge("Vouch price quote", "https://usevouch.fly.dev/v1/price?pair=BTC-USD", "Vouch",
+      "Verified BTC/USD crypto market price with source aggregation time"),
+  );
   if (network === paymentNetwork) {
+    feeds.push(liveChallenge("Scoutbook feed quote", "https://scoutbook-agent.fly.dev/testnet/api/feed", "Scoutbook",
+      "Feed of open crypto contests, hackathons and bounties with deadlines and publisher links"));
     feeds.push(operatorManifest("Spread operator manifest", "https://spread-agent.vercel.app/.well-known/agent-registration.json"));
   } else {
     feeds.push(

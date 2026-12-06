@@ -445,3 +445,5 @@ textarea::placeholder, .price-field input::placeholder { color: #725e83; opacity
 .catalog-search label { display: grid; gap: 0.25rem; }
 .catalog-search input, .catalog-search select { background: var(--surface, white); border: 1px solid var(--control-line); border-radius: 0.5rem; color: inherit; font: inherit; padding: 0.5rem 0.6rem; }
 .catalog-search-results a { overflow-wrap: anywhere; }
+
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }

@@ -22,6 +22,7 @@ export type CatalogListing = {
   endpoint: string; method: string; network: CapabilityNetwork; asset: string; amountAtomic: string; description: string;
   scheme?: string; payTo?: string; sponsoredTransfer?: boolean; maxTimeoutSeconds?: number; operator?: string; mimeType?: string; reportedAt?: string; checkedAt?: string; order?: CatalogOrder;
   requestExample?: CatalogRequestExample;
+  model?: string; priceNote?: string;
   priceEvidence: CatalogEvidence; priceSource?: string; sources: SourceReference[];
 };
 

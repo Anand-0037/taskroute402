@@ -158,8 +158,8 @@ export const capabilityGuides = [{
   title: rhizoChat.label,
   searchTitle: "Rhizo chat on Hedera testnet | TaskRoute 402",
   searchDescription: rhizoChat.description,
-  inputs: "Ask for a short explanation or draft, paste a passage of up to 450 characters for a summary or translation, or start with Ask Rhizo: for another text prompt. Use up to 1,000 characters of non-sensitive text. TaskRoute shares your prompt with Rhizo after payment.",
-  output: "A short text answer and the buyer and supplier transaction references. One response with up to 128 output tokens.",
+  inputs: "Ask for a short explanation or draft, paste a passage of up to 450 characters for a summary or translation, or ask any open-ended text question (ideas, plans, advice, short writing). Open-ended requests are answered in at most 150 words. Start with Ask Rhizo: to send a prompt verbatim. Use up to 1,000 characters of non-sensitive text. TaskRoute shares your prompt with Rhizo after payment.",
+  output: "A short text answer and the buyer and supplier transaction references. One response with up to 1,024 output tokens.",
 }, {
   capability: marketBrief,
   title: "Market brief on Hedera testnet",

@@ -7,7 +7,7 @@ import { workerHeartbeatSeconds, workerProtocolVersion } from "../server/worker-
 import { workerQueueProgressSeconds } from "../server/worker-timing";
 
 type Flow = "snapshot" | "scoutbook-composition";
-type Options = { origin: string; commit?: string; flow: Flow };
+type Options = { origin: string; commit?: string; flow: Flow; phase: "active" | "paused" };
 type Check = { name: string; passed: boolean; detail: string };
 type PublicObject = Record<string, unknown>;
 
@@ -41,6 +41,7 @@ export function parseReleasePreflightArgs(argv: readonly string[]): Options {
   let url: string | undefined;
   let commit: string | undefined;
   let flow: Flow = "scoutbook-composition";
+  let phase: Options["phase"] = "active";
   const seen = new Set<string>();
   for (let i = 0; i < argv.length; i += 2) {
     const option = argv[i];
@@ -52,10 +53,11 @@ export function parseReleasePreflightArgs(argv: readonly string[]): Options {
       commit = releaseCommit(value) ?? undefined;
       if (!commit) throw Error("Pass a full 40-character Git commit SHA.");
     } else if (option === "--flow" && (value === "snapshot" || value === "scoutbook-composition")) flow = value;
-    else throw Error("Use --url <origin> [--commit <40-character SHA>] [--flow snapshot|scoutbook-composition].");
+    else if (option === "--phase" && (value === "active" || value === "paused")) phase = value;
+    else throw Error("Use --url <origin> [--commit <40-character SHA>] [--flow snapshot|scoutbook-composition] [--phase active|paused].");
   }
   if (!url) throw Error("Pass --url with the origin to verify.");
-  return { origin: validateOrigin(url), commit, flow };
+  return { origin: validateOrigin(url), commit, flow, phase };
 }
 
 async function readPublicJson(response: Response): Promise<PublicObject> {
@@ -174,7 +176,12 @@ export async function runReleasePreflight(
     }
     const dependencies = record(status.dependencies);
     if (status.databaseReady !== true || dependencies?.database !== "reachable") throw Error("Checkout database is not ready.");
-    if (status.testnetCheckoutBlocker !== null || record(status.checkoutAvailable)?.testnet !== true) {
+    if (options.phase === "paused" && (status.testnetCheckoutBlocker !== "paused" ||
+        record(status.checkoutAvailable)?.testnet !== false)) {
+      throw Error("New Testnet checkout is not confirmed paused.");
+    }
+    if (options.phase === "active" && (status.testnetCheckoutBlocker !== null ||
+        record(status.checkoutAvailable)?.testnet !== true)) {
       if (status.testnetCheckoutBlocker === "paused") throw Error("The operator has paused new Testnet checkout.");
       if (dependencies.sellerReserve === "insufficient") throw Error("Testnet seller reserve is below the checkout minimum.");
       if (dependencies.sellerReserve === "unverified") throw Error("Testnet seller reserve could not be verified.");
@@ -183,7 +190,7 @@ export async function runReleasePreflight(
       }
       throw Error("Testnet checkout is unavailable.");
     }
-    if (dependencies.sellerReserve !== "sufficient" || dependencies.facilitator !== "ready") {
+    if (options.phase === "active" && (dependencies.sellerReserve !== "sufficient" || dependencies.facilitator !== "ready")) {
       throw Error("Reserve or facilitator readiness was not confirmed.");
     }
     const now = clock();
@@ -204,7 +211,7 @@ export async function runReleasePreflight(
     if (readinessFlags.some(flag => record(status[flag])?.mainnet !== false)) {
       throw Error("Paid checkout is not explicitly disabled on Mainnet.");
     }
-    if (composition && (record(status.composedCheckoutAvailable)?.testnet !== true ||
+    if (composition && options.phase === "active" && (record(status.composedCheckoutAvailable)?.testnet !== true ||
         record(status.rhizoCheckoutAvailable)?.testnet !== true || record(status.scoutbookCheckoutAvailable)?.testnet !== true)) {
       throw Error("Scoutbook-to-Rhizo composition, Scoutbook, or Rhizo checkout is unavailable.");
     }
@@ -221,9 +228,10 @@ export async function runReleasePreflight(
     };
     const required = composition ? [capability(scoutbookFeed.id), capability(rhizoChat.id)] : [capability(marketSnapshot.id)];
     const composed = record(catalog.paidComposition);
-    if (required.some(item => !onlyTestnet(item) || item?.availability !== "checkout_ready") ||
+    const expectedAvailability = options.phase === "paused" ? "preview_only" : "checkout_ready";
+    if (required.some(item => !onlyTestnet(item) || item?.availability !== expectedAvailability) ||
         (composition && (!onlyTestnet(composed) || composed?.id !== composedWorkId ||
-          composed.availability !== "checkout_ready" || composed.dependentScoutbookOperation !== "summarize" || composed.maximumSteps !== 2))) {
+          composed.availability !== expectedAvailability || composed.dependentScoutbookOperation !== "summarize" || composed.maximumSteps !== 2))) {
       throw Error("The capability catalog does not advertise checkout for the requested Testnet flow.");
     }
     return "The catalog advertises the selected Testnet checkout.";
@@ -246,7 +254,9 @@ export async function runReleasePreflight(
 
   return { ready: checks.every(check => check.passed), origin, flow: options.flow,
     commit, commitSource: pinned ? "pinned" : "observed", workerProtocol: workerProtocolVersion,
-    previewEstimateHbar, checks, scope: "Readiness and unsigned price preview. Paid checkout and delivery were not exercised." };
+    previewEstimateHbar, checks, scope: options.phase === "paused"
+      ? "Paused intake, release parity, and unsigned price preview. Paid checkout and delivery were not exercised."
+      : "Readiness and unsigned price preview. Paid checkout and delivery were not exercised." };
 }
 
 async function main() {

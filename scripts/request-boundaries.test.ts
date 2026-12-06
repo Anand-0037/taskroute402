@@ -66,8 +66,9 @@ test("runs a Mainnet fee and supplier lookup in one request without opening chec
         cent_equivalent: 45, hbar_equivalent: 10, expiration_time: Math.floor(Date.now() / 1000) + 60,
       } });
     }
-    if (url.hostname === "api.rhizo.reza.dev") {
-      const terms = Buffer.from(JSON.stringify({ x402Version: 2, resource: { url: url.href }, accepts: [] })).toString("base64");
+    if (url.href === "https://api.rhizo.reza.dev/v1/models") return Response.json({ object: "list", data: [] });
+    if (url.hostname === "api.rhizo.reza.dev" || url.hostname === "usevouch.fly.dev") {
+      const terms = Buffer.from(JSON.stringify({ x402Version: 2, resource: { url: url.origin + url.pathname }, accepts: [] })).toString("base64");
       return new Response(null, { status: 402, headers: { "payment-required": terms } });
     }
     assert.ok(["api.blocky402.com", "facilitator.amnt.io"].includes(url.hostname), url.href);
@@ -97,7 +98,7 @@ test("runs a Mainnet fee and supplier lookup in one request without opening chec
   assert.equal(result.results[0].result.usdPerHbar, "0.04500000");
   assert.match(result.results[1].result.csv, /example\.org\/mainnet/);
   assert.doesNotMatch(result.results[1].result.csv, /example\.org\/testnet/);
-  assert.equal(outbound.mock.callCount(), 6);
+  assert.equal(outbound.mock.callCount(), 8);
 });
 
 test("reports an unavailable step and partial catalog coverage without discarding the CSV", async t => {

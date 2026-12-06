@@ -65,7 +65,7 @@ function describeListing(listing: CatalogListing): OutcomeListing | null {
     name: listing.operator || endpoint.hostname,
     description: listing.description,
     endpoint: endpoint.href,
-    price: catalogPrice(listing) ?? listing.amountAtomic + " atomic units of " + listing.asset,
+    price: listing.priceNote ?? catalogPrice(listing) ?? listing.amountAtomic + " atomic units of " + listing.asset,
     source: reportedBy ? evidence + " · " + reportedBy : evidence,
   };
 }

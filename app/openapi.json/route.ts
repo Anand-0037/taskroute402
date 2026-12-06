@@ -373,6 +373,11 @@ const spec = {
       post: {
         operationId: "checkoutNative",
         summary: "Get or satisfy a native Hedera x402 challenge",
+        "x-payment-info": {
+          protocols: ["x402"], network: "hedera:testnet", asset: "HBAR", scheme: "exact",
+          price: { mode: "dynamic", currency: "HBAR", min: "0.005", max: "10" },
+          description: "Each quote has its own fixed price. Request it free with POST /api/quote, then pay the exact x402 challenge returned here.",
+        },
         description: "Use the exact challenge terms. Set the transfer memo to the literal prefix `taskroute:` followed immediately by the exact quote UUID. For example, `taskroute:00000000-0000-4000-8000-000000000001`. Resume with the same signed payload after an interrupted response.",
         parameters: [{
           in: "header", name: "PAYMENT-SIGNATURE",

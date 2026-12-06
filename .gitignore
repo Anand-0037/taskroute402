@@ -10,3 +10,5 @@ coverage/
 /digest.txt
 /test-results/
 /playwright-report/
+
+.vercel

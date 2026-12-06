@@ -24,7 +24,7 @@ function fixture() {
       checkoutAvailable: { ...oneNetwork }, rhizoCheckoutAvailable: { ...oneNetwork },
       conditionalCheckoutAvailable: { ...oneNetwork }, composedCheckoutAvailable: { ...oneNetwork },
       mixedCheckoutAvailable: { ...oneNetwork }, scoutbookCheckoutAvailable: { ...oneNetwork },
-      testnetCheckoutBlocker: null,
+      testnetCheckoutBlocker: null as string | null,
       release: {
         webSha: sha, checkoutSha: sha, requiredWorkerProtocol: workerProtocolVersion,
         checkoutWorkerProtocol: workerProtocolVersion, workerProtocols: [workerProtocolVersion],
@@ -173,4 +173,44 @@ test("preflight takes only a bare origin, a full commit, and one supported flow"
   const local = parseReleasePreflightArgs(["--url", "http://127.0.0.1:4323/", "--commit", sha.toUpperCase()]);
   assert.equal(local.origin, "http://127.0.0.1:4323");
   assert.equal(local.commit, sha);
+});
+
+test("paused preflight verifies the cutover without requiring a payable quote", async () => {
+  const state = fixture();
+  state.readiness.dependencies.sellerReserve = "not_checked";
+  state.readiness.dependencies.facilitator = "not_checked";
+  state.readiness.checkoutAvailable.testnet = false;
+  state.readiness.testnetCheckoutBlocker = "paused";
+  for (const flag of ["rhizoCheckoutAvailable", "conditionalCheckoutAvailable", "composedCheckoutAvailable",
+    "mixedCheckoutAvailable", "scoutbookCheckoutAvailable"] as const) state.readiness[flag].testnet = false;
+  for (const item of state.capabilities.capabilities) item.availability = "preview_only";
+  state.capabilities.paidComposition.availability = "preview_only";
+  state.quote.capabilityId = "market-snapshot";
+  state.quote.supplier = "Oracle7";
+  const { request } = transport(state);
+  const report = await runReleasePreflight(parseReleasePreflightArgs([
+    "--url", origin, "--commit", sha, "--flow", "snapshot", "--phase", "paused",
+  ]), request, () => now);
+  assert.equal(report.ready, true, JSON.stringify(report));
+  assert.match(report.scope, /Paused intake/);
+  assert.equal(report.previewEstimateHbar, "0.156");
+  state.readiness.release.workerProtocols.push(workerProtocolVersion - 1);
+  const stale = await runReleasePreflight(parseReleasePreflightArgs([
+    "--url", origin, "--commit", sha, "--flow", "snapshot", "--phase", "paused",
+  ]), transport(state).request, () => now);
+  assert.equal(stale.ready, false);
+  assert.match(stale.checks[0].detail, /worker protocol/);
+});
+
+test("paused preflight rejects an open checkout and active preflight rejects a paused one", async () => {
+  const state = fixture();
+  const paused = parseReleasePreflightArgs(["--url", origin, "--phase", "paused", "--flow", "snapshot"]);
+  assert.match((await runReleasePreflight(paused, transport(state).request, () => now)).checks[0].detail, /not confirmed paused/);
+  state.readiness.dependencies.sellerReserve = "not_checked";
+  state.readiness.dependencies.facilitator = "not_checked";
+  state.readiness.checkoutAvailable.testnet = false;
+  state.readiness.testnetCheckoutBlocker = "paused";
+  const active = parseReleasePreflightArgs(["--url", origin, "--flow", "snapshot"]);
+  assert.match((await runReleasePreflight(active, transport(state).request, () => now)).checks[0].detail, /paused/);
+  assert.throws(() => parseReleasePreflightArgs(["--url", origin, "--phase", "unknown"]), /--phase/);
 });

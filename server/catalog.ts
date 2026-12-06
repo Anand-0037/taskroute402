@@ -64,6 +64,7 @@ function listingFor(offer: SourceOffer, network: CapabilityNetwork, source: Sour
     scheme: label(payment.scheme, 24) || undefined, payTo: /^0\.0\.\d{1,16}$/.test(label(payment.payTo, 24)) ? label(payment.payTo, 24) : undefined,
     checkedAt: source.evidence === "live-challenge" ? offer.checkedAt : undefined,
     reportedAt: reportedAt && Date.parse(reportedAt) <= Date.now() ? new Date(reportedAt).toISOString() : undefined,
+    model: label(offer.model, 160) || undefined, priceNote: label(offer.priceNote, 160) || undefined,
     priceEvidence: source.evidence, priceSource: source.name, sources: [source],
   };
 }
@@ -82,7 +83,7 @@ function matches(listing: CatalogListing, query: string) {
     const offerHost = new URL(listing.endpoint).hostname.toLowerCase().replace(/\.$/, "");
     if (offerHost !== requestedHost && !offerHost.endsWith("." + requestedHost)) return false;
   }
-  const text = [listing.endpoint, listing.method, listing.operator, listing.description, listing.mimeType].join(" ").toLowerCase();
+  const text = [listing.endpoint, listing.method, listing.operator, listing.model, listing.description, listing.mimeType].join(" ").toLowerCase();
   let remaining = domain ? query.replace(domain[0], " ") : query;
   // Keep the two directions distinct even when a listing uses a short name.
   const speechTasks = [
@@ -102,8 +103,9 @@ function matches(listing: CatalogListing, query: string) {
 const evidenceRank = { directory: 0, "operator-manifest": 1, "live-challenge": 2 } as const;
 
 async function collectCatalog(network: CapabilityNetwork, includeLiveChecks = true) {
-  const sourcesToRead = catalogSources(network).filter(source => includeLiveChecks || source.evidence !== "live-challenge");
-  const sourceData = await Promise.all(sourcesToRead.map(async ({ read, ...source }) => {
+  const sourcesToRead = catalogSources(network).filter(source => includeLiveChecks || (source.evidence !== "live-challenge" && !source.supplierHosted));
+  const sourceData = await Promise.all(sourcesToRead.map(async ({ read, name, url, evidence }) => {
+    const source = { name, url, evidence };
     try {
       const { offers, complete } = await read();
       const listings = offers.map(offer => listingFor(offer, network, source)).filter(row => row !== null);
@@ -117,7 +119,7 @@ async function collectCatalog(network: CapabilityNetwork, includeLiveChecks = tr
   const listings = new Map<string, CatalogListing>();
   for (const { listings: available } of sourceData) {
     for (const row of available) {
-      const compatibleKey = JSON.stringify([row.endpoint, row.method, row.asset, row.payTo, row.scheme]);
+      const compatibleKey = JSON.stringify([row.endpoint, row.method, row.asset, row.payTo, row.scheme, row.model ?? ""]);
       const existing = listings.get(compatibleKey);
       if (!existing) {
         listings.set(compatibleKey, row);
