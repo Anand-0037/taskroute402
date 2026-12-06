@@ -9,7 +9,7 @@ const alternate = "b".repeat(40);
 const now = Date.parse("2026-12-06T10:00:00Z");
 const network = "hedera:testnet";
 const oneNetwork = { testnet: true, mainnet: false };
-const paid = { requiresPayment: true, networks: [network], availability: "checkout_ready" };
+const paid = { requiresPayment: true, networks: [network], availability: "quote_required" };
 
 function fixture() {
   return {
@@ -36,7 +36,7 @@ function fixture() {
       capabilities: [
         { ...paid, id: "market-snapshot" }, { ...paid, id: "rhizo-chat" }, { ...paid, id: "crypto-opportunities" },
       ],
-      paidComposition: { ...paid, id: "composed-work", dependentScoutbookOperation: "summarize", maximumSteps: 2 },
+      paidComposition: { ...paid, availability: "checkout_ready", id: "composed-work", dependentScoutbookOperation: "summarize", maximumSteps: 2 },
     },
     quote: {
       kind: "matched", capabilityId: "composed-work", network, supplier: "Scoutbook and Rhizo",
@@ -148,6 +148,10 @@ test("preflight holds catalog disagreement, wrong-flow preview and every payment
   state.quote.capabilityId = "market-snapshot";
   const divergent = await runReleasePreflight(options, transport(state).request, () => now);
   assert.deepEqual(divergent.checks.map(check => check.passed), [true, false, false]);
+  const staleLabel = fixture();
+  staleLabel.capabilities.capabilities[1].availability = "checkout_ready";
+  const mislabeled = await runReleasePreflight(options, transport(staleLabel).request, () => now);
+  assert.equal(mislabeled.checks[1].passed, false);
   for (const produce of [
     () => new Response(null, { status: 402 }),
     () => Response.json(fixture().quote, { headers: { "PAYMENT-REQUIRED": "redacted" } }),

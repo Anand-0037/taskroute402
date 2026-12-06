@@ -187,7 +187,7 @@ const spec = {
                     scoutbookAvailability: { ...string, enum: ["checkout_ready", "preview_only"], description: "One paid Scoutbook shortlist with up to three free lookups on Hedera testnet." },
                   }, ["id", "networks", "requiresPayment", "maximumLookups"]), capabilities: {
                   type: "array", items: object({ id: string, label: string, description: string, format: string, page: string, exampleTask: string, pairs: { type: "array", items: string }, requiresPayment: { type: "boolean" },
-                    availability: { ...string, enum: ["checkout_ready", "preview_only", "free_lookup"] },
+                    availability: { ...string, enum: ["quote_required", "preview_only", "free_lookup"], description: "quote_required confirms checkout infrastructure only. POST /api/quote must still verify live supplier terms before payment." },
                     networks: { type: "array", items: { ...string, enum: capabilityNetworks } } }, ["id", "label", "description", "format", "page", "exampleTask", "requiresPayment", "availability", "networks"]),
                 } }),
                 example: exampleCapabilities,

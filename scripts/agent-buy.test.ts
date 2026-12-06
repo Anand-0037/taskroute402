@@ -23,7 +23,7 @@ test("the agent reviews a discovered plan without quoting or starting checkout",
   const task = "How much is one Bitcoin trading for?";
   let planNetwork = "hedera:testnet";
   let remotePlan = false;
-  let availability = "checkout_ready";
+  let availability = "quote_required";
   const server = createServer(async (request, response) => {
     const path = request.url ?? "";
     paths.push(path);

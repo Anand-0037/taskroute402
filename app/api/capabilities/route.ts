@@ -25,7 +25,8 @@ export async function GET(request: Request) {
         : status?.checkoutAvailable?.testnet === true;
       return {
         ...capability,
-        availability: !capability.requiresPayment ? "free_lookup" : ready ? "checkout_ready" : "preview_only",
+        // Worker readiness cannot promise that a supplier will return payable terms.
+        availability: !capability.requiresPayment ? "free_lookup" : ready ? "quote_required" : "preview_only",
       };
     }),
   }, { headers: { "Cache-Control": "no-store" } });

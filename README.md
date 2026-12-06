@@ -94,6 +94,8 @@ npm run agent:buy -- --url https://taskroute402.0xpay.fun --max-hbar 0.5 --pay -
 | `GET /api/catalog` · `POST /api/discovery` | Hedera x402 supplier search |
 | `GET /api/readiness` | Live health of the database, worker, reserve and facilitator |
 
+The capability API reports `quote_required` when checkout infrastructure is ready. It does not promise a supplier can fulfill every request; only a fresh `/api/quote` can confirm current terms before payment.
+
 ## How TaskRoute earns its margin
 
 Each quote is priced from live data. It is fixed once the buyer accepts it.

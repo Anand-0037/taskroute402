@@ -113,7 +113,7 @@ export default function DocsPage() {
           </nav>
 
           <h3 id="capabilities">GET /api/capabilities</h3>
-          <p>Public discovery. Returns <code>network</code>, <code>currency</code>, <code>quoteEndpoint</code>, and <code>capabilities</code>. Each capability lists its networks, payment requirements and current <code>availability</code> (<code>checkout_ready</code>, <code>preview_only</code>, or <code>free_lookup</code>). The top-level network is the default, and the networks array lists supported request networks.</p>
+          <p>Public discovery. Returns <code>network</code>, <code>currency</code>, <code>quoteEndpoint</code>, and <code>capabilities</code>. Each capability lists its networks, payment requirements and current <code>availability</code>. <code>quote_required</code> means checkout infrastructure is ready, but a fresh quote must still confirm supplier availability and price. <code>preview_only</code> cannot accept payment; <code>free_lookup</code> needs no wallet. The top-level network is the default, and the networks array lists supported request networks.</p>
 
           <EndpointExample example={apiExamples.capabilities} />
           <p>Pass <code>network: &quot;hedera:mainnet&quot;</code> to <code>POST /api/quote</code> for a free directory export or network exchange rate. Requests without a network default to testnet. Market snapshot checkout uses test HBAR.</p>

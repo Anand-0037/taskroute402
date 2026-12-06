@@ -228,10 +228,11 @@ export async function runReleasePreflight(
     };
     const required = composition ? [capability(scoutbookFeed.id), capability(rhizoChat.id)] : [capability(marketSnapshot.id)];
     const composed = record(catalog.paidComposition);
-    const expectedAvailability = options.phase === "paused" ? "preview_only" : "checkout_ready";
-    if (required.some(item => !onlyTestnet(item) || item?.availability !== expectedAvailability) ||
+    const expectedCapabilityAvailability = options.phase === "paused" ? "preview_only" : "quote_required";
+    const expectedCompositionAvailability = options.phase === "paused" ? "preview_only" : "checkout_ready";
+    if (required.some(item => !onlyTestnet(item) || item?.availability !== expectedCapabilityAvailability) ||
         (composition && (!onlyTestnet(composed) || composed?.id !== composedWorkId ||
-          composed.availability !== expectedAvailability || composed.dependentScoutbookOperation !== "summarize" || composed.maximumSteps !== 2))) {
+          composed.availability !== expectedCompositionAvailability || composed.dependentScoutbookOperation !== "summarize" || composed.maximumSteps !== 2))) {
       throw Error("The capability catalog does not advertise checkout for the requested Testnet flow.");
     }
     return "The catalog advertises the selected Testnet checkout.";
