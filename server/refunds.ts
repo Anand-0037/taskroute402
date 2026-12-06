@@ -21,7 +21,8 @@ import { mirrorAccountNet, mirrorTransferAmount, mirrorContainsSupplierTransfer,
 import { vouchTransferMatches } from "./vouch";
 import { rhizoPayTo } from "./rhizo";
 
-const mirrorEndpoint = "https://testnet.mirrornode.hedera.com/api/v1/transactions/";
+const mirrorTransactions = "https://testnet.mirrornode.hedera.com/api/v1/transactions";
+const mirrorEndpoint = mirrorTransactions + "/";
 const oracleRecipient = "0.0.11716440";
 const refundTransactionDuration = 120;
 const mirrorGraceMs = 60_000;
@@ -108,6 +109,48 @@ async function readTestnetRecord(transaction: string): Promise<unknown> {
     return response.ok ? await response.json() : null;
   } catch {
     return null;
+  }
+}
+
+const maximumValidDurationSeconds = 180;
+const supplierAbsenceGraceMs = 5 * 60_000; // Inside the worker's 12 one-minute probes, so it resolves automatically.
+
+export function supplierWindowClosed(transaction: string, now = Date.now()) {
+  const start = Number(supplierTransactionKey(transaction)?.split("-")[1]);
+  return Number.isSafeInteger(start) && start > 0 && now >= (start + maximumValidDurationSeconds) * 1000 + supplierAbsenceGraceMs;
+}
+
+export async function supplierRecordAbsent(transaction: string, seller: string) {
+  const key = supplierTransactionKey(transaction);
+  const start = Number(key?.split("-")[1]);
+  if (!key || !accountPattern.test(seller) || !Number.isSafeInteger(start) || start <= 0) return false;
+  try {
+    const response = await fetch(mirrorEndpoint + key, { cache: "no-store", redirect: "error", signal: AbortSignal.timeout(refundMirrorTimeoutMs) });
+    await response.body?.cancel();
+    if (response.status !== 404) return false;
+
+    // A 404 only describes what this mirror has indexed. Require its consensus watermark to pass
+    // the latest time the signed transaction could have settled before treating absence as failure.
+    const headResponse = await fetch(mirrorTransactions + "?limit=1&order=desc", {
+      cache: "no-store", redirect: "error", signal: AbortSignal.timeout(refundMirrorTimeoutMs),
+    });
+    if (!headResponse.ok) return false;
+    const head = await headResponse.json() as { transactions?: Array<{ consensus_timestamp?: unknown }> };
+    const timestamp = head.transactions?.[0]?.consensus_timestamp;
+    if (typeof timestamp !== "string" || !/^\d{9,12}\.\d{9}$/.test(timestamp) ||
+        Number(timestamp.split(".")[0]) <= start + maximumValidDurationSeconds + 30) return false;
+
+    const historyUrl = mirrorTransactions + "?account.id=" + seller + "&timestamp=gte:" + (start - 10) + "&limit=100";
+    const historyResponse = await fetch(historyUrl, {
+      cache: "no-store", redirect: "error", signal: AbortSignal.timeout(refundMirrorTimeoutMs),
+    });
+    if (!historyResponse.ok) return false;
+    const history = await historyResponse.json() as { transactions?: Array<{ transaction_id?: unknown }>; links?: { next?: unknown } };
+    return Array.isArray(history.transactions) && !history.links?.next &&
+      !history.transactions.some(row => typeof row.transaction_id === "string" &&
+        supplierTransactionKey(row.transaction_id) === key);
+  } catch {
+    return false;
   }
 }
 
@@ -261,6 +304,13 @@ export async function reconcileSupplierReview(seller: string, unresolved: Unreco
   if (!isVouch && supplierTransferFailed(record, unresolved.supplier_tx, seller, recipient)) {
     await recordReconciledSupplierFailure(unresolved.id, seller, unresolved.supplier_tx);
     return "confirmed-failure";
+  }
+  // A Hedera transaction cannot reach consensus after its valid window (at most 180 seconds) and its ID cannot be
+  // reused. A definitive Mirror Node 404 well after that window means the signed supplier payment never executed.
+  if (record === null && supplierWindowClosed(unresolved.supplier_tx) &&
+      await supplierRecordAbsent(unresolved.supplier_tx, seller)) {
+    await recordReconciledSupplierFailure(unresolved.id, seller, unresolved.supplier_tx);
+    return "never-executed";
   }
   return "unresolved";
 }

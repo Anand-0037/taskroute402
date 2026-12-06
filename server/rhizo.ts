@@ -19,7 +19,7 @@ export function rhizoPrompt(task: string) {
 
 export function rhizoRequest(prompt: string) {
   if (!prompt.trim() || prompt.length > 1000) throw Error("Expected a Rhizo prompt of at most 1000 characters.");
-  return JSON.stringify({ model, messages: [{ role: "user", content: prompt }], max_tokens: 128, stream: false });
+  return JSON.stringify({ model, messages: [{ role: "user", content: prompt }], max_tokens: 1024, stream: false });
 }
 
 export function rhizoCommitment(prompt: string) {

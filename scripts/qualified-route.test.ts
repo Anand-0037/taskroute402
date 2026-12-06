@@ -18,10 +18,13 @@ const acceptedError = /exactly one approved payment term/;
 
 test("accepts raw JSON and standard base64 and passes only the approved term forward", () => {
   const value = challenge({
-    accepts: [null, { ...term, network: "hedera:mainnet" }, { ...term, injected: true, extra: { ...term.extra, injected: true } }],
+    accepts: [null, { ...term, network: "hedera:mainnet" },
+      { ...term, extra: { ...term.extra, injected: true } }],
     extensions: { injected: true },
   });
-  const expected = { requirement: term, paymentRequired: challenge() };
+  // Scalar supplier extras are echoed back (x402 v2 sellers require them).
+  const requirement = { ...term, extra: { ...term.extra, injected: true } };
+  const expected = { requirement, paymentRequired: challenge({ accepts: [requirement] }) };
   assert.deepEqual(readQualifiedChallenge(JSON.stringify(value), policy), expected);
   const base64 = Buffer.from(JSON.stringify(value)).toString("base64");
   assert.deepEqual(readQualifiedChallenge(base64, policy), expected);
@@ -74,4 +77,58 @@ test("refuses incompatible configured policy before handling the header", () => 
   ]) {
     assert.throws(() => readQualifiedChallenge(JSON.stringify(challenge()), { ...policy, ...updates }), /Invalid qualified supplier policy/);
   }
+});
+
+test("keeps a supplier's scalar extra terms so x402 v2 sellers can match the echoed payment", () => {
+  const priced = { ...term, extra: { ...term.extra, usdAtomic: "3000" } };
+  const { requirement } = readQualifiedChallenge(JSON.stringify(challenge({ accepts: [priced] })), policy);
+  assert.equal(requirement.extra.usdAtomic, "3000");
+  assert.equal(requirement.extra.feePayer, term.extra.feePayer);
+  assert.equal(requirement.payTo, term.payTo);
+});
+
+test("rejects extra supplier terms that cannot be echoed exactly", () => {
+  for (const unsupported of [{ context: { nested: true } }, { note: "x".repeat(257) }]) {
+    const priced = { ...term, extra: { ...term.extra, ...unsupported } };
+    assert.throws(() => readQualifiedChallenge(JSON.stringify(challenge({ accepts: [priced] })), policy));
+  }
+  assert.throws(() => readQualifiedChallenge(JSON.stringify(challenge({
+    accepts: [{ ...term, injected: true }],
+  })), policy));
+});
+
+test("a supplier transaction counts as never executed only well after Hedera's maximum valid window", async () => {
+  const { supplierWindowClosed } = await import("../server/refunds");
+  const start = 1_796_559_635;
+  assert.equal(supplierWindowClosed("0.0.7162784-" + start + "-828801385", (start + 180) * 1000), false);
+  assert.equal(supplierWindowClosed("0.0.7162784-" + start + "-828801385", (start + 180) * 1000 + 5 * 60_000), true);
+  assert.equal(supplierWindowClosed("not-a-transaction", Date.now()), false);
+});
+
+test("a missing supplier transaction does not authorize a refund while the mirror lags", async t => {
+  const { supplierRecordAbsent } = await import("../server/refunds");
+  const transaction = "0.0.7162784-1796559611-667353422";
+  let headSeconds = 1796559700;
+  let history: string[] = [];
+  let networkError = false;
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
+    if (networkError) throw Error("mirror unavailable");
+    const url = String(input);
+    if (url.endsWith("/" + transaction)) return new Response(null, { status: 404 });
+    if (url.includes("?limit=1&order=desc")) return Response.json({ transactions: [
+      { consensus_timestamp: headSeconds + ".000000000" },
+    ] });
+    if (url.includes("?account.id=0.0.11730455")) return Response.json({
+      transactions: history.map(transaction_id => ({ transaction_id })), links: { next: null },
+    });
+    throw Error("unexpected mirror request: " + url);
+  });
+  assert.equal(await supplierRecordAbsent(transaction, "0.0.11730455"), false);
+  headSeconds = 1796559900;
+  history = [transaction];
+  assert.equal(await supplierRecordAbsent(transaction, "0.0.11730455"), false);
+  history = [];
+  assert.equal(await supplierRecordAbsent(transaction, "0.0.11730455"), true);
+  networkError = true;
+  assert.equal(await supplierRecordAbsent(transaction, "0.0.11730455"), false);
 });

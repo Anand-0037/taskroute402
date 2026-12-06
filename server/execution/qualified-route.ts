@@ -31,16 +31,29 @@ function approvedUrl(value: string) {
 function approvedTerm(value: unknown, policy: QualifiedRoutePolicy): PaymentRequirements | null {
   const term = record(value);
   const extra = record(term?.extra);
+  const allowedKeys = new Set(["scheme", "network", "asset", "amount", "payTo", "maxTimeoutSeconds", "extra"]);
+  if (!term || Object.keys(term).some(key => !allowedKeys.has(key))) return null;
   if (term?.scheme !== "exact" || term.network !== policy.network ||
       term.asset !== policy.asset || term.payTo !== policy.payTo || extra?.feePayer !== policy.feePayer ||
       (extra.assetTransferMethod !== undefined && extra.assetTransferMethod !== "cryptoTransfer") ||
       typeof term.amount !== "string" || !/^[1-9]\d{0,18}$/.test(term.amount) || BigInt(term.amount) > policy.maxAmount ||
       typeof term.maxTimeoutSeconds !== "number" || !Number.isSafeInteger(term.maxTimeoutSeconds) ||
       term.maxTimeoutSeconds < policy.minTimeoutSeconds || term.maxTimeoutSeconds > policy.maxTimeoutSeconds) return null;
+  // x402 v2 sellers match the echoed `accepted` terms against their own, and require every advertised `extra`
+  // field to be present (e.g. Rhizo's `usdAtomic`). Keep short scalar fields; payee, amount, asset and fee payer
+  // stay pinned to policy and the executor independently checks the signed transfer.
+  const supplierExtra = Object.fromEntries(Object.entries(extra).filter(([key, value]) =>
+    /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key) && key !== "__proto__" &&
+    (typeof value === "string" && value.length <= 256 || typeof value === "boolean" ||
+      typeof value === "number" && Number.isFinite(value))));
+  // Dropping an unsupported field would change the seller's exact accepted terms while still quoting it.
+  if (Object.keys(supplierExtra).length !== Object.keys(extra).length ||
+      Object.keys(supplierExtra).length > 16) return null;
   return {
     scheme: "exact", network: policy.network, asset: policy.asset, amount: term.amount, payTo: policy.payTo,
     maxTimeoutSeconds: term.maxTimeoutSeconds,
     extra: {
+      ...supplierExtra,
       feePayer: policy.feePayer,
       ...(extra.assetTransferMethod === "cryptoTransfer" && { assetTransferMethod: "cryptoTransfer" }),
     },
