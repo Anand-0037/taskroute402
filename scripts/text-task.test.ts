@@ -22,6 +22,15 @@ test("writing jobs keep the original prompt and require a complete, supported te
   assert.equal(rhizoCommitment(rhizoPrompt(translate)!), rhizoCommitment(translate));
 });
 
+test("vague or exact-length text requests ask for a usable brief before quoting", async () => {
+  for (const task of ["A short text job", "Write a 90-word welcome message for new members."]) {
+    const result = await (await quoteRequest({ task, network: "hedera:testnet" })).json();
+    assert.equal(result.kind, "clarify", task);
+    assert.equal(result.quote, undefined);
+    assert.match(result.message, /text|word count/i);
+  }
+});
+
 test("a brief request can name the desired output in everyday language", () => {
   assert.equal(marketBriefPair("Can you get me the current Bitcoin price and explain how to read it?"), "BTC-USD");
   assert.equal(marketBriefPair("A short Ethereum market brief"), "ETH-USD");

@@ -55,7 +55,8 @@ test("a buyer's video request shows public supplier terms and cannot create a pa
   let probes = 0;
   t.mock.method(globalThis, "fetch", async (url: string | URL, options: RequestInit) => {
     if (String(url) !== endpoint) {
-      assert.ok(["api.blocky402.com", "api.testnet.blocky402.com", "facilitator.amnt.io", "spread-agent.vercel.app"].includes(new URL(url).hostname));
+      assert.ok(["api.blocky402.com", "api.testnet.blocky402.com", "facilitator.amnt.io", "spread-agent.vercel.app", "api.rhizo.reza.dev",
+        "usevouch.fly.dev", "scoutbook-agent.fly.dev", "testnet.mirrornode.hedera.com", "mainnet-public.mirrornode.hedera.com"].includes(new URL(url).hostname));
       assert.equal(new Headers(options.headers).has("payment-signature"), false);
       return new Response(null, { status: 503 });
     }
@@ -67,10 +68,14 @@ test("a buyer's video request shows public supplier terms and cannot create a pa
     assert.doesNotMatch(String(options.body), /unannounced/i);
     return challenge();
   });
+  // An ordinary request gets a multi-agent job plan. Its video price comes from the fixed public probe, never the brief.
   const ordinary = await (await quoteRequest({ task })).json();
+  assert.equal(ordinary.kind, "job-plan");
   assert.equal(ordinary.videoSupplierOffer, undefined);
   assert.equal(ordinary.quote, undefined);
-  assert.equal(probes, 0);
+  assert.doesNotMatch(JSON.stringify(ordinary.plan.steps.map((step: { agent: string; endpoint: string }) => [step.agent, step.endpoint])), /unannounced/i);
+  assert.equal(ordinary.plan.steps.find((step: { id: string }) => step.id === "video")?.costUsd, 3.15);
+  assert.ok(probes <= 1);
   const [testnet, mainnet, spec, plan] = await Promise.all([
     quoteRequest({ task, maxPrice: "1000", deadline: "hour", checkVideoSupplier: true }).then(response => response.json()),
     quoteRequest({ task, network: "hedera:mainnet", checkVideoSupplier: true }).then(response => response.json()),

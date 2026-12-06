@@ -114,7 +114,7 @@ test("searches the selected directory while excluding mismatched networks and un
   [{ endpoint: "https://example.org/feed", network: "hedera:mainnet", amountAtomic: "200" }]);
   assert.equal(String(fetcher.mock.calls[0].arguments[0]), "https://api.blocky402.com/discovery/resources?limit=100&offset=0&network=hedera%3Amainnet");
   assert.equal((await GET(new Request("http://localhost/api/catalog?network=ethereum"))).status, 400);
-  assert.equal(fetcher.mock.callCount(), 5);
+  assert.equal(fetcher.mock.callCount(), 7);
 });
 
 test("combines source evidence, skips mismatched offers, and confirms a live quote without payment", async context => {
@@ -221,14 +221,6 @@ test("returns indexed same-network leads inside the original unfulfillable reque
     assert.deepEqual(result.supplierDiscovery.steps[0].listings.map((item: { endpoint: string }) => item.endpoint),
       ["https://search.example/" + network]);
   }
-  const videoResponse = await quoteRequest({ task: "Create a UGC video with captions for " + privateDomain });
-  const video = await videoResponse.json();
-  assert.equal(video.kind, "unavailable");
-  assert.equal(video.quote, undefined);
-  assert.equal(videoResponse.headers.has("payment-required"), false);
-  assert.deepEqual(video.supplierDiscovery.steps.map((step: { query: string }) => step.query),
-    ["video generation", "transcription"]);
-  assert.equal(video.supplierDiscovery.steps[1].offers, 0);
   const generic = await (await quoteRequest({ task: "Compress a PDF." })).json();
   assert.equal(generic.kind, "unavailable");
   assert.equal(generic.quote, undefined);
@@ -236,8 +228,17 @@ test("returns indexed same-network leads inside the original unfulfillable reque
   assert.deepEqual(generic.supplierDiscovery.steps[0].listings.map((item: { endpoint: string }) => item.endpoint),
     ["https://pdf.example/hedera:testnet"]);
   assert.ok(fetcher.mock.callCount() > 0);
+  // Indexed discovery never contacts the listed suppliers.
   assert.equal(fetcher.mock.calls.some(call => ["video.example", "search.example", "pdf.example", privateDomain, "api.x402video.com", "api.rhizo.reza.dev"].includes(
     new URL(String(call.arguments[0])).hostname)), false);
+  // A big job returns a multi-agent plan. Live prices use fixed public samples; the brief never leaves TaskRoute
+  // (the fetch mock above rejects any URL or body containing the private domain).
+  const videoResponse = await quoteRequest({ task: "Create a UGC video with captions for " + privateDomain });
+  const video = await videoResponse.json();
+  assert.equal(video.kind, "job-plan");
+  assert.equal(video.quote, undefined);
+  assert.equal(videoResponse.headers.has("payment-required"), false);
+  assert.equal(fetcher.mock.calls.some(call => new URL(String(call.arguments[0])).hostname === privateDomain), false);
 });
 
 test("stops repeated catalog pages and preserves earlier findings", async context => {

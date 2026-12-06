@@ -6,7 +6,7 @@ import { networkExchangeRate } from "./network-exchange-rate";
 import { isTextDraft, passageTask } from "../lib/text-task";
 import { discoveryAlternative } from "./task-followup";
 import { findOutcomeSuppliers, findSubcontractLeads } from "./outcome-discovery";
-import { domainLookupClarification, explanationPrompt, isFreeLookup, isRhizoRequest, requestKind, requestNetworkHint, splitLookupRequest, withoutRequestNetwork } from "../lib/request-kind";
+import { domainLookupClarification, explanationPrompt, generalTextPrompt, isFreeLookup, isRhizoRequest, requestKind, requestNetworkHint, splitLookupRequest, withoutRequestNetwork } from "../lib/request-kind";
 import { publicCheckoutBlocker } from "./checkout-readiness";
 import { checkoutUpstream, relayCheckout } from "./checkout-upstream";
 import { getSupplierQuote, requestedMarketPairs } from "./worker-supplier";
@@ -24,6 +24,8 @@ import { orderReserve, sellerJobCost } from "./treasury";
 import { readRhizoQuote, rhizoCommitment, rhizoProbe, rhizoPrompt, rhizoSpendCap } from "./rhizo";
 
 import { requestsVideo, videoCheckoutUnavailable } from "../lib/video-task";
+import { jobTemplate } from "../lib/job-plan";
+import { planJob } from "./job-plan";
 import { checkVideoSupplierOffer } from "./video-supplier";
 import { composedWorkId } from "../lib/composed-work";
 import { planComposedWork, priceComposedWork } from "./composed-work";
@@ -125,6 +127,11 @@ export async function quoteRequest(input: unknown, useRemoteCheckout = false): P
       (confirmTestnet && (selectedNetwork !== "hedera:mainnet" || kind !== "order")))) {
     return response({ kind: "invalid", message: "Testnet confirmation applies only to a Mainnet order request." }, 400);
   }
+  // Big jobs (e.g. a UGC video ad) are staffed with several live x402 agents and sold at one price.
+  if (!isChatRequest && !confirmTestnet && checkVideoSupplier !== true && jobTemplate(brief)) {
+    const plan = await planJob(brief).catch(() => null);
+    if (plan) return response({ kind: "job-plan", network: selectedNetwork, message: plan.verdict, plan });
+  }
   if (mixed && mixed.kind !== "ready") {
     if (mixed.kind === "unavailable") return unavailableWithDiscovery(brief, selectedNetwork, mixed);
     return response(mixed);
@@ -221,8 +228,21 @@ export async function quoteRequest(input: unknown, useRemoteCheckout = false): P
     thresholdDirection: undefined,
   } : isChatRequest || composed ? null : planMarketTask(orderTask));
   if (!scoutbook && !composed && !plan && !chatPrompt) {
+    if (/^(?:(?:i (?:need|want)|please do)\s+)?(?:a |one )?(?:short )?(?:text|writing) (?:job|task|request)[.!?]?$/i.test(task.trim())) {
+      return response({ kind: "clarify", message: "What text should TaskRoute write? Include the audience, purpose, and tone. For example: Write a short welcome message for new members of our team." });
+    }
+    if (/^(?:write|draft|compose)\b/i.test(task.trim()) && /\b\d{1,3}[- ]words?\b/i.test(task) &&
+        /\b(?:welcome|message|email|note|invitation|intro|blurb|greeting)\b/i.test(task)) {
+      return response({ kind: "clarify", message: "TaskRoute can draft short text, but cannot verify an exact word count yet. Remove the word count and describe the audience and tone." });
+    }
     const marketQuestion = marketClarification(orderTask);
     if (marketQuestion) return response({ kind: "clarify", ...marketQuestion });
+    // No specialised route claimed the work: subcontract open-ended text work to the approved text supplier.
+    // The stored task keeps the "Ask Rhizo:" form so existing workers fulfill it unchanged.
+    const generalPrompt = mixed ? null : generalTextPrompt(task);
+    if (generalPrompt && process.env.TASKROUTE_RHIZO_TESTNET === "true") {
+      return quoteRequest({ ...(input as object), task: "Ask Rhizo: " + generalPrompt }, useRemoteCheckout);
+    }
     const discovery = discoveryAlternative(task);
     return unavailableWithDiscovery(brief, selectedNetwork, discovery ?? {
       message: "No approved route could fulfill the full request. What result do you need most?",
