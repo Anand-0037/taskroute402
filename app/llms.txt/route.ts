@@ -15,6 +15,7 @@ export function GET() {
       `- [${label}](${url(page)}): ${description} Example task: ${exampleTask}.`),
     `- [Endpoint guide](${url("/docs")}): Copyable requests, example responses and errors, plus recovery steps.`,
     `- [OpenAPI](${url("/openapi.json")}): Request and response schemas for all commerce routes.`,
+    `- [Discover suppliers for a task](${url("/capabilities/x402-directory")}): POST query, network and optional includeWeb to /api/discovery. Indexed offers carry payment-term evidence. Public web leads are separate and unverified.`,
     `- [Search the Hedera x402 catalog](${url("/api/catalog")}): Free listings from public catalogs, operator manifests, and unsigned supplier challenges. Set network to hedera:testnet or hedera:mainnet and use q for optional keywords.`,
     `- [Capabilities API](${url("/api/capabilities")}): Approved capabilities and the active quote endpoint.`,
     "",

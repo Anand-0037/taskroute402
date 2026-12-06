@@ -71,7 +71,18 @@ test("the quote API publishes the buyer's scoped outcome before checkout", async
   assert.match(result.freshnessNote, /comparison uses the supplier's reported price/);
   assert.equal(mock.mock.callCount(), 1);
 
+  const ageConstrained = await quoteRequest({
+    task: "Get the ETH/USD price, not older than 30 seconds", maxPrice: "1", deadline: "hour",
+  });
+  const clarification = await ageConstrained.json();
+  assert.equal(clarification.kind, "clarify");
+  assert.match(clarification.message, /cannot guarantee the market price's age/);
+  assert.deepEqual(clarification.alternatives, [{ label: "ETH/USD", task: "Get a current ETH/USD market snapshot" }]);
+  assert.equal(clarification.quote, undefined);
+  assert.equal(mock.mock.callCount(), 1);
+
   const unsupported = await quoteRequest({ task: task + " and trade for me", maxPrice: "1", deadline: "hour" });
   assert.equal((await unsupported.json()).kind, "unavailable");
   assert.equal(mock.mock.callCount(), 1);
 });
+

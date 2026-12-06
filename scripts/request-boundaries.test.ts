@@ -1,3 +1,4 @@
+import { POST as quotePost } from "../app/api/quote/route";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { quoteRequest } from "../server/quotes";
@@ -67,6 +68,12 @@ test("the checkout relay retains x402 headers and stops at the pinned host", asy
     assert.equal(init?.body, '{"accountId":"0.0.12"}');
     assert.equal(init?.redirect, "error");
     assert.equal(new Headers(init?.headers).has("cookie"), false);
+    upstream.mock.mockImplementationOnce(async () => Response.json({ message: "No payment was submitted." },
+      { status: 503, headers: { "Retry-After": "10" } }));
+    const paused = await relayCheckout(path);
+    assert.equal(paused.status, 503);
+    assert.equal(paused.headers.get("retry-after"), "10");
+    assert.equal((await paused.json()).message, "No payment was submitted.");
     process.env.TASKROUTE_CHECKOUT_UPSTREAM = "https://example.org";
     assert.equal(checkoutUpstream(), null);
     await assert.rejects(relayCheckout(path), /unavailable/);
@@ -119,4 +126,17 @@ test("permanent checkout uses one explicitly pinned hosting or project hostname"
       else process.env[key] = value;
     });
   }
+});
+
+test("rejects oversized quote bodies before parsing them", async () => {
+  const oversized = await quotePost(new Request("http://localhost/api/quote", {
+    method: "POST",
+    body: JSON.stringify({ task: "€".repeat(5500) }),
+  }));
+  assert.equal(oversized.status, 413);
+  assert.equal((await oversized.json()).kind, "invalid");
+  const invalid = await quotePost(new Request("http://localhost/api/quote", {
+    method: "POST", body: "{",
+  }));
+  assert.equal(invalid.status, 400);
 });

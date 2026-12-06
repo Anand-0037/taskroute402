@@ -25,3 +25,4 @@
   .shell { width: calc(100% - 32px); }
   .cards { grid-template-columns: minmax(0, 1fr); padding-top: 18px; }
 }
+

@@ -89,7 +89,10 @@ async function readLedgerReferences(seller: string, selectedOrder?: string) {
     "SELECT id,pair,status,amount,pay_to,buyer_account,payment_tx,settlement_verified," +
     "supplier_tx,supplier_intent,supplier_cost,COALESCE(to_jsonb(o)->>'supplier_provider','oracle7') AS supplier_provider," +
     "to_jsonb(o)->>'supplier_spend_atomic' AS supplier_spend_atomic,refund_tx,refund_amount,refund_fee,updated_at," +
-    "(to_jsonb(o)->>'delivered_at')::timestamptz AS delivered_at,to_jsonb(o)->>'subcontract_kind' AS subcontract_kind " +
+    "(to_jsonb(o)->>'delivered_at')::timestamptz AS delivered_at,to_jsonb(o)->>'subcontract_kind' AS subcontract_kind, " +
+    "to_jsonb(o)->'market_plan'->'conditionalVerification' AS conditional_policy, " +
+    "to_jsonb(o)->'conditional_decision' AS conditional_decision, to_jsonb(o)->'result'->>'conditionalOutcome' AS conditional_outcome, " +
+    "to_jsonb(o)->'result'->'confirmation' AS conditional_confirmation, to_jsonb(o)->>'supplier_budget' AS supplier_budget " +
     "FROM taskroute_orders o WHERE pay_to=$1 AND (payment_tx IS NOT NULL OR supplier_tx IS NOT NULL OR refund_tx IS NOT NULL)";
   const unmatchedQuery =
     "SELECT order_id,transaction_id,seller,buyer,amount,consensus_at,recorded_at," +
@@ -110,7 +113,7 @@ async function readLedgerReferences(seller: string, selectedOrder?: string) {
         "to_regclass('taskroute_failed_refunds') IS NOT NULL AS \"archivedRefunds\"",
       );
       if (schema.subcontracts) {
-        const composite = orders.filter(order => order.subcontract_kind != null);
+        const composite = orders.filter(order => order.subcontract_kind === "market_brief");
         const byId = new Map(composite.map(order => [order.id, order]));
         for (let index = 0; index < composite.length; index += 250) {
           const ids = composite.slice(index, index + 250).map(order => order.id);

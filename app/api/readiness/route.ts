@@ -2,7 +2,7 @@ import { inspectCheckout } from "@/server/checkout-readiness";
 import { catalogRecentlyAvailable } from "@/server/catalog";
 import { orderDatabasePool } from "@/server/orders";
 import { checkoutUpstream, relayCheckout } from "@/server/checkout-upstream";
-import { workerHealth, workerProtocolVersion } from "@/server/worker-readiness";
+import { conditionalWorkerAccepting, workerHealth, workerProtocolVersion } from "@/server/worker-readiness";
 import { releaseCommit, reportReadinessError } from "@/server/readiness-observations";
 
 export const runtime = "nodejs";
@@ -13,10 +13,15 @@ export async function GET() {
     try {
       const originReadiness = await (await relayCheckout("/api/readiness")).json();
       const { databaseReady, catalogFresh, dependencies, workerReady, workerLive, workerQueueProgressAt,
-        workerHeartbeatAt, checkoutAvailable, rhizoCheckoutAvailable, testnetCheckoutBlocker } = originReadiness;
+        workerHeartbeatAt, checkoutAvailable, rhizoCheckoutAvailable, testnetCheckoutBlocker, operatingCostConfigured } = originReadiness;
+      const checkoutSha = releaseCommit(originReadiness.version ?? null);
+      const conditionalReady = originReadiness.conditionalCheckoutAvailable?.testnet === true &&
+        originReadiness.release?.requiredWorkerProtocol === workerProtocolVersion && version !== null && checkoutSha === version;
       return Response.json({ databaseReady, catalogFresh, dependencies, workerReady, workerLive, workerQueueProgressAt,
-        workerHeartbeatAt, checkoutAvailable, rhizoCheckoutAvailable, testnetCheckoutBlocker, version, release: {
-        webSha: version, checkoutSha: releaseCommit(originReadiness.version ?? null),
+        conditionalCheckoutAvailable: { testnet: conditionalReady, mainnet: false },
+        workerHeartbeatAt, checkoutAvailable, rhizoCheckoutAvailable, testnetCheckoutBlocker,
+        operatingCostConfigured: operatingCostConfigured === true, version, release: {
+        webSha: version, checkoutSha,
         requiredWorkerProtocol: workerProtocolVersion,
         checkoutWorkerProtocol: originReadiness.release?.requiredWorkerProtocol ?? null,
         workerProtocols: originReadiness.release?.workerProtocols ?? [],
@@ -73,6 +78,7 @@ export async function GET() {
   }
   return Response.json({
     version,
+    operatingCostConfigured: /^\d{1,12}$/.test(process.env.TASKROUTE_JOB_COST_TINYBARS ?? ""),
     dependencies: { database: databaseState, catalogStorage, worker: workerState,
       sellerReserve: checks.reserve, facilitator: checks.facilitator },
     release: { webSha: version, checkoutSha: checkoutUpstream() ? null : version,
@@ -88,6 +94,7 @@ export async function GET() {
     workerLive: { testnet: health?.live ?? false, mainnet: false },
     workerQueueProgressAt: { testnet: health?.queueProgressAt ?? null, mainnet: null },
     checkoutAvailable: { testnet: testnetBlocker === null, mainnet: false },
+    conditionalCheckoutAvailable: { testnet: testnetBlocker === null && health !== null && conditionalWorkerAccepting(health), mainnet: false },
     rhizoCheckoutAvailable: { testnet: testnetBlocker === null && health?.rhizoReady === true &&
       process.env.TASKROUTE_RHIZO_TESTNET === "true", mainnet: false },
     testnetCheckoutBlocker: testnetBlocker,

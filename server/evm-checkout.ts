@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { verifyMessage } from "ethers";
 import { evmAddress, evmChain, evmHash, evmIntentMessage, evmPaymentData } from "@/lib/evm-checkout";
 import { accessToken, findEvmIntent, findOrder, publicOrderStatus, recordEvmPayment, reserveCheckout } from "./orders";
-import { workerReady } from "./worker-readiness";
+import { krakenAvailable } from "./kraken";
+import { orderWorkerReady } from "./worker-readiness";
 import { mirrorTransferAmount } from "./worker-supplier";
 
 const mirror = "https://testnet.mirrornode.hedera.com/api/v1";
@@ -49,7 +50,7 @@ export async function evmPaymentTerms(id: string) {
   if (order.status !== "quoted" || order.expires_at.getTime() <= Date.now()) {
     return reply({ message: "Find services again for a fresh quote." }, 410);
   }
-  if (!await workerReady(order.pay_to, (order.supplier_provider === "rhizo" || order.subcontract_kind === "market_brief"))) {
+  if (!await orderWorkerReady(order)) {
     return reply({ message: "Fulfillment is offline. No payment was requested." }, 503);
   }
   const seller = await mirrorGet("/accounts/" + order.pay_to);
@@ -69,7 +70,7 @@ export async function evmCheckout(request: Request, id: string) {
     }
     const intent = validEvmPreparation(id, order.amount, body);
     if (!intent) return reply({ message: "Confirm the checkout preparation signature in the paying wallet." }, 400);
-    if (!await workerReady(order.pay_to, (order.supplier_provider === "rhizo" || order.subcontract_kind === "market_brief"))) {
+    if (!await orderWorkerReady(order)) {
       return reply({ message: "Fulfillment is offline. No payment was requested." }, 503);
     }
     const [seller, buyer] = await Promise.all([
@@ -85,6 +86,9 @@ export async function evmCheckout(request: Request, id: string) {
     if (buyerBalance === null) return evmUnavailable();
     if (buyerBalance < BigInt(order.amount)) {
       return reply({ message: "Add test HBAR to this wallet before preparing payment." }, 409);
+    }
+    if (order.subcontract_kind === "conditional_market" && !await krakenAvailable()) {
+      return reply({ message: "Kraken is temporarily unavailable. No payment was requested." }, 503);
     }
     if (!await reserveCheckout(order, "evm", intent)) {
       return reply({ message: "No checkout was reserved. Finish any pending payment or try a fresh quote in a few minutes." }, 409);

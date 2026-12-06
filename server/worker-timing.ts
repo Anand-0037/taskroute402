@@ -31,7 +31,7 @@ const refundFailureWriteMs = orderDbConnectTimeoutMs + 7 * orderDbQueryTimeoutMs
 // Each span ends at a completed queue checkpoint in scripts/worker.ts or its work
 // handlers. These are awaited I/O budgets; exceeding one does not restart a payment.
 export const workerProgressPhasesMs = {
-  housekeeping: workerIdleMs + identityMirrorTimeoutMs + 2 * dbOperationMs,
+  housekeeping: workerIdleMs + identityMirrorTimeoutMs + 3 * dbOperationMs,
   buyerReconciliation: 3 * dbOperationMs + buyerMirrorTimeoutMs,
   supplierPreparation: 3 * dbOperationMs + Math.max(rhizoQuoteTimeoutMs, oracleQuoteMs, vouchQuoteMs),
   supplierPurchase: supplierPurchaseTimeoutMs + 2 * dbOperationMs,

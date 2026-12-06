@@ -1,6 +1,6 @@
 # TaskRoute 402
 
-TaskRoute lets people and agents request a USD crypto market snapshot, approve a fixed price on Hedera testnet, and receive the result after the seller agent buys the upstream snapshot. Buyers can also ask for a one-time USD threshold comparison based on the delivered snapshot. The current release uses Oracle7 for HBAR, BTC, ETH, SOL, and USDC.
+TaskRoute is a subcontracting agent for people and independent agents. It quotes supported jobs at a fixed price on Hedera testnet, buys approved supplier inputs from its own account, and delivers the result with payment evidence. The conditional BTC/USD capability buys an Oracle7 confirmation only when a timestamped Kraken trade satisfies the buyer's rule. The directory and Hedera network-rate tools are free.
 
 ## Demo and testnet evidence
 
@@ -23,11 +23,23 @@ Select Hedera testnet or mainnet, then search the supplier directory by capabili
 
 Discovery combines Blocky402 and AMNT Bazaar by network, the Spread operator manifest on testnet, and read-only unsigned Rhizo challenge checks. Each result distinguishes advertised terms from a 402 challenge and reports incomplete or unavailable sources. The probes use fixed public examples. Buyer requests stay inside TaskRoute. Discovery neither signs nor settles payments, and an unsigned quote does not establish delivery. Paid execution uses only approved testnet routes. With DATABASE_URL configured, TaskRoute retains one independently refreshed catalog snapshot per network and reuses observations for up to a minute. Run npm run catalog:refresh for one full refresh, or add -- --watch to refresh both networks in a dedicated process every minute. The command does discovery only.
 
+For task-based discovery, open the supplier search or send:
+
+```sh
+curl -sS "$TASKROUTE_URL/api/discovery" \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"find an API for crypto market prices","network":"hedera:testnet","includeWeb":false}'
+```
+
+TaskRoute searches indexed offers on the selected network using the request and related capability terms. A named domain stays part of all indexed filters. The response keeps the catalog evidence and CSV apart from optional public web leads. GitHub can surface public repositories without an API key. With explicit opt-in and a configured daily allowance, Firecrawl can search the broader web and an OpenAI model can suggest additional terms. External providers receive only the public research query. A discovered link never enters checkout on its own. The worker uses its existing approved suppliers and rechecks their x402 terms before payment.
+
+Keep provider keys on the server. Set `TASKROUTE_DISCOVERY_EXTERNAL_PER_DAY` to a positive cap before enabling paid providers. The shared PostgreSQL database counts admitted requests once per UTC day across web instances. Omit credentials if you only want free sources.
+
 ## Architecture
 
 The Next.js app serves the buyer interface, quote API, checkout, and protected order results. PostgreSQL holds quotes, confirmed settlements, supplier attempts, results, and refunds. The browser and external buyer agent share the same checkout and order records. A separate Node.js seller worker reconciles interrupted checkouts against Hedera Mirror Node, claims confirmed orders, purchases the approved supplier input, and records the result. Native checkout records the submitted payment and waits for the testnet Mirror Node to confirm its reference, parties, amount, asset and order memo. A facilitator success alone cannot start fulfillment. A payment whose details cannot be verified stays pending. A failed supplier payment can proceed to refund when Hedera confirms the original transfer failed for insufficient balance and neither party moved funds. Supplier payments with missing or ambiguous evidence stay in review.
 
-The worker removes prompts and request hashes from unused expired Rhizo quotes. Prepared MetaMask quotes retain them until their delivery deadline so a late-indexed, timely payment can still be fulfilled. Pending and paid orders retain the input for fulfillment and reconciliation.
+The worker removes prompts and request hashes from unused expired Rhizo quotes. It removes never-prepared unpaid quotes after a day. Prepared checkouts and recorded payment evidence are kept for recovery. The quote API caps bodies at 16 KiB and can return 429 with Retry-After when quote capacity is full. Prepared MetaMask quotes retain them until their delivery deadline so a late-indexed, timely payment can still be fulfilled. Pending and paid orders retain the input for fulfillment and reconciliation.
 
 ### Hosted setup
 
@@ -36,8 +48,12 @@ GET /api/readiness reports the database, catalog, worker and testnet checkout st
 | Service | Runtime | Required configuration |
 | --- | --- | --- |
 | Vercel web app | Next.js on Node.js 22 | Set `DATABASE_URL`, `HEDERA_SELLER_ACCOUNT_ID`, `ORDER_ACCESS_SECRET`, `TASKROUTE_ORIGIN`, and `TASKROUTE_PUBLIC_URL`. Set `NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID` before building if the browser needs WalletConnect. |
-| Render background worker | Node.js 22, build with `npm ci --include=dev`, start with `npm run worker` | Set `DATABASE_URL`, `HEDERA_SELLER_ACCOUNT_ID`, `HEDERA_NETWORK=hedera:testnet`, and `HEDERA_SELLER_PRIVATE_KEY`. Put the seller signer in the worker environment only. |
-| Durable PostgreSQL | One database for both processes | Use connection URLs reachable from the respective hosts, with the database provider's TLS settings. Both connection roles need to be able to initialize the order schema. The worker uses PostgreSQL as its queue. |
+| Fulfillment worker | Node.js 22, install with `npm ci --include=dev`, start with `npm run worker` | Set `DATABASE_URL`, `HEDERA_SELLER_ACCOUNT_ID`, `HEDERA_NETWORK=hedera:testnet`, and `HEDERA_SELLER_PRIVATE_KEY`. Put the seller signer in the worker environment only. |
+| Neon PostgreSQL | One shared database for checkout and fulfillment | The Vercel app uses the pooled TLS connection. Point the worker at the same database. Both connection roles need to be able to initialize the order schema. The worker uses PostgreSQL as its queue. |
+
+The current testnet worker runs on the operator's Windows machine. That machine must stay awake and online while taking orders. For a continuously available deployment, run the same worker on an always-on host.
+
+Check the Neon project's compute allowance and restore window before operating around the clock. Queue polling and heartbeats keep the database active even when nobody has placed an order. [Neon compute usage](https://neon.com/docs/introduction/plans)
 
 Set `TASKROUTE_ORIGIN` and `TASKROUTE_PUBLIC_URL` to the same public HTTPS origin. The former sets the resource URL signed by x402 clients. Enable `TASKROUTE_ALLOW_INDEXING=true` on the public release when its canonical hostname is ready.
 
@@ -49,7 +65,7 @@ When Vercel connects directly to the shared database, the worker needs no public
 npm run worker -- --check "$QUOTE_ID"
 ```
 
-This verifies that the worker can see that quote in PostgreSQL and that its private key matches the active seller account on Hedera testnet. The check never starts the worker loop, signs a payment, or sends funds. Checkout requires the same compatible worker instance to have a heartbeat from the last 60 seconds and recent queue progress. The current 70-second progress limit covers the longest bounded I/O phase of 47.5 seconds and up to 22 seconds to publish its checkpoint. A stalled worker can remain visible as live while checkout is paused. Rhizo also requires progress from a worker with the Rhizo capability. Read-only quote previews and recovery of existing payments remain available when the worker is unavailable. Deploy the web and worker together with protocol v5 for new subcontract orders.
+This verifies that the worker can see that quote in PostgreSQL and that its private key matches the active seller account on Hedera testnet. The check never starts the worker loop, signs a payment, or sends funds. Checkout requires the same compatible worker instance to have a heartbeat from the last 60 seconds and recent queue progress. The current 70-second progress limit covers the longest bounded I/O phase of 47.5 seconds and up to 22 seconds to publish its checkpoint. A stalled worker can remain visible as live while checkout is paused. Rhizo also requires progress from a worker with the Rhizo capability. Read-only quote previews and recovery of existing payments remain available when the worker is unavailable. Deploy the web and worker together with protocol v6 for conditional market orders. Retire v5 workers before opening conditional checkout. Confirm that conditionalCheckoutAvailable.testnet is true and that the web, checkout and accepting worker SHAs match. Conditional checkout stays at preview when an old worker is still reporting in, a build SHA is missing, or the worker is running another build. On rollback, drain or reconcile any accepted conditional orders with a v6 worker first.
 
 Render's continuous background worker requires a paid compute plan. A free web service can sleep after 15 minutes of inactivity, so use a continuously running worker during judging. [Render free-tier limits](https://render.com/docs/free)
 
@@ -104,11 +120,17 @@ The local paid smoke-test command requires an explicitly authorized limit throug
 
 Run `node --import tsx scripts/refund-review.ts inspect <order-id>` with the operator database and testnet seller account configured. Inspection reads the original transaction evidence. An exact indexed failure showing no principal movement can qualify for one operator-authorized replacement. The original transaction and charged fee stay in the ledger. The replacement shares the original refund fee cap. A missing, ambiguous or duplicate-only record keeps the original attempt on hold.
 
+## Conditional BTC/USD verification
+
+Try “Check if BTC/USD is below $50,000 and buy confirmation only if Kraken meets the condition.” This is a one-time test, with strict above or below comparisons. The fixed buyer quote covers the maximum Oracle7 branch. After buyer settlement, TaskRoute checks a recent, timestamped Kraken BTC/USD trade. If the rule is false, the worker delivers without buying a supplier input. If the rule is true, it saves that decision and attempts at most one Oracle7 purchase. Readings on opposite sides of the threshold produce a delivered Hold for review result. An unavailable required input follows the order's refund policy after any uncertain payment is reconciled. Oracle7 retrieval time and market observation time are reported separately.
+
+The receipt and ledger distinguish confirmed supplier spend, unused budget, seller-paid fees and contribution before operating costs. A skipped order can earn a testnet receipt but provides no evidence of a paid supplier input. The order exporter keeps buyer classification and on-chain evidence separate.
+
 ## Economics and evidence
 
-Each offer includes the live supplier price, configured operating cost, recent refund losses per completed order, and the greater of a 20% contribution on successful delivery costs or a 0.005 test HBAR floor. The loss allowance uses at most 30 delivered or refunded orders from the last 30 days. The amount is fixed once quoted. The quote separates the supplier estimate, configured operating cost, expected refund losses and expected contribution. These are testnet estimates. The worker rechecks supplier terms before it buys. The order ledger recognizes a testnet receipt after delivery. It also records confirmed supplier costs and refunds. An observed supplier debit still counts as a cost when no usable result was delivered.
+Each offer includes the live supplier price, configured operating cost, recent refund losses per completed order, and the greater of a 20% contribution on successful delivery costs or a 0.005 test HBAR floor. The loss allowance uses at most 30 finalized orders from the last 30 days. It divides observed supplier and fee losses from refunds across successful deliveries. Until there is a delivered order, the quote reserves the observed losses against the next delivery. The amount is fixed once quoted. The quote separates the supplier estimate, configured operating cost, expected refund losses and expected contribution. These are testnet estimates. The worker rechecks supplier terms before it buys. The order ledger recognizes a testnet receipt after delivery. It also records confirmed supplier costs and refunds. An observed supplier debit still counts as a cost when no usable result was delivered.
 
-Before quoting and again before checkout, the app checks the seller's Hedera testnet HBAR balance. It allocates enough for the supplier, the buyer's principal and a possible refund fee. The checkout reservation is serialized per seller to prevent concurrent orders from claiming the same balance. A successful order must retain at least 0.005 HBAR after supplier cost and the configured seller job cost. Set TASKROUTE_JOB_COST_TINYBARS on the web service to cover per-job expenses. An unset cost is excluded from the estimate and is shown as unconfigured. The quote stores the configured operating cost and refund allowance. Checkout reserves the higher of the stored operating cost and the current estimate. The approved successful payment routes have separate network fee payers. The refund fee cap is 0.05 HBAR per order and is kept as reserve, so a lightly funded seller may decline even when the markup is positive.
+Before quoting and again before checkout, the app checks the seller's Hedera testnet HBAR balance. It allocates enough for the supplier, the buyer's principal and a possible refund fee. The checkout reservation is serialized per seller to prevent concurrent orders from claiming the same balance. A successful order must retain at least 0.005 HBAR after supplier cost and the configured seller job cost. Set TASKROUTE_JOB_COST_TINYBARS on the checkout host from measured costs. Include variable inference and compute, and allocate recurring infrastructure and support costs across expected completed orders. Preserve real-currency bills and the conversion used to estimate the test-HBAR equivalent. Set zero only if measured costs support it. Readiness reports whether a value is configured. An unset cost is excluded from the quote estimate and is shown as unconfigured. The quote stores the configured operating cost and refund allowance. Checkout uses the higher of the stored operating cost and the current estimate. If that would cut into the quote’s refund-loss allowance or minimum contribution, it stops before payment. The optional Vouch route also checks uncommitted test USDC before selection, then checks capacity again under the checkout lock. The approved successful payment routes have separate network fee payers. The refund fee cap is 0.05 HBAR per order and is kept as reserve, so a lightly funded seller may decline even when the markup is positive.
 
 ### Export the demo-period ledger
 
@@ -120,6 +142,8 @@ npm run --silent demo:ledger -- --from 2026-12-04T15:00:00Z --to 2026-12-04T18:0
 ```
 
 The export includes HashScan links, principal transfers, network fees split by payer, and unresolved references. Cash movements use consensus time. Earned testnet receipts use the recorded delivery time. A window can contain a cash receipt and the delivery can fall in a later window. The net transfer movement excludes operating costs and is not a profit figure. A legacy order with no recorded delivery timestamp is shown for reconciliation and does not contribute to recognized receipts. The report covers recorded TaskRoute order transactions for this seller. Treasury funding and direct supplier probes outside those orders are outside its scope. Separately recorded MetaMask deposits and their verified refunds are shown independently of earned receipts. Unmatched deposits remain refund liabilities until reconciled.
+
+For each reconciled delivered or refunded HBAR order, the export reports earned receipts, supplier debits, seller-paid network fees and contribution before operating expenses. A refunded order can show a loss even when all buyer principal was returned. Open orders, orders with incomplete transfer evidence, and mixed-asset orders stay out of the contribution total. Use the full order window to include payments made before delivery. The report keeps operating expenses and testnet cash movements separate.
 
 - Use `--counterparties` with a private JSON array of records containing `orderId`, `classification` (`builder-controlled` or `independent-attested`), and an `evidence` note. Unlabeled orders remain unclassified. Attestation text stays out of the export. Testnet receipts are never real revenue.
 - Add `--builder-accounts` with a private JSON array of numeric Hedera IDs. Matching buyers are classified as builder-controlled even if an attestation labels them independent. The seller's own account is always treated as builder-controlled.

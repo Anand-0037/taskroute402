@@ -16,7 +16,9 @@ test("sets quotes from delivery cost and a margin floor rather than a fixed mark
   }
 });
 
-test("rounds refund costs up per settled order without adding buyer principal", () => {
+test("allocates refund losses only to deliveries that earn revenue", () => {
   assert.equal(averageRefundLoss(0n, 0n), 0n);
+  assert.equal(averageRefundLoss(1_240_000n, 0n), 1_240_000n);
   assert.equal(averageRefundLoss(1_240_000n, 3n), 413_334n);
+  assert.equal(quotePrice(1_000_000n, averageRefundLoss(1_240_000n, 1n), 0n), 2_740_000n);
 });

@@ -47,17 +47,17 @@ test("a combined market and sentiment request never opens checkout for only the 
   const upstream = context.mock.method(globalThis, "fetch", async () => {
     throw new Error("An unsupported order must not check a supplier");
   });
-  for (const task of [
-    "Get current BTC/USD price and summarize recent Bitcoin news sentiment",
-    "Get current BTC/USD price with a maximum age of 5 minutes",
-    "Get current BTC/USD price within the past 60 seconds",
-    "Get the BTC/USD market snapshot and add tomorrow's price forecast",
-    "Get a market price for ETH and produce a video with captions",
+  for (const [task, expected] of [
+    ["Get current BTC/USD price and summarize recent Bitcoin news sentiment", "unavailable"],
+    ["Get current BTC/USD price with a maximum age of 5 minutes", "clarify"],
+    ["Get current BTC/USD price within the past 60 seconds", "clarify"],
+    ["Get the BTC/USD market snapshot and add tomorrow's price forecast", "unavailable"],
+    ["Get a market price for ETH and produce a video with captions", "unavailable"],
   ]) {
     const response = await quoteRequest({ task, maxPrice: "0.05", deadline: "hour" });
     const result = await response.json();
     assert.equal(response.status, 200);
-    assert.equal(result.kind, "unavailable");
+    assert.equal(result.kind, expected);
     assert.equal(result.quote, undefined);
   }
   assert.equal(upstream.mock.callCount(), 0);

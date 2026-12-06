@@ -1,8 +1,9 @@
 import { VerifyError } from "@x402/core/types";
 import { accessToken, claimPayment, reconcileNativePayment, failPayment, findOrder, publicOrderStatus, reserveCheckout, type StoredOrder } from "@/server/orders";
 import { assertPayment, challenge, checkoutPath, encode, facilitator, network, paymentRequirement } from "@/server/hedera-payments";
+import { krakenAvailable } from "@/server/kraken";
 import { supplierTransactionKey } from "@/server/worker-supplier";
-import { workerReady } from "@/server/worker-readiness";
+import { orderWorkerReady } from "@/server/worker-readiness";
 
 import { checkoutUpstream, relayCheckout, relayUnavailable } from "@/server/checkout-upstream";
 
@@ -53,7 +54,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   const header = request.headers.get("payment-signature");
   if (!header) {
     if (order.status !== "quoted") return response({ message: "This quote already has a payment attempt." }, 409);
-    if (!await workerReady(order.pay_to, (order.supplier_provider === "rhizo" || order.subcontract_kind === "market_brief"))) return fulfillmentUnavailable();
+    if (!await orderWorkerReady(order)) return fulfillmentUnavailable();
     return response({ message: "A signed testnet payment is required." }, 402,
       { "PAYMENT-REQUIRED": encode(challenge(requirement, resource)) });
   }
@@ -93,7 +94,11 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   }
   if (!verified) return response({ message: "The testnet facilitator is unavailable. Retry the same payment." }, 503);
 
-  if (!await workerReady(order.pay_to, (order.supplier_provider === "rhizo" || order.subcontract_kind === "market_brief"))) return fulfillmentUnavailable();
+  if (!await orderWorkerReady(order)) return fulfillmentUnavailable();
+  if (order.subcontract_kind === "conditional_market" && !await krakenAvailable()) {
+    return response({ message: "Kraken is temporarily unavailable. No payment was submitted. Retry this same payment." },
+      503, { "Retry-After": "10" });
+  }
 
   try {
     if (!await reserveCheckout(order, "native")) {

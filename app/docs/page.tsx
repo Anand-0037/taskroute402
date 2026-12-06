@@ -1,7 +1,7 @@
 import { evmIntentMessage } from "@/lib/evm-checkout";
 import Link from "next/link";
 import { apiExamples } from "@/lib/api-examples";
-import { marketSnapshot } from "@/lib/capabilities";
+import { conditionalMarket, marketSnapshot } from "@/lib/capabilities";
 import { pageMetadata } from "@/lib/site";
 import { CheckoutGuide } from "./checkout-guide";
 import styles from "./docs.module.css";
@@ -103,12 +103,15 @@ export default function DocsPage() {
           <p>Pass <code>network: &quot;hedera:mainnet&quot;</code> to <code>POST /api/quote</code> for a free directory export or network exchange rate. Requests without a network default to testnet. Market snapshot checkout uses test HBAR.</p>
 
           <h3 id="quote">POST /api/quote</h3>
-          <p>Send one <code>task</code> of 2–1,500 characters. For a payable testnet quote, include <code>maxPrice</code> as a positive decimal string with up to eight decimal places and <code>deadline</code> set to <code>asap</code>, <code>hour</code>, <code>today</code>, or <code>tomorrow</code>. These mean 15 minutes, 1 hour, 8 hours, or 24 hours from the quote. Omit the budget for a price estimate. Free lookups need only the task and network.</p>
+          <p>Send one <code>task</code> of 2–1,500 characters. For a payable testnet quote, include <code>maxPrice</code> as a positive decimal string with up to eight decimal places and <code>deadline</code> set to <code>asap</code>, <code>hour</code>, <code>today</code>, or <code>tomorrow</code>. These mean 15 minutes, 1 hour, 8 hours, or 24 hours from the quote. Omit the budget for a price estimate. Free lookups need only the task and network. Quote bodies are limited to 16 KiB. If the API returns 429, wait for the number of seconds in <code>Retry-After</code> before checking again.</p>
           <p>A purchasable <code>matched</code> response includes <code>quote.id</code>, <code>amount</code>, <code>currency</code>, <code>network</code>, <code>expiresAt</code>, <code>deliveryDeadline</code>, and <code>checkoutPath</code>. Set <code>QUOTE_ID</code> to <code>quote.id</code> and <code>HEDERA_ACCOUNT_ID</code> to your numeric testnet account. A matched response without <code>quote</code> gives a non-payable <code>estimatedTotal</code> in test HBAR. A <code>clarify</code> response asks for missing information. If it includes <code>alternatives</code>, choose one and resubmit its task without a budget for a free check. <code>budget</code> and <code>unavailable</code> responses also stop checkout. Check <code>kind</code> before continuing. HTTP 400 indicates invalid input, and 503 means a live quote could not be prepared.</p>
 
           <p>For a one-time decision, ask whether a supported asset is above or below a USD threshold. The quote lists
             the work and the evaluated supplier routes. The receipt gives the answer from the purchased snapshot.
             If the fulfillment worker is unavailable, a quote preview never includes a checkout link.</p>
+          <p><Link href={conditionalMarket.page}>Conditional BTC/USD verification</Link> quotes both branches under one fixed price.
+            Its <code>conditionalPolicy</code> gives the strict above or below rule. A timestamped Kraken trade determines whether TaskRoute buys Oracle7.
+            Read <code>conditionalReceipt</code> on the order to distinguish a skipped purchase, a confirmed debit, and a result that needs review.</p>
           <EndpointExample example={apiExamples.quote} />
 
           <h3 id="native-checkout">POST /api/checkout/{"{id}"} · native x402</h3>
@@ -130,8 +133,13 @@ export default function DocsPage() {
 
           <EndpointExample example={apiExamples.metamask} />
 
+          <h3 id="supplier-discovery">POST /api/discovery</h3>
+          <p>Send <code>query</code>, <code>network</code> and optionally <code>includeWeb</code>. This is a free read-only lookup. See <code>catalog.listings</code> for the selected network and <code>catalog.csv</code> for the matching export. <code>web.leads</code> may point to provider pages or repositories. Those links carry no verified payment terms or delivery assurance. Only enable external search for public queries.</p>
+          <pre><code>{`curl -sS "$TASKROUTE_URL/api/discovery" --json '{"query":"find an API for market prices","network":"hedera:testnet","includeWeb":false}'`}</code></pre>
+
           <h3 id="order">GET /api/orders/{"{id}"}</h3>
           <p>Set <code>ORDER_ID</code> and <code>ORDER_TOKEN</code> from checkout. Send <code>Authorization: Bearer &lt;accessToken&gt;</code>. HTTP 200 returns the order <code>id</code>, <code>status</code>, and any available <code>result</code> or <code>failure</code>. Delivery includes <code>result.kind</code> and <code>result.content</code>. Market snapshots have <code>kind: &quot;text&quot;</code>. Confirmed evidence can include <code>transaction</code>, <code>supplierTransaction</code>, and <code>refundTransaction</code>. The optional <code>amountPaid</code> and <code>amountRefunded</code> are decimal strings in tinybars. One HBAR is 100,000,000 tinybars.</p>
+          <p>For delivered market snapshots, read the optional <code>marketSnapshot</code> object. <code>priceUsd</code> is a decimal string, and <code>source</code> names the supplier and any reported upstream source. <code>observedAt</code>, <code>aggregatedAt</code>, and <code>retrievedAt</code> are separate UTC timestamps. A missing timestamp is <code>null</code>. If your agent needs a maximum price age, check <code>observedAt</code> because retrieval alone cannot establish it.</p>
           <p>Watch for <code>settling</code>, <code>paid</code>, and <code>fulfilling</code> while work is underway. Read the result on <code>delivered</code>. On <code>needs_review</code> or <code>refund_pending</code>, keep checking the same order. A confirmed refund shows <code>refunded</code>. HTTP 404 covers unknown orders and invalid access tokens. Polling does not charge again.</p>
 
           <EndpointExample example={apiExamples.order} />

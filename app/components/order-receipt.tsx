@@ -1,18 +1,22 @@
 "use client";
 
+import type { ConditionalReceipt } from "@/lib/conditional-market";
+import { formatTinybars } from "@/lib/format-tinybars";
 import { catalogPrice } from "@/lib/catalog-listing";
 import { paymentNetwork } from "@/lib/capabilities";
 import { receiptProgress } from "@/lib/receipt-progress";
 import styles from "./receipt-progress.module.css";
-import { parseMarketReceipt } from "@/lib/market-receipt";
+import { parseMarketReceipt, type MarketSnapshotData } from "@/lib/market-receipt";
 import type { BuyerReceiptDetails } from "@/server/buyer-receipt-details";
 import type { OrderAccess } from "@/lib/wallet-receipt";
 
 export type OrderStatus = Partial<BuyerReceiptDetails> & {
   id: string;
   capabilityId?: string;
+  conditionalReceipt?: ConditionalReceipt;
   status: string;
   result?: { kind: "text" | "svg" | "image"; content: string };
+  marketSnapshot?: MarketSnapshotData;
   failure?: string;
   transaction?: string;
   supplierTransaction?: string;
@@ -43,14 +47,19 @@ function paymentAmount(amountAtomic: string | undefined, asset = "0.0.0") {
   if (!amountAtomic || !/^\d{1,24}$/.test(amountAtomic)) return undefined;
   return catalogPrice({ amountAtomic, asset, network: paymentNetwork }) ?? amountAtomic + " atomic units of " + asset;
 }
-function downloadReceipt(access: OrderAccess) {
-  const receipt = { version: 1, network: "hedera:testnet", origin: window.location.origin, ...access };
-  const url = URL.createObjectURL(new Blob([JSON.stringify(receipt, null, 2)], { type: "application/json" }));
+function downloadJson(filename: string, data: object) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
   const link = document.createElement("a");
   link.href = url;
-  link.download = "taskroute-order-" + access.orderId + ".json";
+  link.download = filename;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function downloadReceipt(access: OrderAccess) {
+  downloadJson("taskroute-order-" + access.orderId + ".json", {
+    version: 1, network: "hedera:testnet", origin: window.location.origin, ...access,
+  });
 }
 
 export function OrderReceipt({ access, order, check, onRefresh, onForget }: {
@@ -60,7 +69,9 @@ export function OrderReceipt({ access, order, check, onRefresh, onForget }: {
 }) {
   const result = order?.result?.content;
   const market = result && order?.result?.kind === "text" ? parseMarketReceipt(result) : null;
+  const conditional = order?.conditionalReceipt;
   const status = order ? orderLabels[order.status] ?? order.status.replaceAll("_", " ") : "Checking status…";
+  const snapshot = order?.marketSnapshot;
   const route = order?.route;
   const debit = order?.supplierDebit;
   const payments = [
@@ -98,6 +109,27 @@ export function OrderReceipt({ access, order, check, onRefresh, onForget }: {
         <button type="button" className="text-link" onClick={onRefresh} disabled={check.state === "checking"}>
           {check.state === "checking" ? "Checking status…" : "Refresh order status"}
         </button>
+        {conditional && <section aria-label="Conditional procurement">
+          <h3>Procurement decision</h3>
+          <p>Rule: BTC/USD {conditional.policy.direction} ${conditional.policy.thresholdUsd}</p>
+          <dl className="quote-terms">
+            <div><dt>Kraken trade</dt><dd>${conditional.primary.priceUsd} · observed {conditional.primary.observedAt
+              ? new Date(conditional.primary.observedAt).toLocaleString() : "time unavailable"}</dd></div>
+            <div><dt>Oracle7 purchase</dt><dd>{conditional.spendStatus === "skipped" ? "Skipped · Kraken did not meet the rule"
+              : conditional.spendStatus === "purchased" ? "Purchased · Kraken met the rule"
+              : conditional.spendStatus === "not-purchased" ? "No purchase confirmed"
+              : conditional.spendStatus === "under-review" ? "Under review" : "Checking payment"}</dd></div>
+            {conditional.confirmation && <div><dt>{conditional.confirmation.source}</dt><dd>${conditional.confirmation.priceUsd}
+              {" · Observed "}{conditional.confirmation.observedAt ? new Date(conditional.confirmation.observedAt).toLocaleString() : "time unavailable"}
+              {" · Retrieved "}{new Date(conditional.confirmation.retrievedAt).toLocaleString()}</dd></div>}
+            <div><dt>Maximum supplier budget</dt><dd>{formatTinybars(conditional.maximumSupplierTinybars)}</dd></div>
+            {conditional.actualSupplierTinybars !== null && <div><dt>Actual supplier spend</dt><dd>{formatTinybars(conditional.actualSupplierTinybars)}</dd></div>}
+            {conditional.unusedSupplierTinybars !== null && <div><dt>Unused supplier budget</dt><dd>{formatTinybars(conditional.unusedSupplierTinybars)}</dd></div>}
+            {conditional.sellerFeesTinybars !== null && <div><dt>Seller-paid fees</dt><dd>{formatTinybars(conditional.sellerFeesTinybars)}</dd></div>}
+            {conditional.contributionBeforeOperatingCostsTinybars !== null &&
+              <div><dt>Testnet contribution before operating costs</dt><dd>{formatTinybars(conditional.contributionBeforeOperatingCostsTinybars)}</dd></div>}
+          </dl>
+        </section>}
         {market ? <>
           <div className="order-market-pair">{market.pair}</div>
           <p>Supplier-reported price</p>
@@ -112,6 +144,10 @@ export function OrderReceipt({ access, order, check, onRefresh, onForget }: {
             <div><dt>Retrieved</dt><dd>{market.retrieved ? <time dateTime={market.retrieved}>{market.retrieved.replace("T", " ").replace(/\.\d+Z$/, "Z").replace(/Z$/, " UTC")}</time> : "Retrieval time not supplied"}</dd></div>
           </dl>
           {market.explanation && <p><strong>AI explanation from Rhizo</strong> {market.explanation}</p>}
+          {snapshot && <button type="button" className="text-link"
+            onClick={() => downloadJson("taskroute-" + snapshot.pair.replace("/", "-") + "-snapshot.json", snapshot)}>
+            Download market data (JSON)
+          </button>}
           <details className="order-raw-result"><summary>Full result</summary><pre>{result}</pre></details>
         </> : result ? <pre className="order-raw-result">{result}</pre> : null}
         {order?.promisedWork && <p><strong>Promised work</strong> {order.promisedWork}</p>}

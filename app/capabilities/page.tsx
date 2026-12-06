@@ -1,7 +1,8 @@
 import Link from "next/link";
-import { capabilityGuides } from "@/lib/capabilities";
+import { conditionalMarketId } from "@/lib/conditional-market";
+import { capabilityGuides, needsRhizoWorker } from "@/lib/capabilities";
 import { pageMetadata } from "@/lib/site";
-import { capabilityAvailability, capabilityCheckoutBlockers } from "@/server/checkout-readiness";
+import { HomeCheckout, PaidAvailability } from "@/app/components/home-checkout";
 import styles from "./capabilities.module.css";
 
 export const dynamic = "force-dynamic";
@@ -13,9 +14,8 @@ export const metadata = pageMetadata(
 );
 
 export default async function CapabilitiesPage() {
-  const blockers = await capabilityCheckoutBlockers();
   return (
-    <>
+    <HomeCheckout>
       <header className={styles.masthead}>
         <div className={styles.shell}>
           <Link className="text-link" href="/">← TaskRoute 402</Link>
@@ -26,11 +26,10 @@ export default async function CapabilitiesPage() {
       <main className={styles.shell}>
         <div className={styles.cards}>
           {capabilityGuides.map(({ capability, inputs }) => {
-            const availability = capabilityAvailability(capability, blockers);
-            const mode = availability === "free_lookup" ? "Free lookup" : availability === "checkout_ready" ? "Paid checkout" : "Quote preview only";
             return (
               <article className={styles.card} key={capability.id}>
-                <p className={styles.access} data-free={availability === "free_lookup"}>{mode}</p>
+                {capability.requiresPayment ? <PaidAvailability requiresRhizo={needsRhizoWorker(capability.id)} conditional={capability.id === conditionalMarketId} />
+                  : <p className={styles.access} data-free>Free lookup</p>}
                 <h2><Link href={capability.page}>{capability.label}</Link></h2>
                 <p>{capability.description}</p>
                 <dl>
@@ -46,6 +45,7 @@ export default async function CapabilitiesPage() {
         </div>
         <p className={styles.docs}><Link className="text-link" href="/docs">Read the checkout and API guide <span aria-hidden="true">↗</span></Link></p>
       </main>
-    </>
+    </HomeCheckout>
   );
 }
+

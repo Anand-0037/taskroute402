@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { Pool } from "pg";
+import type { StoredOrder } from "./orders";
 import { releaseCommit, reportReadinessError } from "./readiness-observations";
 import { orderDbConnectTimeoutMs, orderDbQueryTimeoutMs, orderDbStatementTimeoutMs, workerQueueProgressSeconds } from "./worker-timing";
 
-export const workerProtocolVersion = 5;
+export const workerProtocolVersion = 6;
 export const workerHeartbeatSeconds = 60;
 const network = "hedera:testnet";
 const sellerId = /^0\.0\.[1-9]\d*$/;
@@ -132,6 +133,21 @@ export async function workerReady(seller: string, requiresRhizo = false): Promis
   return requiresRhizo ? health.rhizoReady : health.accepting;
 }
 
+export function conditionalWorkerAccepting(health: WorkerHealth) {
+  const expectedBuild = releaseCommit();
+  return expectedBuild !== null && health.accepting && health.liveProtocols.length === 1 && health.liveProtocols[0] === workerProtocolVersion &&
+    health.acceptingBuilds.length > 0 && health.acceptingBuilds.every(build => build === expectedBuild);
+}
+
+export async function conditionalWorkerReady(seller: string) {
+  return conditionalWorkerAccepting(await workerHealth(seller));
+}
+
+export async function orderWorkerReady(order: Pick<StoredOrder, "pay_to" | "supplier_provider" | "subcontract_kind">) {
+  return order.subcontract_kind === "conditional_market" ? conditionalWorkerReady(order.pay_to)
+    : workerReady(order.pay_to, order.supplier_provider === "rhizo" || order.subcontract_kind === "market_brief");
+}
+
 export async function retireWorkerHeartbeat(seller: string) {
   await database().query(
     "DELETE FROM taskroute_worker_instances WHERE seller=$1 AND network=$2 AND protocol_version=$3 AND instance_id=$4",
@@ -151,3 +167,4 @@ export async function runWorkerHeartbeat(
     if (!signal.aborted) await delay(intervalMs, undefined, { signal }).catch(() => undefined);
   }
 }
+

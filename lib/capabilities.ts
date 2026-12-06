@@ -1,3 +1,5 @@
+import { conditionalMarketExample, conditionalMarketId } from "./conditional-market";
+
 export const paymentNetwork = "hedera:testnet";
 export const capabilityNetworks = [paymentNetwork, "hedera:mainnet"] as const;
 export type CapabilityNetwork = typeof capabilityNetworks[number];
@@ -38,7 +40,7 @@ export const directoryExport = {
   id: "x402-directory",
   label: "Hedera x402 supplier search",
   page: "/capabilities/x402-directory",
-  description: "Search live x402 listings on Hedera testnet or mainnet, inspect their price source, and export the results as CSV.",
+  description: "Describe the service you need, search live Hedera catalogs and optional public leads, and export matched offers as CSV.",
   format: "CSV",
   networks: capabilityNetworks,
   requiresPayment: false,
@@ -70,17 +72,24 @@ export const marketBrief = {
   exampleTask: "Get a BTC/USD market brief",
 } as const;
 
+export const conditionalMarket = {
+  id: conditionalMarketId, label: "Conditional price verification", page: "/capabilities/conditional-market-verification",
+  description: "Check a BTC/USD threshold and buy a second reading only if the Kraken trade meets the condition.",
+  format: "Text", networks: [paymentNetwork], requiresPayment: true, pairs: ["BTC-USD"], exampleTask: conditionalMarketExample,
+} as const;
+
 export function needsRhizoWorker(capability: string | undefined) {
   return capability === rhizoChat.id || capability === marketBrief.id;
 }
 
 const rhizoEnabled = process.env.TASKROUTE_RHIZO_TESTNET === "true";
-export const capabilities = [marketSnapshot, directoryExport, networkExchangeRate, ...(rhizoEnabled ? [rhizoChat, marketBrief] : [])] as const;
+export const capabilities = [marketSnapshot, conditionalMarket, directoryExport, networkExchangeRate, ...(rhizoEnabled ? [rhizoChat, marketBrief] : [])] as const;
 export const capabilityResponse = {
   network: paymentNetwork,
   currency: paymentCurrency,
   networks: capabilityNetworks,
   quoteEndpoint: "/api/quote",
+  discoveryEndpoint: "/api/discovery",
   capabilities,
 } as const;
 
@@ -91,6 +100,13 @@ export const capabilityGuides = [{
   searchDescription: `Request a USD market snapshot for ${marketAssetNames}. Get a live quote in test HBAR and retrieve the result with transaction links.`,
   inputs: `Request one of ${marketPairNames}. Historical prices, other quote currencies, and requests for a specific data source are outside this capability.`,
   output: "TaskRoute returns a text result with the pair, USD price, supplier and retrieval time. The result can include a reported source, hourly change or volatility. Retrieval time tells you when TaskRoute received the data. The result labels unavailable observation times. An explicitly stale or invalid observation is rejected.",
+}, {
+  capability: conditionalMarket,
+  title: conditionalMarket.label,
+  searchTitle: "Conditional BTC/USD verification | TaskRoute 402",
+  searchDescription: conditionalMarket.description,
+  inputs: conditionalMarketExample + " Enter a USD threshold, then choose a deadline and order limit.",
+  output: "A timestamped Kraken reading and the condition result. Oracle7 is purchased only if the condition passes. The receipt explains what was purchased. It flags disagreement or missing, stale or more than 30 seconds apart observation times for review.",
 }, {
   capability: directoryExport,
   title: directoryExport.label,

@@ -116,16 +116,17 @@ export function WalletButton({ checkoutReady, checkoutChecking = false }: { chec
         {pairing && <PairingActions key={pairing.uri} pairing={pairing} />}
         {accountId && <button className="outline-button wallet-action" type="button" onClick={disconnectWallet}>Disconnect wallet</button>}
         {!accountId && !connecting && !pairing && <div className="wallet-options">
-          <button ref={metaMaskButton} className="outline-button wallet-action" type="button" disabled={switching} onClick={() => {
-            chosenWallet.current = "metamask";
-            void connectMetaMask();
-          }}>MetaMask</button>
-          <button className="text-link" type="button" disabled={switching} onClick={setupMetaMask}>Add or switch to Hedera Testnet</button>
           {walletConnectAvailable && <button ref={pairingButton} className="outline-button wallet-action" type="button" disabled={switching}
             onClick={() => {
               chosenWallet.current = "walletconnect";
               void connectWalletConnect();
             }}>HashPack or Kabila</button>}
+          {walletConnectAvailable && <p className="form-hint">HashPack and Kabila use sponsored checkout. MetaMask adds a network fee.</p>}
+          <button ref={metaMaskButton} className="outline-button wallet-action" type="button" disabled={switching} onClick={() => {
+            chosenWallet.current = "metamask";
+            void connectMetaMask();
+          }}>MetaMask</button>
+          <button className="text-link" type="button" disabled={switching} onClick={setupMetaMask}>Add or switch to Hedera Testnet</button>
         </div>}
         {setupMessage && <p role="status">{setupMessage}</p>}
         <div className="wallet-help">

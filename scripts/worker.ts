@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { Pool } from "pg";
 import { runSupplierWorkerOnce, workerWallet } from "../server/worker";
-import { recoverStaleFulfillment, redactExpiredChatQuotes } from "../server/orders";
+import { pruneUnusedQuotes, recoverStaleFulfillment, redactExpiredChatQuotes } from "../server/orders";
 import { runRefundWorkerOnce } from "../server/refunds";
 import { publishWorkerHeartbeat, retireWorkerHeartbeat, runWorkerHeartbeat } from "../server/worker-readiness";
 import { heartbeatIntervalMs, identityMirrorTimeoutMs, orderDbConnectTimeoutMs, orderDbQueryTimeoutMs,
@@ -110,6 +110,8 @@ async function main() {
       try {
         if (performance.now() >= nextPromptCleanup) {
           await redactExpiredChatQuotes(wallet.account);
+          noteQueueProgress();
+          await pruneUnusedQuotes(wallet.account);
           nextPromptCleanup = performance.now() + 60_000;
         }
         await recoverStaleFulfillment(wallet.account);

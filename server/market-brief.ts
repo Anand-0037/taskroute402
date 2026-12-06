@@ -25,3 +25,4 @@ export function validateMarketBriefNote(note: string) {
   }
   return text;
 }
+

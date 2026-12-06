@@ -1,18 +1,21 @@
-import { isCapabilityNetwork, marketBrief, marketSnapshot, paymentNetwork, rhizoChat } from "../lib/capabilities";
+import { conditionalMarket, isCapabilityNetwork, marketBrief, marketSnapshot, paymentNetwork, rhizoChat } from "../lib/capabilities";
 import { catalogCsv, catalogTaskQuery, searchCatalog } from "./catalog";
 import { networkExchangeRate } from "./network-exchange-rate";
 import { isTextDraft, passageTask } from "../lib/text-task";
 import { discoveryAlternative, explanationAlternative } from "./task-followup";
 import { domainLookupClarification, hasCombinedLookup, isRhizoRequest, requestKind, requestNetworkHint } from "../lib/request-kind";
+import { publicCheckoutBlocker } from "./checkout-readiness";
 import { checkoutUpstream, relayCheckout } from "./checkout-upstream";
 import { getSupplierQuote, requestedMarketPairs } from "./worker-supplier";
 import { marketBriefDeliverable, marketBriefPair } from "./market-brief";
 import { checkoutPath, formatHbar, getFeePayer, network } from "./hedera-payments";
-import { checkoutConfigured, issueQuote, recentRefundLosses, treasuryCanQuote } from "./orders";
+import { canFundVouchQuote, checkoutConfigured, issueQuote, QuoteCapacityReached, recentRefundLosses, treasuryCanQuote } from "./orders";
+import { krakenAvailable } from "./kraken";
 import { averageRefundLoss, quotePrice } from "./pricing";
-import { marketClarification, planMarketTask } from "./market-task";
+import { acceptsConditionalTask, conditionalMarketExample } from "../lib/conditional-market";
+import { marketClarification, planConditionalMarketTask, planMarketTask } from "./market-task";
 import { selectSupplierRoute } from "./supplier-routing";
-import { workerReady } from "./worker-readiness";
+import { conditionalWorkerReady, workerReady } from "./worker-readiness";
 import { orderReserve, sellerJobCost } from "./treasury";
 import { readRhizoQuote, rhizoCommitment, rhizoProbe, rhizoPrompt, rhizoSpendCap } from "./rhizo";
 
@@ -24,7 +27,11 @@ function formatAtomicUsdc(amount: string) {
 }
 
 function response(value: object, status = 200) {
-  return Response.json(value, { status, headers: { "Cache-Control": "no-store" } });
+  return Response.json(value, { status, headers: { "Cache-Control": "no-store", ...(status === 429 && { "Retry-After": "15" }) } });
+}
+
+function snapshotAlternative(pair: string, label = "Check " + pair.replace("-", "/") + " price only") {
+  return { label, task: "Get a current " + pair.replace("-", "/") + " market snapshot" };
 }
 
 export function parseHbar(value: unknown) {
@@ -101,7 +108,8 @@ export async function quoteRequest(input: unknown, useRemoteCheckout = false) {
   const chatPrompt = rhizoPrompt(task);
   const briefPair = marketBriefPair(task);
   if (briefPair && process.env.TASKROUTE_RHIZO_TESTNET !== "true") {
-    return response({ kind: "unavailable", message: "The market brief is unavailable while its Rhizo input is disabled." });
+    return response({ kind: "unavailable", message: "The market brief is unavailable while its text supplier is disabled. You can check the price on its own.",
+      alternatives: [snapshotAlternative(briefPair)] });
   }
   if (isChatRequest && (!chatPrompt || process.env.TASKROUTE_RHIZO_TESTNET !== "true")) {
     if (draft || passage) return response({ kind: "unavailable", message: "This request needs a text supplier. Rhizo text orders are disabled here.",
@@ -119,12 +127,17 @@ export async function quoteRequest(input: unknown, useRemoteCheckout = false) {
         }) }, 400);
     }
   }
-  const plan = briefPair ? {
+  const conditionalPlan = planConditionalMarketTask(task);
+  if (acceptsConditionalTask(task) && !conditionalPlan) {
+    return response({ kind: "clarify", message: "Specify one BTC/USD threshold in dollars and whether to check above or below.",
+      alternatives: [{ label: "Use a conditional BTC/USD check", task: conditionalMarketExample }] });
+  }
+  const plan = conditionalPlan ?? (briefPair ? {
     pair: briefPair, deliverable: marketBriefDeliverable(briefPair),
     steps: ["Buy and verify a sourced Oracle7 market snapshot", "Send checked market facts to Rhizo for a short explanation",
       "Verify both supplier debits before delivering the combined brief"],
     thresholdDirection: undefined,
-  } : isChatRequest ? null : planMarketTask(task);
+  } : isChatRequest ? null : planMarketTask(task));
   if (!plan && !chatPrompt) {
     const marketQuestion = marketClarification(task);
     if (marketQuestion) return response({ kind: "clarify", ...marketQuestion });
@@ -144,7 +157,8 @@ export async function quoteRequest(input: unknown, useRemoteCheckout = false) {
   if (typeof delivery !== "string" || !Object.hasOwn(timeLimits, delivery)) {
     return response({ kind: "invalid", message: "Choose a delivery deadline." }, 400);
   }
-  if (useRemoteCheckout && !preview && checkoutUpstream()) {
+  const remoteCheckout = useRemoteCheckout && !!checkoutUpstream();
+  if (remoteCheckout && !preview && (!conditionalPlan || await publicCheckoutBlocker(false, true) === null)) {
     try {
       return await relayCheckout("/api/quote", undefined, JSON.stringify({ task, maxPrice, deadline: delivery, network: requestedNetwork }));
     } catch {
@@ -154,10 +168,26 @@ export async function quoteRequest(input: unknown, useRemoteCheckout = false) {
 
   let stage = "supplier";
   try {
-    const configuredSeller = checkoutConfigured() ? process.env.HEDERA_SELLER_ACCOUNT_ID! : undefined;
-    const briefOffers = briefPair ? await Promise.all([getSupplierQuote(briefPair), readRhizoQuote(rhizoProbe)]) : null;
-    const routing = plan && !briefOffers ? await selectSupplierRoute(plan.pair, { seller: configuredSeller }) : null;
-    const supplier = briefOffers ? briefOffers[0] : routing ? routing.selected : await readRhizoQuote(rhizoProbe);
+    const configuredSeller = checkoutConfigured() && !(conditionalPlan && remoteCheckout)
+      ? process.env.HEDERA_SELLER_ACCOUNT_ID! : undefined;
+    let briefOffers: [Awaited<ReturnType<typeof getSupplierQuote>>, Awaited<ReturnType<typeof readRhizoQuote>>] | null = null;
+    if (briefPair) {
+      const [snapshot, explanation] = await Promise.allSettled([getSupplierQuote(briefPair), readRhizoQuote(rhizoProbe)]);
+      if (snapshot.status === "rejected") throw snapshot.reason;
+      if (explanation.status === "rejected") {
+        const eligible = !configuredSeller || (snapshot.value.payTo !== configuredSeller &&
+          snapshot.value.requirement.extra.feePayer !== configuredSeller);
+        return response({ kind: "unavailable",
+          message: eligible
+            ? "The explanation supplier could not quote this brief. You can check the market price on its own. No charge was made."
+            : "No eligible supplier can quote this brief right now. No charge was made.",
+          alternatives: eligible ? [snapshotAlternative(briefPair)] : undefined }, 503);
+      }
+      briefOffers = [snapshot.value, explanation.value];
+    }
+    const routing = plan && !briefOffers && !conditionalPlan ? await selectSupplierRoute(plan.pair, { seller: configuredSeller, vouchCapacity: canFundVouchQuote }) : null;
+    const supplier = conditionalPlan ? await getSupplierQuote(conditionalPlan.pair)
+      : briefOffers ? briefOffers[0] : routing ? routing.selected : await readRhizoQuote(rhizoProbe);
     const decision = routing?.decision;
     const work = plan ? { deliverable: plan.deliverable, steps: plan.steps } : {
       deliverable: passage?.deliverable ?? (draft ? "One short plain-text draft from Rhizo" : "One short text answer from Rhizo"),
@@ -172,7 +202,9 @@ export async function quoteRequest(input: unknown, useRemoteCheckout = false) {
       offer.payTo === configuredSeller || offer.requirement.extra.feePayer === configuredSeller)) {
       return response({ kind: "unavailable", message: "This seller cannot use the available payment route." });
     }
-    const freshnessNote = plan ? (
+    const freshnessNote = conditionalPlan
+      ? "TaskRoute only reports agreement when both observation times are recent and within 30 seconds. Missing or incompatible observation times lead to review."
+      : plan ? (
       supplier.provider === "vouch"
         ? "TaskRoute checks when Vouch aggregated the data. The individual market observation times may be unknown."
         : "TaskRoute reports when it retrieved the data. Oracle7 may omit when the market price was observed, so there is no guaranteed maximum age."
@@ -181,25 +213,30 @@ export async function quoteRequest(input: unknown, useRemoteCheckout = false) {
     // The public sample checks availability. The quote reserves the maximum allowed Rhizo charge.
     const cost = briefOffers ? BigInt(briefOffers[0].costTinybars) + rhizoSpendCap
       : supplier.provider === "rhizo" ? rhizoSpendCap : sampleCost;
-    const seller = configuredSeller && await workerReady(configuredSeller, isChatRequest || !!briefOffers) ? configuredSeller : null;
+    const ready = configuredSeller && (conditionalPlan ? await conditionalWorkerReady(configuredSeller)
+      : await workerReady(configuredSeller, isChatRequest || !!briefOffers));
+    const seller = ready ? configuredSeller : null;
     stage = "pricing";
     const recent = seller ? await recentRefundLosses(seller) : null;
-    const risk = recent ? averageRefundLoss(recent.totalLoss, recent.settledCount) : 0n;
+    const risk = recent ? averageRefundLoss(recent.totalLoss, recent.deliveredCount) : 0n;
     const operatingCost = sellerJobCost();
     const operatingCostConfigured = process.env.TASKROUTE_JOB_COST_TINYBARS !== undefined;
     const price = quotePrice(cost, risk, operatingCost);
-    const capabilityId = briefOffers ? marketBrief.id : plan ? marketSnapshot.id : rhizoChat.id;
-    const base = { kind: "matched", capabilityId, capability: briefOffers ? briefPair + " market brief" : plan ? plan.pair + " market snapshot" : "Rhizo chat",
+    const capabilityId = conditionalPlan ? conditionalMarket.id : briefOffers ? marketBrief.id : plan ? marketSnapshot.id : rhizoChat.id;
+    const base = { kind: "matched", capabilityId, capability: conditionalPlan ? conditionalMarket.label : briefOffers ? briefPair + " market brief" : plan ? plan.pair + " market snapshot" : "Rhizo chat",
       format: "Text", supplierMinimum: formatHbar(sampleCost), network,
       supplier: briefOffers ? "Oracle7 and Rhizo" : { oracle7: "Oracle7", vouch: "Vouch", rhizo: "Rhizo" }[supplier.provider],
       inputSharing: briefOffers ? "TaskRoute shares the checked market pair, price and availability of its observation time with Rhizo."
         : chatPrompt ? "After payment, TaskRoute sends your prompt to Rhizo to generate the answer. Use public or non-sensitive text." : undefined,
       supplierPrice: supplier.provider === "vouch" ? formatAtomicUsdc(supplier.amount) + " test USDC"
-        : (briefOffers || supplier.provider === "rhizo" ? "Up to " : "") + formatHbar(cost) + " test HBAR",
-      supplierPricingNote: briefOffers ? "Separate supplier budgets. Oracle7 up to " + formatHbar(BigInt(briefOffers[0].costTinybars)) +
+        : (conditionalPlan || briefOffers || supplier.provider === "rhizo" ? "Up to " : "") + formatHbar(cost) + " test HBAR",
+      supplierPricingNote: conditionalPlan
+        ? "The fixed price reserves one Oracle7 purchase. TaskRoute skips that purchase unless the timestamped Kraken trade meets your rule."
+        : briefOffers ? "Separate supplier budgets. Oracle7 up to " + formatHbar(BigInt(briefOffers[0].costTinybars)) +
         " test HBAR and Rhizo up to " + formatHbar(rhizoSpendCap) + " test HBAR."
         : chatPrompt ? "The fixed buyer price covers TaskRoute’s maximum supplier spend for this request. Rhizo can quote a different price for your prompt. A charge above this limit is never authorized."
           : undefined,
+      conditionalPolicy: conditionalPlan?.conditionalVerification,
       buyerCap: preview ? undefined : formatHbar(budget), estimatedTotal: formatHbar(price), work, freshnessNote, procurement: decision,
       estimate: { operatingCost: formatHbar(operatingCost), operatingCostConfigured, refundLoss: formatHbar(risk),
         contribution: formatHbar(price - cost - operatingCost - risk) } };
@@ -216,19 +253,24 @@ export async function quoteRequest(input: unknown, useRemoteCheckout = false) {
         if (snapshotPrice <= budget) {
           const pair = briefPair.replace("-", "/");
           return response({ ...base, kind: "budget", message: message + " You can check the snapshot on its own without the explanation.",
-            alternatives: [{ label: "Check " + pair + " price only · estimated " + formatHbar(snapshotPrice) + " test HBAR",
-              task: "Get a current " + pair + " market snapshot" }] });
+            alternatives: [snapshotAlternative(briefPair, "Check " + pair + " price only · estimated " + formatHbar(snapshotPrice) + " test HBAR")] });
         }
       }
       return response({ ...base, kind: "budget", message });
     }
     if (!seller) {
-      return response({ ...base, message: configuredSeller ? "Quote preview only. Checkout is paused while the fulfillment worker is unavailable."
+      return response({ ...base, message: conditionalPlan && (configuredSeller || remoteCheckout)
+        ? "Quote preview only. Conditional checkout needs matching web and worker releases."
+        : configuredSeller ? "Quote preview only. Checkout is paused while the fulfillment worker is unavailable."
         : "Quote preview only. This environment has no configured Hedera testnet checkout." });
     }
 
+    if (conditionalPlan && !await krakenAvailable()) {
+      return response({ ...base, kind: "unavailable",
+        message: "Kraken could not provide a recent BTC/USD trade. Try again shortly. You have not been charged." }, 503);
+    }
     stage = "treasury";
-    if (!await treasuryCanQuote(seller, price.toString(), cost.toString(), operatingCost)) {
+    if (!await treasuryCanQuote(seller, price.toString(), cost.toString(), operatingCost, risk)) {
       const reserve = formatHbar(orderReserve(price.toString(), cost.toString(), operatingCost));
       return response({ ...base, kind: "unavailable", message: "TaskRoute needs " + reserve +
         " test HBAR of available seller funds for this order, including supplier spend and a possible refund. " +
@@ -254,7 +296,10 @@ export async function quoteRequest(input: unknown, useRemoteCheckout = false) {
         deliveryDeadline: order.deadline_at.toISOString(),
         checkoutPath: checkoutPath(order.id) },
     });
-  } catch {
+  } catch (error) {
+    if (error instanceof QuoteCapacityReached) {
+      return response({ kind: "unavailable", message: "Too many unpaid quotes are open. Try again shortly. You have not been charged." }, 429);
+    }
     console.warn("Testnet quote unavailable.", { stage });
     return response({ kind: "unavailable", message: stage === "facilitator"
       ? "The Hedera payment facilitator is temporarily unavailable. You have not been charged."

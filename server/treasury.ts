@@ -7,15 +7,21 @@ export function sellerJobCost() {
   return BigInt(amount);
 }
 
+export function minimumContribution(deliveryCost: bigint) {
+  const percentage = (deliveryCost + 4n) / 5n;
+  return percentage > minimumMargin ? percentage : minimumMargin;
+}
+
 export function orderReserve(price: string, supplierBudget: string, operatingCost = sellerJobCost()) {
   // Keep enough to cover a full refund even if the supplier was already paid.
   return BigInt(price) + BigInt(supplierBudget) + operatingCost + maximumRefundFee;
 }
 
-export function canAffordOrder(balance: bigint, committed: bigint, price: string, supplierBudget: string, operatingCost = sellerJobCost()) {
-  // The supported buyer and supplier routes have external fee payers.
-  // A refund fee is a contingency reserve, not an expense of a successful order.
-  return BigInt(price) - BigInt(supplierBudget) - operatingCost >= minimumMargin &&
+export function canAffordOrder(balance: bigint, committed: bigint, price: string, supplierBudget: string,
+  operatingCost = sellerJobCost(), refundLoss = 0n) {
+  // Keep the quoted refund-loss allowance and margin when rechecking current costs at checkout.
+  const deliveryCost = BigInt(supplierBudget) + operatingCost;
+  return BigInt(price) - deliveryCost - refundLoss >= minimumContribution(deliveryCost) &&
     balance >= committed + orderReserve(price, supplierBudget, operatingCost);
 }
 

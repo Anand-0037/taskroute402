@@ -205,14 +205,24 @@ export function catalogOrder(listing: CatalogListing): CatalogOrder | undefined 
       listing.payTo === vouchRecipient && listing.asset === vouchAsset && amount <= 4_000n) return { capability: "market-snapshot", pair: "BTC-USD" };
 }
 
-export async function searchCatalog(network: CapabilityNetwork, query = "") {
+export async function searchCatalog(network: CapabilityNetwork, query: string | readonly string[] = "") {
   const result = await recentCatalog(network) ?? await refreshCatalog(network);
-  return { ...result, listings: result.listings.filter(listing => matches(listing, query)).map(listing => ({ ...listing, order: catalogOrder(listing) })) };
+  const queries = typeof query === "string" ? [query] : query;
+  const ranked = result.listings.flatMap(listing => {
+    const rank = queries.findIndex(term => matches(listing, term));
+    return rank < 0 ? [] : [{ listing, rank }];
+  });
+  ranked.sort((a, b) => a.rank - b.rank);
+  return { ...result, listings: ranked.map(({ listing }) => ({ ...listing, order: catalogOrder(listing) })) };
+}
+
+export function catalogListingsCsv(listings: readonly CatalogListing[]) {
+  const rows = listings.map(listing => [listing.endpoint, listing.method, listing.network, listing.asset, listing.amountAtomic,
+    listing.description, listing.priceEvidence, listing.sources.map(source => source.name).join(" / "), listing.reportedAt ?? "", listing.checkedAt ?? "", listing.priceSource ?? ""].map(cell).join(","));
+  return [columns.join(","), ...rows].join("\r\n") + "\r\n";
 }
 
 export async function catalogCsv(network: CapabilityNetwork = paymentNetwork, query = "") {
   const { listings, ...coverage } = await searchCatalog(network, query);
-  const rows = listings.map(listing => [listing.endpoint, listing.method, listing.network, listing.asset, listing.amountAtomic,
-    listing.description, listing.priceEvidence, listing.sources.map(source => source.name).join(" / "), listing.reportedAt ?? "", listing.checkedAt ?? "", listing.priceSource ?? ""].map(cell).join(","));
-  return { csv: [columns.join(","), ...rows].join("\r\n") + "\r\n", offers: rows.length, ...coverage };
+  return { csv: catalogListingsCsv(listings), offers: listings.length, ...coverage };
 }

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { Pool } from "pg";
 import { PrivateKey, Transaction } from "@x402/hedera";
+import { POST as checkout } from "../app/api/checkout/[id]/route";
 import { GET as getOrder } from "../app/api/orders/[id]/route";
 import { accessToken, claimPayment, claimRefundOrder, findOrder, reconcileNativePayment } from "../server/orders";
 import { quoteRequest } from "../server/quotes";
@@ -111,6 +112,25 @@ test("market brief quotes two capped inputs, checkpoints them, and releases only
     assert.equal(alternative.estimatedTotal, "0.015");
     assert.equal(alternative.capabilityId, "market-snapshot");
     assert.equal(alternative.quote, undefined);
+
+    const { quote: snapshotQuote } = await (await quoteRequest({
+      task: lower.alternatives[0].task, maxPrice: "0.05", deadline: "asap", network,
+    })).json();
+    assert.equal(snapshotQuote.amount, "0.015");
+    const checkoutUrl = "http://127.0.0.1:4323" + snapshotQuote.checkoutPath;
+    const unsigned = await checkout(new Request(checkoutUrl, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ accountId: buyer }),
+    }), { params: Promise.resolve({ id: snapshotQuote.id }) });
+    assert.equal(unsigned.status, 402, await unsigned.clone().text());
+    const required = unsigned.headers.get("PAYMENT-REQUIRED");
+    assert.ok(required);
+    const terms = JSON.parse(Buffer.from(required, "base64").toString("utf8"));
+    assert.equal(terms.resource.url, checkoutUrl);
+    assert.equal(terms.accepts[0].amount, "1500000");
+    assert.equal(terms.accepts[0].network, network);
+    assert.equal(terms.accepts[0].payTo, seller);
+    assert.equal((await findOrder(snapshotQuote.id))?.status, "quoted");
+    assert.equal(await runSupplierWorkerOnce(wallet), false, "An unsigned challenge must not start fulfillment");
     assert.equal(purchases.length, 0);
     const quote = await (await request("0.2")).json();
     assert.equal(quote.supplier, "Oracle7 and Rhizo");
@@ -142,6 +162,11 @@ test("market brief quotes two capped inputs, checkpoints them, and releases only
     assert.notEqual(purchases[0].reference, purchases[1].reference);
     const receipt = await read();
     assert.equal(receipt.status, "delivered");
+    assert.equal(receipt.marketSnapshot.pair, "BTC/USD");
+    assert.equal(receipt.marketSnapshot.priceUsd, "61000.00");
+    assert.equal(receipt.marketSnapshot.observedAt, null);
+    assert.match(receipt.marketSnapshot.retrievedAt, /^\d{4}-\d{2}-\d{2}T/);
+
     assert.equal(receipt.transaction, transact);
     assert.match(receipt.result.content, /Reported price: \$61,000\.00/);
     assert.ok(receipt.result.content.includes(explanation));
@@ -200,4 +225,33 @@ test("market brief quotes two capped inputs, checkpoints them, and releases only
     await admin.query("DROP SCHEMA " + schema + " CASCADE");
     await admin.end();
   }
+});
+
+
+test("failed explanation quotes offer an unsigned snapshot only after Oracle7 returns valid terms", async t => {
+  const previous = process.env.TASKROUTE_RHIZO_TESTNET;
+  process.env.TASKROUTE_RHIZO_TESTNET = "true";
+  t.after(() => {
+    if (previous === undefined) delete process.env.TASKROUTE_RHIZO_TESTNET;
+    else process.env.TASKROUTE_RHIZO_TESTNET = previous;
+  });
+  let oracleAvailable = true;
+  t.mock.method(globalThis, "fetch", async (target: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(target);
+    assert.ok(url === oracle || url === rhizo);
+    const headers = new Headers(init?.headers);
+    assert.equal(headers.has("payment-signature"), false);
+    if (url === oracle && oracleAvailable) return challenge(oracle, supplierPayTo, "1000000", 60);
+    return new Response(null, { status: 503 });
+  });
+  const input = { task: "Get a BTC/USD market brief", maxPrice: "0.2", deadline: "asap", network };
+  const result = await quoteRequest(input);
+  assert.equal(result.status, 503);
+  const body = await result.json();
+  assert.deepEqual(body.alternatives, [{ label: "Check BTC/USD price only", task: "Get a current BTC/USD market snapshot" }]);
+  assert.equal(body.quote, undefined);
+  oracleAvailable = false;
+  const bothUnavailable = await (await quoteRequest(input)).json();
+  assert.equal(bothUnavailable.alternatives, undefined);
+  assert.equal(bothUnavailable.quote, undefined);
 });

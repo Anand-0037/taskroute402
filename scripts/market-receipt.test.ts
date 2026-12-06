@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parseMarketReceipt } from "../lib/market-receipt";
+import { marketSnapshotData, parseMarketReceipt } from "../lib/market-receipt";
 import { buyerReceiptDetails } from "../server/buyer-receipt-details";
 
 test("formats a stored snapshot without confusing retrieval time with observation time", () => {
@@ -64,4 +64,18 @@ test("receipt distinguishes the initial quote from the recorded supplier and nat
   assert.equal(details.route?.provider, "oracle7");
   assert.match(details.route?.reason ?? "", /lowest estimated cost/);
   assert.deepEqual(details.supplierDebit, { amountAtomic: "1000000", asset: "0.0.0" });
+});
+
+
+
+test("exports decimal USD and keeps missing or invalid source times distinct", () => {
+  const snapshot = marketSnapshotData([
+    "BTC-USD market snapshot", "Reported price: $60,002.015", "Supplier: Oracle7",
+    "Observed: latest", "Retrieved: 2026-12-05T12:00:30.000Z",
+  ].join("\n"));
+  assert.deepEqual(snapshot, {
+    pair: "BTC/USD", priceUsd: "60002.015", source: "Oracle7",
+    observedAt: null, aggregatedAt: null, retrievedAt: "2026-12-05T12:00:30.000Z",
+  });
+  assert.equal(marketSnapshotData("A text answer"), undefined);
 });

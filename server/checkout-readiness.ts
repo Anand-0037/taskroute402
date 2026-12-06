@@ -1,9 +1,11 @@
 import { capabilities, needsRhizoWorker } from "@/lib/capabilities";
+import { conditionalMarketId } from "@/lib/conditional-market";
 import { getFeePayer } from "./hedera-payments";
 import { checkoutConfigured, treasuryCanQuote } from "./orders";
-import { minimumMargin, sellerJobCost } from "./treasury";
-import { workerHealth, type WorkerHealth } from "./worker-readiness";
-import { reportReadinessError } from "./readiness-observations";
+import { sellerJobCost } from "./treasury";
+import { quotePrice } from "./pricing";
+import { conditionalWorkerReady, workerHealth, workerProtocolVersion, type WorkerHealth } from "./worker-readiness";
+import { releaseCommit, reportReadinessError } from "./readiness-observations";
 import { checkoutUpstream, relayCheckout } from "./checkout-upstream";
 
 type CheckoutBlocker = "configuration" | "worker" | "reserve" | "reserve_unverified" | "facilitator" | null;
@@ -25,7 +27,7 @@ export async function inspectCheckout(requiresRhizo = false, observedWorker?: Wo
   try {
     // Check the minimum reserve here. The actual order must cover its full supplier cost.
     const operatingCost = sellerJobCost();
-    const priceFloor = (minimumMargin + operatingCost).toString();
+    const priceFloor = quotePrice(0n, 0n, operatingCost).toString();
     if (!await treasuryCanQuote(seller, priceFloor, "0", operatingCost)) {
       return { ...checks, blocker: "reserve", reserve: "insufficient" };
     }
@@ -48,11 +50,21 @@ export async function checkoutBlocker(requiresRhizo = false) {
   return (await inspectCheckout(requiresRhizo)).blocker;
 }
 
-export async function publicCheckoutBlocker(requiresRhizo = false): Promise<Awaited<ReturnType<typeof checkoutBlocker>>> {
-  if (!checkoutUpstream()) return checkoutBlocker(requiresRhizo);
+export async function publicCheckoutBlocker(requiresRhizo = false, conditional = false): Promise<Awaited<ReturnType<typeof checkoutBlocker>>> {
+  if (!checkoutUpstream()) {
+    const blocker = await checkoutBlocker(requiresRhizo);
+    if (blocker || !conditional) return blocker;
+    return await conditionalWorkerReady(process.env.HEDERA_SELLER_ACCOUNT_ID!) ? null : "worker";
+  }
   try {
     const readiness = await (await relayCheckout("/api/readiness")).json();
     if (readiness?.checkoutAvailable?.testnet === true && readiness.testnetCheckoutBlocker === null) {
+      if (conditional) {
+        const webBuild = releaseCommit();
+        if (readiness.conditionalCheckoutAvailable?.testnet !== true ||
+            readiness.release?.requiredWorkerProtocol !== workerProtocolVersion ||
+            (!webBuild || releaseCommit(readiness.version ?? null) !== webBuild)) return "worker";
+      }
       return requiresRhizo && readiness.rhizoCheckoutAvailable?.testnet !== true ? "worker" : null;
     }
     const blocker = readiness?.testnetCheckoutBlocker;
@@ -65,11 +77,12 @@ export async function publicCheckoutBlocker(requiresRhizo = false): Promise<Awai
 }
 
 export async function capabilityCheckoutBlockers() {
-  const [standard, rhizo] = await Promise.all([
+  const [standard, rhizo, conditional] = await Promise.all([
     publicCheckoutBlocker(),
     capabilities.some(({ id }) => needsRhizoWorker(id)) ? publicCheckoutBlocker(true) : "worker" as const,
+    publicCheckoutBlocker(false, true),
   ]);
-  return { standard, rhizo };
+  return { standard, rhizo, conditional };
 }
 
 export function capabilityAvailability(
@@ -77,6 +90,7 @@ export function capabilityAvailability(
   blockers: Awaited<ReturnType<typeof capabilityCheckoutBlockers>>,
 ) {
   if (!capability.requiresPayment) return "free_lookup";
-  const blocker = needsRhizoWorker(capability.id) ? blockers.rhizo : blockers.standard;
+  const blocker = capability.id === conditionalMarketId ? blockers.conditional
+    : needsRhizoWorker(capability.id) ? blockers.rhizo : blockers.standard;
   return blocker === null ? "checkout_ready" : "preview_only";
 }

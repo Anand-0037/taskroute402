@@ -81,6 +81,17 @@ test("an unsigned route can be declined even when another operator returned a pr
 
   conditions.vouchBalance = 4000;
   assert.equal((await selectSupplierRoute("BTC-USD", { seller })).selected?.provider, "vouch");
+
+  conditions.oracleAvailable = true;
+  const reserved = await selectSupplierRoute("BTC-USD", {
+    seller, vouchCapacity: async (account, amount) => {
+      assert.equal(account, seller);
+      assert.equal(amount, 4000n);
+      return false;
+    },
+  });
+  assert.equal(reserved.selected?.provider, "oracle7");
+  assert.equal(reserved.decision.candidates[1].status, "insufficient-balance");
 });
 
 test("re-checks only the pinned route and enforces both token and estimated HBAR limits", async context => {

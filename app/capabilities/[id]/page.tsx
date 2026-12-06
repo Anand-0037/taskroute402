@@ -1,9 +1,11 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { conditionalMarketId } from "@/lib/conditional-market";
 import { capabilityGuides, isCapabilityNetwork, needsRhizoWorker, paymentNetwork } from "@/lib/capabilities";
 import { searchCatalog } from "@/server/catalog";
 import { pageMetadata } from "@/lib/site";
 import { CatalogFilter, CatalogListings, CatalogResultActions } from "@/app/components/catalog-results";
+import { SupplierDiscovery } from "@/app/components/supplier-discovery";
 import { publicCheckoutBlocker } from "@/server/checkout-readiness";
 
 type RouteProps = { params: Promise<{ id: string }>; searchParams: Promise<{ network?: string; q?: string }> };
@@ -27,7 +29,7 @@ export async function generateMetadata({ params }: RouteProps) {
 export default async function CapabilityPage({ params, searchParams }: RouteProps) {
   const { capability, title, inputs, output } = await getGuide(params);
   const directory = capability.id === "x402-directory";
-  const checkoutReady = capability.requiresPayment && await publicCheckoutBlocker(needsRhizoWorker(capability.id)) === null;
+  const checkoutReady = capability.requiresPayment && await publicCheckoutBlocker(needsRhizoWorker(capability.id), capability.id === conditionalMarketId) === null;
   const exampleBudget = needsRhizoWorker(capability.id) ? "0.2" : "0.05";
   const requestHref = "/?" + new URLSearchParams({ capability: capability.id, network: paymentNetwork }) + "#request";
   const filters = directory ? await searchParams : {};
@@ -48,10 +50,12 @@ export default async function CapabilityPage({ params, searchParams }: RouteProp
         <p className="checkout-notice"><strong>Quote preview</strong> · Hedera testnet checkout is unavailable.</p>}
 
       {directory && <section aria-labelledby="catalog-search-title">
-        <h2 id="catalog-search-title">Search live listings</h2>
-        <CatalogFilter network={network} query={query} interpreted={false} />
-        <p>Free discovery from connected catalogs and operators. Listings and unsigned quotes do not prove delivery.</p>
-        {searched && (!result?.available ? <p role="status">The x402 sources are unavailable. Try again shortly.</p> : <>
+        <h2 id="catalog-search-title">Find suppliers for a task</h2>
+        <SupplierDiscovery initialNetwork={network} initialQuery={query} />
+        {searched && <details>
+          <summary>Exact catalog lookup for this link</summary>
+          <CatalogFilter network={network} query={query} interpreted={false} />
+          {!result?.available ? <p role="status">The x402 sources are unavailable. Try again shortly.</p> : <>
           <CatalogResultActions network={network} query={query} total={result.listings.length} shown={result.listings.length} />
           {result.partial && <p>Some sources did not complete. The export includes the available results.</p>}
           <details><summary>Sources checked</summary>
@@ -59,7 +63,8 @@ export default async function CapabilityPage({ params, searchParams }: RouteProp
             Catalog refreshed <time dateTime={result.observedAt}>{result.observedAt}</time>
           </details>
           <CatalogListings listings={result.listings} />
-        </>)}
+        </>}
+        </details>}
       </section>}
 
       <h2>What can I request?</h2>
@@ -84,8 +89,9 @@ export default async function CapabilityPage({ params, searchParams }: RouteProp
         <h2>What will I pay?</h2>
         <p>This lookup is free on both Hedera networks. You can run it without connecting a wallet.</p>
         <h2>Call from an agent</h2>
-        {directory ? <p>Use <code>GET /api/catalog?network=hedera:testnet&amp;q=price</code> for JSON.
-          Add <code>&amp;format=csv</code> to download those results. Set <code>network=hedera:mainnet</code> for mainnet listings.</p>
+        {directory ? <p>Use <code>POST /api/discovery</code> for task-based supplier search or
+          <code> GET /api/catalog?network=hedera:testnet&amp;q=price</code> for an exact catalog lookup.
+          Add <code>&amp;format=csv</code> to the catalog URL to download matching offers.</p>
           : <p>POST to <code>/api/quote</code> with the example task and a <code>network</code> of <code>hedera:testnet</code> or <code>hedera:mainnet</code>.</p>}
       </>}
     </main>

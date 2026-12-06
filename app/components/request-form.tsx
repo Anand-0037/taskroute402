@@ -1,5 +1,7 @@
 "use client";
 
+import { acceptsConditionalTask, type ConditionalPolicy } from "@/lib/conditional-market";
+
 import Link from "next/link";
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
 import { OrderReceipt, type OrderStatus } from "./order-receipt";
@@ -26,6 +28,7 @@ type Result = {
   supplierPricingNote?: string;
   inputSharing?: string;
   freshnessNote?: string;
+  conditionalPolicy?: ConditionalPolicy;
   buyerCap?: string;
   estimatedTotal?: string;
   alternatives?: Array<{ label: string; task: string }>;
@@ -46,6 +49,10 @@ type Result = {
   quote?: FixedQuote;
 };
 
+function snapshotTask(pair: string) {
+  return "Get a current " + pair.replace("-", "/") + " market snapshot";
+}
+
 function readableTime(value: string) {
   return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" }).format(new Date(value));
 }
@@ -61,32 +68,42 @@ function fetchOrder(handle: OrderAccess, signal: AbortSignal) {
 
 type OpenedReceipt = { access: OrderAccess; order: OrderStatus };
 
-export function RequestForm({ heroCopy, snapshotReady, rhizoReady, refreshCheckout, checkoutChecking = false, reservePaused, facilitatorPaused, initialTask, initialNetwork = paymentNetwork }: {
+export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalReady, refreshCheckout, checkoutChecking = false,
+  checkoutCheckFailed, checkoutCheckedAt, checkoutBlocker, marketBriefEnabled, initialTask, initialNetwork = paymentNetwork }: {
   heroCopy: ReactNode;
   snapshotReady: boolean;
+  conditionalReady: boolean;
   rhizoReady: boolean;
   refreshCheckout?: () => void;
   checkoutChecking?: boolean;
-  reservePaused: boolean;
-  facilitatorPaused: boolean;
+  checkoutCheckFailed?: boolean;
+  checkoutCheckedAt?: number;
+  checkoutBlocker?: string | null;
+  marketBriefEnabled: boolean;
   initialTask?: string;
   initialNetwork?: CapabilityNetwork;
 }) {
   const [network, setNetwork] = useState<CapabilityNetwork>(initialNetwork);
   const [task, setTask] = useState(initialTask ?? "");
   const [orderLimit, setOrderLimit] = useState("");
+  const [showTerms, setShowTerms] = useState(false);
+  const briefPair = marketBriefPair(task);
+  const selectedPair = briefPair ?? marketPairs.find(pair => task === snapshotTask(pair));
   const kind = requestKind(task);
   const isFreeLookup = kind === "catalog" || kind === "exchange-rate";
   const namedNetwork = requestNetworkHint(task);
   const networkFromTask = isCapabilityNetwork(namedNetwork) ? namedNetwork : undefined;
-  const requestNetwork = networkFromTask ?? (isFreeLookup ? network : paymentNetwork);
+  const requestNetwork = networkFromTask ?? network;
+  const paidNetwork = requestNetwork === paymentNetwork;
   const catalogExport = kind === "catalog" && /\bcsv\b/i.test(task);
   const catalogSearch = kind === "catalog" && !catalogExport;
-  const showPaidFields = mayNeedOrderBudget(task);
-  const needsTextSupplier = isRhizoRequest(task) || isTextDraft(task) || !!passageTask(task) || !!marketBriefPair(task);
-  const checkoutReady = needsTextSupplier ? rhizoReady : snapshotReady;
+  const marketOrder = mayNeedOrderBudget(task);
+  const showPaidFields = marketOrder && paidNetwork;
+  const needsTextSupplier = isRhizoRequest(task) || isTextDraft(task) || !!passageTask(task) || !!briefPair;
+  const needsConditionalWorker = acceptsConditionalTask(task);
+  const checkoutReady = needsConditionalWorker ? conditionalReady : needsTextSupplier ? rhizoReady : snapshotReady;
   const submitLabel = catalogExport ? "Export CSV" : catalogSearch ? "Search listings" :
-    kind === "exchange-rate" ? "Look up network rate" : showPaidFields && checkoutReady && orderLimit ? "Check quote" :
+    kind === "exchange-rate" ? "Look up network rate" : showPaidFields && showTerms && checkoutReady && orderLimit ? "Check quote" :
     showPaidFields ? "Preview price" : "Check availability";
   const { accountId, mode } = useWallet();
   const [result, setResult] = useState<Result | null>(null);
@@ -254,14 +271,20 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, refreshChecko
     void checkRequest(Object.fromEntries(new FormData(event.currentTarget)), requestNetwork);
   }
 
+  function prefillMarketRequest(pair: string, includeExplanation: boolean) {
+    if (busy.current || attempt.current) return;
+    clearResult();
+    setTask(includeExplanation ? "Get a " + pair.replace("-", "/") + " market brief" : snapshotTask(pair));
+  }
+
   function chooseFollowup(nextTask: string) {
     if (busy.current || attempt.current) return;
     const hint = requestNetworkHint(nextTask);
-    const nextKind = requestKind(nextTask);
-    const selected = isCapabilityNetwork(hint) ? hint
-      : nextKind === "order" ? paymentNetwork : networkFromTask ?? network;
+    const selected = isCapabilityNetwork(hint) ? hint : networkFromTask ?? network;
     setNetwork(selected);
     setTask(nextTask);
+    setOrderLimit("");
+    setShowTerms(false);
     // A changed scope always starts with a free check, even when the previous brief included a budget.
     void checkRequest({ task: nextTask }, selected);
   }
@@ -470,7 +493,7 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, refreshChecko
               </div>
             </div>
             <form ref={formRef} onSubmit={findServices} onChange={clearResult}>
-              {isFreeLookup && <div className="order-fields">
+              <div className="order-fields">
                 <label htmlFor="request-network">Hedera network
                   <select id="request-network" value={requestNetwork} disabled={fieldsLocked || Boolean(networkFromTask)} onChange={(event) => {
                     const selected = event.target.value;
@@ -480,19 +503,20 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, refreshChecko
                     <option value="hedera:testnet">Testnet</option>
                     <option value="hedera:mainnet">Mainnet</option>
                   </select>
-                  {networkFromTask && <span className="form-hint">Network from your request</span>}
+                  <span className="form-hint">{networkFromTask ? "Network from your request" : "Paid orders use Hedera testnet."}</span>
                 </label>
-              </div>}
+              </div>
               <label className="task-label" htmlFor="task">{catalogSearch ? "Search Hedera x402 listings" : "What do you need done?"}</label>
-              {!isFreeLookup && !result?.alternatives?.length && <div className="pair-picker" role="group" aria-label="Prefill a market snapshot request">
+              {marketOrder && paidNetwork && !needsTextSupplier && !needsConditionalWorker && !result?.alternatives?.length && <div className="pair-picker" role="group" aria-label="Prefill a market snapshot request">
                 {marketPairs.map(pair => <button key={pair} type="button" disabled={fieldsLocked}
-                  onClick={() => {
-                    if (busy.current || attempt.current) return;
-                    clearResult();
-                    setTask("Get a current " + pair.replace("-", "/") + " market snapshot");
-                    formRef.current?.querySelector("textarea")?.focus();
-                  }}>{pair.replace("-", "/")}</button>)}
+                  aria-pressed={selectedPair === pair}
+                  onClick={() => prefillMarketRequest(pair, !!briefPair)}>{pair.replace("-", "/")}</button>)}
               </div>}
+              {marketBriefEnabled && selectedPair && paidNetwork && !isFreeLookup && <label className="brief-option">
+                <input type="checkbox" checked={!!briefPair} disabled={fieldsLocked}
+                  onChange={event => prefillMarketRequest(selectedPair, event.target.checked)} />
+                Include a short explanation
+              </label>}
               <textarea id="task" name="task" value={task} onChange={(event) => setTask(event.target.value)} placeholder="Describe the result you need" aria-describedby="task-hint" required minLength={2} maxLength={1500} rows={4} disabled={fieldsLocked} />
               <p className="form-hint" id="task-hint">{catalogSearch
                 ? "A domain query matches endpoint hosts in the x402 catalogs."
@@ -501,9 +525,15 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, refreshChecko
                 : isTextDraft(task) || isRhizoRequest(task) || passageTask(task) ? "Short text on Hedera testnet. Your prompt goes to the supplier after payment."
                 : showPaidFields ? "Leave the order limit blank to preview the price."
                 : "Describe the outcome in your own words. If a detail is missing, TaskRoute will ask."}</p>
-              <div className="order-fields" hidden={!showPaidFields}>
+              {showPaidFields && <button className="terms-toggle" type="button" aria-expanded={showTerms}
+                aria-controls="order-terms" disabled={fieldsLocked} onClick={() => {
+                  clearResult();
+                  setShowTerms(!showTerms);
+                  if (showTerms) setOrderLimit("");
+                }}>{showTerms ? "Hide budget and deadline" : "Set a budget and deadline"}</button>}
+              <div id="order-terms" className="order-fields" hidden={!showPaidFields || !showTerms}>
                 <label htmlFor="deadline">Delivery deadline
-                  <select id="deadline" name="deadline" defaultValue="asap" disabled={fieldsLocked || !showPaidFields}>
+                  <select id="deadline" name="deadline" defaultValue="asap" disabled={fieldsLocked || !showPaidFields || !showTerms}>
                     <option value="asap">Within 15 minutes</option>
                     <option value="hour">Within an hour</option>
                     <option value="today">Within 8 hours</option>
@@ -512,18 +542,24 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, refreshChecko
                 </label>
                 <label htmlFor="maxPrice">Order limit, excluding wallet fees
                   <span className="price-field">
-                    <input id="maxPrice" name="maxPrice" type="number" value={orderLimit} onChange={event => setOrderLimit(event.target.value)} min="0.00000001" max="999999" step="0.00000001" placeholder="Your HBAR limit" inputMode="decimal" disabled={fieldsLocked || !showPaidFields} />
+                    <input id="maxPrice" name="maxPrice" type="number" value={orderLimit} onChange={event => setOrderLimit(event.target.value)} min="0.00000001" max="999999" step="0.00000001" placeholder="Your HBAR limit" inputMode="decimal" disabled={fieldsLocked || !showPaidFields || !showTerms} />
                     <span>HBAR</span>
                   </span>
                 </label>
               </div>
-              {showPaidFields && <p className="form-hint">MetaMask adds its network fee separately.</p>}
+              {showPaidFields && showTerms && <p className="form-hint">MetaMask adds its network fee separately.</p>}
               {showPaidFields && checkoutChecking && <p className="form-hint" role="status">Checking payment availability…</p>}
               {showPaidFields && !checkoutChecking && !checkoutReady && <p className="form-hint checkout-notice">
-                <strong>Quote preview</strong> · {reservePaused ? "The seller’s fulfillment and refund reserve is unavailable."
-                  : facilitatorPaused ? "The Hedera payment facilitator is temporarily unavailable."
-                    : needsTextSupplier && snapshotReady ? "The text supplier is unavailable for checkout." : "Hedera testnet checkout is unavailable."}
+                <strong>Quote preview</strong> · {checkoutCheckFailed ? "Could not check checkout status. You can still preview the price."
+                  : checkoutBlocker === "reserve" ? "The seller needs more test HBAR to cover delivery and refunds."
+                  : checkoutBlocker === "reserve_unverified" ? "The seller’s available funds could not be verified."
+                  : checkoutBlocker === "facilitator" ? "The Hedera payment facilitator is temporarily unavailable."
+                  : needsConditionalWorker && snapshotReady ? "Conditional checkout is paused during the worker upgrade."
+                  : needsTextSupplier && snapshotReady ? "The text supplier is unavailable for checkout." : "Hedera testnet checkout is unavailable."}
                 {refreshCheckout && <> <button className="text-link" type="button" onClick={refreshCheckout}>Refresh status</button></>}
+                {checkoutCheckedAt && <small className="status-time">Checked <time dateTime={new Date(checkoutCheckedAt).toISOString()}>
+                  {new Intl.DateTimeFormat(undefined, { timeStyle: "short" }).format(checkoutCheckedAt)}
+                </time></small>}
               </p>}
               <button className="primary-button find-button" type="submit" disabled={pending || fieldsLocked || readingReceipt}>
                 {pending ? "Checking…" : submitLabel}
@@ -536,6 +572,14 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, refreshChecko
                 {!result.work && result.kind === "matched" && <strong>{result.capability}{result.format && " · " + result.format}</strong>}
                 {result.inputSharing && <p>{result.inputSharing}</p>}
                 {result.supplierPricingNote && <p>{result.supplierPricingNote}</p>}
+                {result.conditionalPolicy && <section aria-label="When TaskRoute pays a supplier">
+                  <p><strong>Your rule</strong> · BTC/USD {result.conditionalPolicy.direction} ${result.conditionalPolicy.thresholdUsd}</p>
+                  <dl className="quote-terms">
+                    <div><dt>Kraken meets the rule</dt><dd>Buy an Oracle7 confirmation. Flag any disagreement or incompatible observation times for review.</dd></div>
+                    <div><dt>Kraken does not meet the rule</dt><dd>Skip Oracle7. Supplier spend is 0 test HBAR.</dd></div>
+                  </dl>
+                  <p>Your fixed order price covers either outcome.</p>
+                </section>}
                 {result.freshnessNote && <p><strong>Data freshness</strong> {result.freshnessNote}</p>}
                 {result.quote && <>
                   <p>Fixed price <strong>{result.quote.amount} testnet HBAR</strong>{mode === "metamask" && " plus MetaMask network fees"}.</p>
@@ -554,6 +598,10 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, refreshChecko
                     : "Keep this tab open through payment. Download the private receipt once your order opens."}</p>}
                   <p>Failed delivery is reviewed for a refund to the paying account.</p>
                 </>}
+                {mode === "metamask" && result.quote && fee?.fee && Number(fee.fee) >= Number(result.quote.amount) &&
+                  <p className="form-hint">The estimated MetaMask fee is at least as much as the work. HashPack and Kabila offer sponsored checkout when available.</p>}
+                {result.estimate && !result.estimate.operatingCostConfigured &&
+                  <p className="form-hint">This estimate excludes unconfigured operating expenses. It cannot establish profit.</p>}
                 {!result.quote && result.estimatedTotal && <p>Estimated order total <strong>{result.estimatedTotal} test HBAR</strong>.</p>}
                 {!result.quote && result.supplierPrice && <p>Supplier input · {result.supplier}: {result.supplierPrice}</p>}
                 {!result.quote && !result.supplierPrice && result.supplierMinimum !== undefined &&

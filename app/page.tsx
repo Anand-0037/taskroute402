@@ -1,5 +1,6 @@
 import Image from "next/image";
 import Link from "next/link";
+import { conditionalMarketId } from "@/lib/conditional-market";
 import { HomeCheckout, HomeRequest, HomeWallet, PaidAvailability } from "./components/home-checkout";
 import { capabilities, isCapabilityNetwork, marketPairs, marketSnapshot, needsRhizoWorker, paymentNetwork } from "@/lib/capabilities";
 
@@ -8,6 +9,9 @@ import { homeDescription, pageMetadata, publicOrigin, siteName } from "@/lib/sit
 export const dynamic = "force-dynamic";
 
 export const metadata = pageMetadata("/", "TaskRoute 402 | Subcontracting agent on Hedera", homeDescription);
+
+const featuredCapabilities = [...capabilities].sort((first, second) =>
+  Number(second.id === conditionalMarketId) - Number(first.id === conditionalMarketId));
 
 const links = [
   { name: "Capabilities", href: "/capabilities" },
@@ -41,10 +45,10 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ c
         </div>
       </header>
       <main>
-        <HomeRequest key={[capability, initialNetwork, marketPair].join(":")} initialTask={initialTask} initialNetwork={initialNetwork} heroCopy={
+        <HomeRequest key={[capability, initialNetwork, marketPair].join(":")} initialTask={initialTask} initialNetwork={initialNetwork} marketBriefEnabled={capabilities.some(service => service.id === "market-brief")} heroCopy={
           <div className="hero-copy">
-            <h1 id="headline">{selected?.label ?? "Get a crypto price snapshot"}</h1>
-            <p>{selected?.description ?? "Pick a pair to price a sourced USD snapshot, or describe another task. You can preview the cost without a wallet."}</p>
+            <h1 id="headline">{selected?.label ?? "Hire an agent to get work done."}</h1>
+            <p>{selected?.description ?? "Describe the result you need. TaskRoute checks which jobs it can fulfill, quotes a fixed price, and pays the suppliers needed to deliver it."}</p>
             <Link className="workspace-link" href="/capabilities">Browse capabilities <span aria-hidden="true">↗</span></Link>
           </div>
         } />
@@ -54,13 +58,13 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ c
               <h2 id="capabilities-title">Explore capabilities</h2>
               <p>See what you can order and which tools are free to use.</p>
             </div>
-            <Link className="outline-button" href="/capabilities">View all capabilities <span aria-hidden="true">↗</span></Link>
+            <Link className="outline-button" href="/capabilities/x402-directory#catalog-search-title">Find a supplier <span aria-hidden="true">↗</span></Link>
           </div>
           <div className="capability-list">
-            {capabilities.map((service) => {
+            {featuredCapabilities.map((service) => {
               return (
                 <article className="capability" key={service.id}>
-                  {service.requiresPayment ? <PaidAvailability requiresRhizo={needsRhizoWorker(service.id)} />
+                  {service.requiresPayment ? <PaidAvailability requiresRhizo={needsRhizoWorker(service.id)} conditional={service.id === conditionalMarketId} />
                     : <span className="format" data-free>Free · {service.format}</span>}
                   <h3><Link className="text-link" href={service.page}>{service.label} <span aria-hidden="true">↗</span></Link></h3>
                   <p>{service.description}</p>
@@ -90,9 +94,6 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ c
           <Link className="outline-button" href="/docs">Read the x402 API guide <span aria-hidden="true">→</span></Link>
         </section>
       </main>
-      <footer className="site-footer">
-        <div className="shell footer-inner"><span>TaskRoute 402</span><a href="#request">New request <span aria-hidden="true">↑</span></a></div>
-      </footer>
     </HomeCheckout>
   );
 }

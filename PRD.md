@@ -1,6 +1,6 @@
 # x402 Service Platform — Product requirements
 
-**Working product description · ETHGlobal Agentic Markets · From Scratch**
+**Working product description · ETHGlobal Agentic Markets · From Scratch**  
 **Event track:** Building from Scratch. **Target partner prize:** [Hedera Most Profitable Agent](https://ethglobal.com/events/agenticmarkets/prizes#hedera).
 
 ## 1. Product decision
@@ -11,11 +11,11 @@ The product has one main orchestrator and seller account. Customers create walle
 
 The buyer sees the platform's quote, what will be delivered, estimated turnaround, status and refund terms. Supplier names and routing details need only be shown where attribution, privacy disclosures or the agreement require them. A separate public directory lets humans and agents search for supported capabilities and see qualified listings. The platform is responsible for the order it sells.
 
-The same request flow covers every approved capability. Coverage grows as routes are qualified. The ETHGlobal draft uses **TaskRoute 402** with `taskroute402.online` as a placeholder demo URL. Keep the public name and canonical URL configurable. Check **Routend** before launch for similar products, domain availability and brand conflicts. The [competitor note](#11-task402org-competitor-check) describes the current naming risk. Domain ownership and a live deployment remain unverified.
+The same request flow covers every approved capability. Coverage grows as routes are qualified. The public deployment is [TaskRoute 402](https://taskroute402.0xpay.fun). Keep the public name and canonical URL configurable. The [competitor note](#11-task402org-competitor-check) covers a similarly named x402 product.
 
 ### Procurement roadmap
 
-- A buyer can request a one-time above/below USD threshold decision as part of a snapshot. The worker stores the agreed plan, validates the purchased result, and computes the comparison. It uses one paid supplier input. Support for multi-input orders remains planned.
+- A buyer can request a one-time above/below USD threshold decision as part of a snapshot. The worker stores the agreed plan, validates the purchased result, and computes the comparison. It uses one paid supplier input. The v6 conditional route uses Kraken for the first observation and buys Oracle7 only when the persisted buyer rule triggers. The worker, ledger and buyer CLI apply the same verification rule. Missing or incompatible observation times result in review. The optional market brief also supports two independently recorded supplier payments.
 - Keep the USD snapshot as the verified checkout path. Quote each new order from the live supplier price, expected operating cost and observed refund loss. Leave the accepted price fixed.
 - The local BTC/USD pilot compares eligible unsigned Oracle7 and Vouch quotes and selects the lowest estimated cost when the option is enabled. Vouch can share an upstream price source with Oracle7. It uses a separate test USDC cap and pins the provider before checkout. A prior controlled supplier purchase verified Vouch’s payload; a paid TaskRoute order using the integrated Vouch route remains unverified. Fallback is off by default, and any recorded payment attempt blocks automatic switching.
 - Offer a BTC market context brief once both the price and sentiment suppliers have delivered independently. Track HBAR and test USDC expenses separately and use a documented conversion when quoting the combined job. A missing input makes the combined request unavailable before payment.
@@ -23,7 +23,7 @@ The same request flow covers every approved capability. Coverage grows as routes
 ### Testnet implementation and release checks
 
 - The browser and external buyer CLI share checkout. The seller worker owns fulfillment and polls Hedera for interrupted settlements. It can spend only after verifying the original payment reference, amount, buyer and seller. Postgres gives concurrent workers a single claim on each order.
-- The current capability is a USD market snapshot sold by TaskRoute and purchased from Oracle7. The receipt shows the result, retrieval time and links to both transactions. Additional suppliers need to deliver the same accepted output before the platform can offer automatic fallback.
+- The production v5 BTC/USD snapshot is sold by TaskRoute and purchased from Oracle7. Conditional checkout requires a coordinated v6 web and worker deployment with matching commit SHAs. The receipt shows the result, retrieval time and links to both transactions. Additional suppliers need to deliver the same accepted output before the platform can offer automatic fallback.
 - A fresh compatible worker heartbeat is required before checkout opens. A MetaMask payment intent is short-lived and bound to the paying wallet. Late or additional transfers require reconciliation, and an ambiguous supplier transaction retains its original reference.
 - Before public judging, verify an independent buyer's paid order through the public flow. Reconcile buyer payment, supplier cost, refunded amounts, fees and operating costs over the demo period. Keep testnet transfers and controlled transactions out of any real-revenue total.
 
@@ -113,7 +113,7 @@ flowchart TB
 - **A public/private boundary.** Keep private input, wallet-auth sessions, supplier authorization and artifacts in the protected order flow. Publish only approved metadata and scoped aggregate observations. Keep SEO and analytics tooling outside the payment and fulfillment path.
 - **Stable interfaces for later additions.** New suppliers join through catalog records and adapters. New listing channels read the public capability data. If added, the vault changes checkout, semantic memory extends route selection, and durable storage changes artifact retention. All use the same quote and order lifecycle.
 
-### Planned stack and runtime boundaries
+### Stack and runtime boundaries
 
 | Component | First implementation |
 | --- | --- |
@@ -164,6 +164,21 @@ Oracle7 and Vouch both accepted live Hedera testnet x402 payments in controlled 
 **First buyer pilot.** Use an opt-in order with an independent team that already has an agent workflow. Capture one task they need this week, its deadline and measurable acceptance criterion, and their maximum price. Offer a fixed quote after qualifying the supplier output and reserving the maximum delivery cost. Start with the BTC/USD snapshot only if the buyer brings that need.
 
 **Acceptance.** Exercise a successful primary order, a successful fallback order, and an order that refunds when neither route qualifies. Also exercise an ambiguous supplier payment and retry the same buyer request. Record whether each result met the output contract, count actual upstream debits, and verify the ledger against Hedera. Require one independent buyer to accept a real quote before treating the pilot as demand evidence.
+
+### Margin and failure rules shared by paid capabilities
+
+Use the same path for a snapshot, threshold decision, text job or multi-input brief. The capability defines the deliverable, hard requirements, eligible routes, validation and maximum supplier cost. The commerce layer owns the quote, buyer settlement, seller reserve and refund. Each new capability must pass this path with its own inputs and evidence before it can accept a payment.
+
+| When | TaskRoute decision |
+| --- | --- |
+| No supplier can satisfy a hard requirement | Explain the missing requirement before charging. Offer a narrower job only as a separate buyer choice. A price's retrieval time cannot satisfy a market-age guarantee. |
+| Catalog record exists but the live challenge differs | Check network, asset, payee and bounded cost from the live 402 terms. A catalog listing cannot authorize spend. An expired, changed or ineligible quote cannot be used. |
+| Profitable delivery exceeds the buyer's cap, or seller cannot cover existing commitments | Decline before charging. Price from capped input spend, configured operating cost, expected refund losses per successful delivery, and the minimum contribution. Reserve supplier spend and potential refunds separately from the margin calculation. Exclude routes whose required payment asset is already committed. Recheck current operating costs against the saved refund allowance and minimum contribution before authorizing payment. |
+| Buyer or supplier payment response is lost | Retain the original attempt and reconcile the same transaction. Do not repeat a charge or switch suppliers while either settlement is unknown. |
+| A paid input fails validation or delivery runs out of time | Record any settled supplier spend and seller fees. Return the verified refund under the order terms. Any future same-outcome fallback must fit the remaining deadline and spend cap after reconciliation. |
+| Order is delivered or refunded | Reconcile the full order with HashScan and calculate earned receipts minus supplier debits and seller-paid fees. A returned buyer payment contributes no earned receipts. Keep operating expenses, mixed-asset inputs and unmatched payments visible separately. |
+
+OpenRouter filters on capability and customer requirements before ranking providers. PayAI documents a distinct unresolved settlement state with recovery of the original payment, and Coinbase Bazaar publishes cached listings with structured metadata. Task402 publicly describes routing by quality and cost, plus verified delivery. TaskRoute's commercial test is whether it can sell one fixed outcome, pay suppliers from its own Hedera account and show the costs it absorbed on failed work. [OpenRouter provider routing](https://openrouter.ai/docs/guides/routing/provider-selection) · [PayAI error model](https://payai.network/developers) · [Coinbase Bazaar](https://docs.cdp.coinbase.com/api-reference/v2/rest-api/x402-facilitator/browse-the-catalog) · [Task402](https://task402.org/)
 
 ## 7. Planned small Hedera order vault
 

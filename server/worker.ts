@@ -1,12 +1,13 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { PrivateKey } from "@x402/hedera";
 import { prepareSupplierPayment, type WorkerWallet } from "./execution/executor";
-import { beginSupplierAttempt, claimBuyerReconciliation, claimPaidOrder, reconcileNativePayment, recordReconciledSupplierDebit, saveSupplierResult, holdSupplierAttempt } from "./orders";
+import { beginSupplierAttempt, claimBuyerReconciliation, claimConditionalOrder, claimPaidOrder, claimedSupplierOrder, failConditionalOrder, recordConditionalDecision, reconcileNativePayment, recordReconciledSupplierDebit, saveSupplierResult, holdSupplierAttempt, type Delivery } from "./orders";
 import { marketFreshnessWindowMs, marketResult, mirrorContainsSupplierTransfer, supplierNetwork, supplierPayTo, supplierTransactionKey } from "./worker-supplier";
 import { readRhizoQuote, rhizoCommitment, rhizoPayTo, rhizoPrompt, rhizoResult } from "./rhizo";
 
 import { vouchBalance } from "./vouch";
-import { applyMarketTaskResult } from "./market-task";
+import { readKrakenTrade } from "./kraken";
+import { applyMarketTaskResult, conditionalOracleResult } from "./market-task";
 import { formatSupplierResult, refreshSupplierQuote, supplierTransferMatches } from "./supplier-routing";
 import { supplierMirrorAttempts, supplierMirrorRetryDelayMs, supplierMirrorTimeoutMs } from "./worker-timing";
 import { marketBriefPrompt, validateMarketBriefNote } from "./market-brief";
@@ -69,7 +70,7 @@ async function confirmSupplierPayment(transaction: string, payer: string,
   return false;
 }
 
-let preferBrief = true;
+let nextQueue = 0;
 
 export async function reconcileBriefStep(seller: string, saved: BriefReconciliation) {
   const recipient = saved.position === 1 ? supplierPayTo : rhizoPayTo;
@@ -107,7 +108,7 @@ async function runBriefOnce(wallet: WorkerWallet, supportsRhizo: boolean, progre
     progress();
     let delivery: string | undefined;
     try {
-      const received = await prepared.submitOnce();
+      const received = await prepared.submitOnce(step.deadline_at.getTime());
       delivery = quote.provider === "rhizo" ? validateMarketBriefNote(rhizoResult(received))
         : marketResult(quote.pair, received);
     } catch {
@@ -136,19 +137,50 @@ export async function runSupplierWorkerOnce(wallet: WorkerWallet, progress: () =
   progress();
 
   const hasRhizo = process.env.TASKROUTE_RHIZO_TESTNET === "true";
-  const briefFirst = preferBrief;
-  preferBrief = !preferBrief;
-  if (briefFirst && await runBriefOnce(wallet, hasRhizo, progress)) return true;
-  const order = await claimPaidOrder(wallet.account, hasRhizo);
-  progress();
-  if (!order) return !briefFirst && await runBriefOnce(wallet, hasRhizo, progress);
+  const firstQueue = nextQueue;
+  nextQueue = (nextQueue + 1) % 3;
+  let conditional: Awaited<ReturnType<typeof claimConditionalOrder>> = null;
+  let order: Awaited<ReturnType<typeof claimPaidOrder>> = null;
+  for (let offset = 0; offset < 3 && !order; offset++) {
+    switch ((firstQueue + offset) % 3) {
+      case 0:
+        if (await runBriefOnce(wallet, hasRhizo, progress)) return true;
+        break;
+      case 1:
+        conditional = await claimConditionalOrder(wallet.account);
+        if (conditional) order = claimedSupplierOrder(conditional.order);
+        break;
+      case 2:
+        order = await claimPaidOrder(wallet.account, hasRhizo);
+        break;
+    }
+    progress();
+  }
+  if (!order) return false;
   if (order.supplierTransaction) {
     await holdSupplierAttempt(order.id, "A supplier payment attempt already exists. Reconcile it before any replacement purchase.");
     return true;
   }
 
   let started = false;
+  let purchaseDecision: NonNullable<Awaited<ReturnType<typeof recordConditionalDecision>>> | undefined;
   try {
+    const policy = conditional?.order.market_plan?.conditionalVerification;
+    if (conditional) {
+      if (!policy || conditional.order.deadline_at <= new Date()) {
+        await failConditionalOrder(order.id, conditional.claim, "The conditional check could not start before its deadline.");
+        return true;
+      }
+      const decision = conditional.order.conditional_decision ??
+        await recordConditionalDecision(conditional.order, conditional.claim, await readKrakenTrade());
+      progress();
+      if (!decision) {
+        await failConditionalOrder(order.id, conditional.claim, "The conditional decision could not be saved within the order deadline.");
+        return true;
+      }
+      if (decision.branch === "skip") return true;
+      purchaseDecision = decision;
+    }
     const prompt = order.supplierProvider === "rhizo" ? rhizoPrompt(order.task) : null;
     const quote = order.supplierProvider === "rhizo"
       ? await (async () => {
@@ -167,25 +199,29 @@ export async function runSupplierWorkerOnce(wallet: WorkerWallet, progress: () =
 
     // Persist the exact transaction before the only HTTP request allowed to settle it.
     if (!await beginSupplierAttempt(order.id, supplierTransaction, quote.costTinybars,
-      quote.provider === 'vouch' ? quote.amount : undefined)) {
-      await holdSupplierAttempt(order.id, "Order is no longer eligible for the quoted supplier purchase.");
+      quote.provider === "vouch" ? quote.amount : undefined, conditional?.claim)) {
+      const message = "Order is no longer eligible for the quoted supplier purchase.";
+      if (conditional) await failConditionalOrder(order.id, conditional.claim, message);
+      else await holdSupplierAttempt(order.id, message);
       return true;
     }
     started = true;
     progress();
 
-    let delivery: string | undefined;
+    let delivery: Delivery | undefined;
     try {
       const earliestMarketTime = Date.now() - marketFreshnessWindowMs;
-      const output = await prepared.submitOnce();
-      delivery = quote.provider === "rhizo" ? rhizoResult(output)
-        : applyMarketTaskResult(order.marketPlan, formatSupplierResult(quote, output, earliestMarketTime), output);
+      const output = await prepared.submitOnce(order.deadlineAt.getTime());
+      delivery = policy && purchaseDecision
+        ? conditionalOracleResult(policy, output, purchaseDecision)
+        : { kind: "text", content: quote.provider === "rhizo" ? rhizoResult(output)
+          : applyMarketTaskResult(order.marketPlan, formatSupplierResult(quote, output, earliestMarketTime), output) };
     } catch {
       // Payment could have completed before the supplier lost the response.
     }
 
     if (delivery !== undefined) {
-      await saveSupplierResult(order.id, supplierTransaction, { kind: "text", content: delivery });
+      await saveSupplierResult(order.id, supplierTransaction, delivery);
     }
     progress();
     const paid = await confirmSupplierPayment(supplierTransaction, wallet.account, quote);
@@ -198,6 +234,10 @@ export async function runSupplierWorkerOnce(wallet: WorkerWallet, progress: () =
     }
     return true;
   } catch {
+    if (conditional && !started) {
+      await failConditionalOrder(order.id, conditional.claim, "A required source was unavailable within the saved price and deadline. The order will be reviewed for a refund.");
+      return true;
+    }
     await holdSupplierAttempt(order.id, started
       ? "Fulfillment failed after creating a supplier payment attempt. Reconcile the recorded transaction before retrying."
       : "Could not start a compatible supplier purchase within the order budget.");

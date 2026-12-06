@@ -5,6 +5,7 @@ import { parseArgs } from "node:util";
 import { AccountId, Hbar, PrivateKey, TransactionId, TransferTransaction } from "@hiero-ledger/sdk";
 import { x402Client, x402HTTPClient } from "@x402/core/client";
 import { isCapabilityNetwork, marketBrief, marketSnapshot, rhizoChat } from "../lib/capabilities";
+import { conditionalMarketId, evaluateConditionalDelivery } from "../lib/conditional-market";
 import { saveOrderReceipt } from "./order-receipt";
 
 const network = "hedera:testnet";
@@ -98,6 +99,22 @@ async function poll(origin: URL, id: string, token: string, expectedCapability?:
         throw Error("The delivered market brief is missing distinct confirmed supplier payments.");
       }
     }
+    if (order.status === "delivered" && (order.capabilityId === conditionalMarketId || expectedCapability === conditionalMarketId)) {
+      const receipt = order.conditionalReceipt;
+      const outcome = receipt && evaluateConditionalDelivery(receipt.policy, receipt, receipt.confirmation);
+      if (!outcome || receipt.outcome !== outcome.outcome ||
+          !["skipped", "purchased"].includes(receipt.spendStatus) ||
+          typeof receipt.maximumSupplierTinybars !== "string" || !positiveAtomic.test(receipt.maximumSupplierTinybars) ||
+          typeof receipt.actualSupplierTinybars !== "string" || typeof receipt.unusedSupplierTinybars !== "string" ||
+          (outcome.outcome === "no-trigger"
+            ? receipt.spendStatus !== "skipped" || order.supplierTransaction || receipt.actualSupplierTinybars !== "0"
+            : receipt.spendStatus !== "purchased" || typeof order.supplierTransaction !== "string" ||
+              !debitReference.test(order.supplierTransaction) || !positiveAtomic.test(receipt.actualSupplierTinybars)) ||
+          BigInt(receipt.actualSupplierTinybars) > BigInt(receipt.maximumSupplierTinybars) ||
+          receipt.unusedSupplierTinybars !== (BigInt(receipt.maximumSupplierTinybars) - BigInt(receipt.actualSupplierTinybars)).toString()) {
+        throw Error("The conditional receipt does not match its confirmed supplier spend and market evidence.");
+      }
+    }
     if (order.status === "delivered" &&
         (!["text", "svg", "image"].includes(order.result?.kind) || typeof order.result?.content !== "string")) {
       throw Error("The delivered order is missing its result.");
@@ -105,7 +122,7 @@ async function poll(origin: URL, id: string, token: string, expectedCapability?:
     if (["delivered", "refunded", "needs_review"].includes(order.status)) {
       console.log(JSON.stringify({
         id, status: order.status, capabilityId: order.capabilityId, result: order.result, failure: order.failure,
-        amountPaid: order.amountPaid, subcontractSteps,
+        amountPaid: order.amountPaid, subcontractSteps, conditionalReceipt: order.conditionalReceipt,
         transaction: order.transaction, supplierTransaction: order.supplierTransaction,
         refundTransaction: order.refundTransaction, amountRefunded: order.amountRefunded,
       }, null, 2));
@@ -232,7 +249,7 @@ async function main() {
   if (!quote || quoted.kind === "budget") {
     if (values.pay || values.challenge) throw Error("Checkout unavailable. " + message);
     console.log(JSON.stringify({ capability, kind: quoted.kind, checkoutAvailable: false, estimatedTotal: quoted.estimatedTotal,
-      supplierPrice: quoted.supplierPrice, buyerCap: quoted.buyerCap, freshnessNote: quoted.freshnessNote, work: quoted.work, alternatives: quoted.alternatives, message }, null, 2));
+      supplierPrice: quoted.supplierPrice, buyerCap: quoted.buyerCap, freshnessNote: quoted.freshnessNote, conditionalPolicy: quoted.conditionalPolicy, work: quoted.work, alternatives: quoted.alternatives, message }, null, 2));
     return;
   }
   const checkout = checkoutUrl(origin, quote.id);
@@ -241,7 +258,7 @@ async function main() {
       !(Date.parse(quote.expiresAt) > Date.now()) || ownUrl(quote.checkoutPath, origin).href !== checkout.href) {
     throw Error("Quote is expired, outside the payment cap, or incompatible with testnet checkout.");
   }
-  console.log(JSON.stringify({ capability, quote, freshnessNote: quoted.freshnessNote }, null, 2));
+  console.log(JSON.stringify({ capability, quote, freshnessNote: quoted.freshnessNote, conditionalPolicy: quoted.conditionalPolicy }, null, 2));
   if (!values.pay && !values.challenge) return;
   if (!accountPattern.test(buyer)) throw Error("Set HEDERA_BUYER_ACCOUNT_ID to request a testnet challenge.");
   const challenge = await post(checkout, { accountId: buyer });

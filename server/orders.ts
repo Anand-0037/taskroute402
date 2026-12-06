@@ -1,3 +1,5 @@
+import { conditionalMarketId, meetsThreshold, type ConditionalDecision, type ConditionalReceipt, type MarketReading } from "../lib/conditional-market";
+import { marketSnapshotData } from "../lib/market-receipt";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { Pool, type PoolClient } from "pg";
 import type { MarketTaskPlan } from "./market-task";
@@ -7,10 +9,10 @@ import { buyerReceiptDetails } from "./buyer-receipt-details";
 import { nativeObservationWindowMs } from "./native-payment-evidence";
 import { vouchBalance } from "./vouch";
 import { canAffordOrder, maximumRefundFee, readSellerBalance, sellerJobCost } from "./treasury";
-import { orderDbConnectTimeoutMs, orderDbQueryTimeoutMs, orderDbStatementTimeoutMs } from "./worker-timing";
+import { orderDbConnectTimeoutMs, orderDbQueryTimeoutMs, orderDbStatementTimeoutMs, supplierPurchaseTimeoutMs } from "./worker-timing";
 
 export type OrderStatus = "quoted" | "settling" | "paid" | "fulfilling" | "delivered" | "needs_review" | "refund_pending" | "refunded";
-export type Delivery = { kind: "text" | "svg" | "image"; content: string };
+export type Delivery = { kind: "text" | "svg" | "image"; content: string; confirmation?: MarketReading; conditionalOutcome?: ConditionalReceipt["outcome"] };
 
 export type StoredOrder = {
   id: string;
@@ -19,7 +21,8 @@ export type StoredOrder = {
   amount: string;
   supplier_budget: string;
   supplier_provider: "oracle7" | "vouch" | "rhizo";
-  subcontract_kind?: "market_brief" | null;
+  subcontract_kind?: "market_brief" | "conditional_market" | null;
+  conditional_decision?: ConditionalDecision | null;
   supplier_request_hash?: string | null;
   supplier_offer_atomic: string | null;
   supplier_spend_atomic: string | null;
@@ -130,6 +133,8 @@ const schema = `
   ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS delivered_at timestamptz;
   ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS treasury_hold_until timestamptz;
   ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS treasury_method text;
+  CREATE INDEX IF NOT EXISTS taskroute_idle_quotes_idx ON taskroute_orders(pay_to,expires_at,id)
+    WHERE status='quoted' AND treasury_method IS NULL AND payment_tx IS NULL;
   ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS supplier_provider text NOT NULL DEFAULT 'oracle7';
   ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS supplier_offer_atomic bigint;
   ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS supplier_spend_atomic bigint;
@@ -154,7 +159,16 @@ const schema = `
   CREATE UNIQUE INDEX IF NOT EXISTS taskroute_supplier_attempt_step_idx
     ON taskroute_supplier_attempts(order_id,subcontract_position) WHERE subcontract_position IS NOT NULL;
   CREATE INDEX IF NOT EXISTS taskroute_supplier_attempt_order_idx ON taskroute_supplier_attempts(order_id);
-  ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS subcontract_kind text CHECK (subcontract_kind='market_brief');
+  ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS subcontract_kind text;
+  DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='taskroute_orders'::regclass
+      AND conname='taskroute_orders_supported_subcontract_check') THEN
+      ALTER TABLE taskroute_orders DROP CONSTRAINT IF EXISTS taskroute_orders_subcontract_kind_check;
+      ALTER TABLE taskroute_orders ADD CONSTRAINT taskroute_orders_supported_subcontract_check
+        CHECK (subcontract_kind IN ('market_brief','conditional_market'));
+    END IF;
+  END $$;
+  ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS conditional_decision jsonb;
   ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS subcontract_claim uuid;
   CREATE TABLE IF NOT EXISTS taskroute_subcontracts (
     order_id uuid NOT NULL REFERENCES taskroute_orders(id) ON DELETE CASCADE,
@@ -213,6 +227,8 @@ export function checkoutConfigured() {
     (process.env.ORDER_ACCESS_SECRET?.length ?? 0) >= 32;
 }
 
+export class QuoteCapacityReached extends Error {}
+
 export async function issueQuote(args: {
   task: string; pair: string; amount: string; supplierBudget: string; payTo: string;
   feePayer: string; deadlineAt: Date; expiresAt: Date;
@@ -226,24 +242,41 @@ export async function issueQuote(args: {
   const [first, second] = args.subcontractBudgets ?? [null, null];
   if (first && second && (BigInt(first) <= 0n || BigInt(second) <= 0n ||
       BigInt(first) + BigInt(second) !== BigInt(args.supplierBudget))) throw Error("Invalid subcontract budgets.");
-  const result = await db.query<StoredOrder>(
-    `WITH created AS (
-       INSERT INTO taskroute_orders (id,task,pair,amount,supplier_budget,pay_to,fee_payer,deadline_at,expires_at,supplier_provider,supplier_offer_atomic,market_plan,supplier_decision,supplier_request_hash,quoted_operating_cost,quoted_refund_loss,subcontract_kind)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14,$15,$16,
-         CASE WHEN $17::bigint IS NOT NULL THEN 'market_brief' END) RETURNING *
-     ), steps AS (
-       INSERT INTO taskroute_subcontracts (order_id,position,budget_tinybars)
-       SELECT created.id, budgets.position, budgets.amount FROM created
-       CROSS JOIN (VALUES (1,$17::bigint),(2,$18::bigint)) AS budgets(position,amount)
-       WHERE created.subcontract_kind='market_brief'
-     )
-     SELECT * FROM created`,
-    [id, args.task, args.pair, args.amount, args.supplierBudget, args.payTo, args.feePayer, args.deadlineAt, args.expiresAt,
-      args.supplierProvider ?? 'oracle7', args.supplierOfferAtomic ?? null, args.marketPlan ? JSON.stringify(args.marketPlan) : null,
-      args.supplierDecision ? JSON.stringify(args.supplierDecision) : null, args.supplierRequestHash ?? null,
-      args.operatingCost ?? null, args.refundLoss ?? null, first, second],
-  );
-  return result.rows[0];
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    // Use a separate lock from checkout reservation. Anonymous quotes never reserve funds.
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["taskroute-quote-issuance:" + args.payTo]);
+    const { rowCount } = await client.query(
+      "SELECT 1 FROM taskroute_orders WHERE pay_to=$1 AND status='quoted' AND treasury_method IS NULL " +
+      "AND payment_tx IS NULL AND expires_at>statement_timestamp() LIMIT 60", [args.payTo],
+    );
+    if (rowCount === 60) throw new QuoteCapacityReached("Unpaid quote capacity reached.");
+    const result = await client.query<StoredOrder>(
+      `WITH created AS (
+         INSERT INTO taskroute_orders (id,task,pair,amount,supplier_budget,pay_to,fee_payer,deadline_at,expires_at,supplier_provider,supplier_offer_atomic,market_plan,supplier_decision,supplier_request_hash,quoted_operating_cost,quoted_refund_loss,subcontract_kind)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14,$15,$16,
+           CASE WHEN $17::bigint IS NOT NULL THEN 'market_brief' WHEN $12::jsonb ? 'conditionalVerification' THEN 'conditional_market' END) RETURNING *
+       ), steps AS (
+         INSERT INTO taskroute_subcontracts (order_id,position,budget_tinybars)
+         SELECT created.id, budgets.position, budgets.amount FROM created
+         CROSS JOIN (VALUES (1,$17::bigint),(2,$18::bigint)) AS budgets(position,amount)
+         WHERE created.subcontract_kind='market_brief'
+       )
+       SELECT * FROM created`,
+      [id, args.task, args.pair, args.amount, args.supplierBudget, args.payTo, args.feePayer, args.deadlineAt, args.expiresAt,
+        args.supplierProvider ?? 'oracle7', args.supplierOfferAtomic ?? null, args.marketPlan ? JSON.stringify(args.marketPlan) : null,
+        args.supplierDecision ? JSON.stringify(args.supplierDecision) : null, args.supplierRequestHash ?? null,
+        args.operatingCost ?? null, args.refundLoss ?? null, first, second],
+    );
+    await client.query("COMMIT");
+    return result.rows[0];
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 export async function findOrder(id: string) {
@@ -276,9 +309,9 @@ async function committedTreasury(db: Pool | PoolClient, seller: string, exclude:
 }
 
 export async function recentRefundLosses(seller: string) {
-  const { rows: [row] } = await (await database()).query<{ total_loss: string; settled_count: string }>(
+  const { rows: [row] } = await (await database()).query<{ total_loss: string; delivered_count: string }>(
     `SELECT COALESCE(SUM(supplier_cost + refund_fee + refund_failure_fees) FILTER (WHERE status='refunded'),0)::text AS total_loss,
-       COUNT(*)::text AS settled_count
+       COUNT(*) FILTER (WHERE status='delivered')::text AS delivered_count
      FROM (
        SELECT status, supplier_cost, refund_fee, refund_failure_fees FROM taskroute_orders
        WHERE pay_to=$1 AND settlement_verified AND status IN ('delivered','refunded')
@@ -286,13 +319,31 @@ export async function recentRefundLosses(seller: string) {
        ORDER BY updated_at DESC, id DESC LIMIT 30
      ) AS recent`, [seller],
   );
-  return { totalLoss: BigInt(row.total_loss), settledCount: BigInt(row.settled_count) };
+  return { totalLoss: BigInt(row.total_loss), deliveredCount: BigInt(row.delivered_count) };
 }
 
-export async function treasuryCanQuote(seller: string, price: string, supplierBudget: string, operatingCost = sellerJobCost()) {
+async function treasuryObservationTime(db: Pool) {
+  const { rows: [{ observedSince }] } = await db.query<{ observedSince: string }>(
+    'SELECT clock_timestamp()::text AS "observedSince"',
+  );
+  return observedSince;
+}
+
+export async function treasuryCanQuote(seller: string, price: string, supplierBudget: string,
+  operatingCost = sellerJobCost(), refundLoss = 0n) {
+  const db = await database();
+  const observedSince = await treasuryObservationTime(db);
   const balance = await readSellerBalance(seller);
-  const committed = await committedTreasury(await database(), seller, null);
-  return committed !== null && canAffordOrder(balance, committed.hbar, price, supplierBudget, operatingCost);
+  const committed = await committedTreasury(db, seller, null, observedSince);
+  return committed !== null && canAffordOrder(balance, committed.hbar, price, supplierBudget, operatingCost, refundLoss);
+}
+
+export async function canFundVouchQuote(seller: string, tokenCost: bigint) {
+  const db = await database();
+  const observedSince = await treasuryObservationTime(db);
+  const balance = await vouchBalance(seller);
+  const committed = await committedTreasury(db, seller, null, observedSince);
+  return committed !== null && balance >= committed.tokens + tokenCost;
 }
 
 type EvmIntent = { buyer: string; proof: string };
@@ -308,9 +359,7 @@ export async function reserveCheckout(order: StoredOrder, method: "native" | "ev
     );
     if (lease) return true;
   }
-  const { rows: [{ observedSince }] } = await db.query<{ observedSince: string }>(
-    'SELECT clock_timestamp()::text AS "observedSince"',
-  );
+  const observedSince = await treasuryObservationTime(db);
   const [balance, tokenBalance] = await Promise.all([
     readSellerBalance(order.pay_to),
     order.supplier_provider === "vouch" ? vouchBalance(order.pay_to) : 0n,
@@ -343,7 +392,9 @@ export async function reserveCheckout(order: StoredOrder, method: "native" | "ev
     const currentCost = sellerJobCost();
     const quotedCost = BigInt(order.quoted_operating_cost ?? "0");
     const operatingReserve = quotedCost > currentCost ? quotedCost : currentCost;
-    if (committed === null || !canAffordOrder(balance, committed.hbar, order.amount, order.supplier_budget, operatingReserve) ||
+    const refundLoss = BigInt(order.quoted_refund_loss ?? "0");
+    if (committed === null ||
+        !canAffordOrder(balance, committed.hbar, order.amount, order.supplier_budget, operatingReserve, refundLoss) ||
         (order.supplier_provider === "vouch" &&
           (!order.supplier_offer_atomic || tokenBalance < committed.tokens + BigInt(order.supplier_offer_atomic)))) {
       await client.query("ROLLBACK");
@@ -465,16 +516,64 @@ export async function claimPaidOrder(seller: string, supportsRhizo = false) {
     await holdSupplierAttempt(order.id, "The delivery deadline expired before the supplier call.");
     return null;
   }
-  return { id: order.id, task: order.task, requestHash: order.supplier_request_hash, marketPlan: order.market_plan ?? null, supplierChoice: order.pair, supplierBudget: order.supplier_budget,
-    supplierProvider: order.supplier_provider, supplierOfferAtomic: order.supplier_offer_atomic,
-    supplierTransaction: order.supplier_tx ?? undefined };
+  return claimedSupplierOrder(order);
 }
 
-export async function beginSupplierAttempt(id: string, txId: string, amount: string, atomic?: string) {
+export function claimedSupplierOrder(order: StoredOrder) {
+  return { id: order.id, task: order.task, requestHash: order.supplier_request_hash, marketPlan: order.market_plan ?? null, supplierChoice: order.pair, supplierBudget: order.supplier_budget,
+    supplierProvider: order.supplier_provider, supplierOfferAtomic: order.supplier_offer_atomic,
+    supplierTransaction: order.supplier_tx ?? undefined, deadlineAt: order.deadline_at };
+}
+
+export async function claimConditionalOrder(seller: string) {
+  const claim = randomUUID();
+  const { rows: [order] } = await (await database()).query<StoredOrder>(
+    "UPDATE taskroute_orders SET status='subcontract_fulfilling',subcontract_claim=$2,updated_at=now() " +
+    "WHERE id=(SELECT id FROM taskroute_orders WHERE pay_to=$1 AND subcontract_kind='conditional_market' " +
+    "AND settlement_verified AND supplier_tx IS NULL AND refund_tx IS NULL AND (status='subcontract_paid' " +
+    "OR (status='subcontract_fulfilling' AND updated_at<now()-interval '90 seconds')) " +
+    "ORDER BY updated_at,id FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *", [seller, claim],
+  );
+  return order ? { order, claim } : null;
+}
+
+export async function recordConditionalDecision(order: StoredOrder, claim: string, primary: MarketReading) {
+  const policy = order.market_plan?.conditionalVerification;
+  if (!policy) throw Error("Conditional order is missing its quoted policy.");
+  const purchase = meetsThreshold(primary.priceUsd, policy);
+  const decision: ConditionalDecision = { primary, branch: purchase ? "purchase" : "skip" };
+  const delivery: Delivery = { kind: "text", conditionalOutcome: "no-trigger",
+    content: "Kraken reported BTC/USD at $" + primary.priceUsd + ". The quoted threshold condition did not pass." };
+  const saved = await (await database()).query(
+    "UPDATE taskroute_orders SET conditional_decision=$3::jsonb,updated_at=now(), " +
+    "status=CASE WHEN $4::boolean THEN status ELSE 'delivered' END, " +
+    "subcontract_claim=CASE WHEN $4::boolean THEN subcontract_claim ELSE NULL END, " +
+    "result=CASE WHEN $4::boolean THEN result ELSE $5::jsonb END, " +
+    "delivered_at=CASE WHEN $4::boolean THEN delivered_at ELSE clock_timestamp() END " +
+    "WHERE id=$1 AND subcontract_claim=$2 AND subcontract_kind='conditional_market' " +
+    "AND status='subcontract_fulfilling' AND conditional_decision IS NULL AND supplier_tx IS NULL " +
+    "AND refund_tx IS NULL AND settlement_verified AND deadline_at>clock_timestamp()",
+    [order.id, claim, JSON.stringify(decision), purchase, JSON.stringify(delivery)],
+  );
+  return saved.rowCount === 1 ? decision : null;
+}
+
+export async function failConditionalOrder(id: string, claim: string, message: string) {
+  await (await database()).query("UPDATE taskroute_orders SET status='needs_review',subcontract_claim=NULL,failure=$3,updated_at=now() " +
+    "WHERE id=$1 AND subcontract_claim=$2 AND status='subcontract_fulfilling' AND subcontract_kind='conditional_market' " +
+    "AND supplier_tx IS NULL AND refund_tx IS NULL", [id, claim, message]);
+}
+
+export async function beginSupplierAttempt(id: string, txId: string, amount: string, atomic?: string, conditionalClaim?: string) {
   const result = await (await database()).query(
     `WITH claimed AS (
-       UPDATE taskroute_orders SET supplier_tx=$2,supplier_intent=$3,supplier_spend_atomic=$4,updated_at=now()
-       WHERE id=$1 AND status='fulfilling' AND supplier_tx IS NULL AND deadline_at>now()
+       UPDATE taskroute_orders SET supplier_tx=$2,supplier_intent=$3,supplier_spend_atomic=$4,
+         status='fulfilling',subcontract_claim=NULL,updated_at=now()
+       WHERE id=$1 AND supplier_tx IS NULL AND refund_tx IS NULL AND deadline_at>clock_timestamp()+$6::integer*interval '1 millisecond'
+         AND ((subcontract_kind IS NULL AND status='fulfilling' AND $5::uuid IS NULL)
+           OR (subcontract_kind='conditional_market' AND status='subcontract_fulfilling'
+             AND subcontract_claim=$5::uuid AND conditional_decision->>'branch'='purchase' AND supplier_provider='oracle7'
+             AND (conditional_decision->'primary'->>'observedAt')::timestamptz >= clock_timestamp()-interval '120 seconds'))
          AND $3::bigint>0 AND $3::bigint<=supplier_budget
          AND settlement_verified
          AND ((supplier_provider IN ('oracle7','rhizo') AND $4::bigint IS NULL)
@@ -483,7 +582,7 @@ export async function beginSupplierAttempt(id: string, txId: string, amount: str
      )
      INSERT INTO taskroute_supplier_attempts (transaction_id,order_id,provider,budgeted_tinybars,token_atomic,status)
      SELECT $2,id,supplier_provider,$3,$4,'pending' FROM claimed`,
-    [id, txId, amount, atomic ?? null],
+    [id, txId, amount, atomic ?? null, conditionalClaim ?? null, supplierPurchaseTimeoutMs],
   );
   return result.rowCount === 1;
 }
@@ -513,14 +612,40 @@ export function publicOrderStatus(status: StoredOrder["status"]): OrderStatus {
   return status;
 }
 
+function conditionalOrderReceipt(order: StoredOrder): ConditionalReceipt | undefined {
+  const policy = order.market_plan?.conditionalVerification;
+  const decision = order.conditional_decision;
+  if (!order.settlement_verified || !policy || !decision || order.subcontract_kind !== "conditional_market") return;
+  const purchased = BigInt(order.supplier_cost) > 0n;
+  const terminal = order.status === "delivered" || order.status === "refunded";
+  const spendStatus = decision.branch === "skip" ? "skipped" : purchased ? "purchased"
+    : terminal ? "not-purchased" : order.status === "needs_review" || order.status === "refund_pending" ? "under-review" : "pending";
+  const fees = BigInt(order.refund_fee) + BigInt(order.refund_failure_fees ?? "0");
+  const earned = order.status === "delivered" ? BigInt(order.amount) : 0n;
+  return { ...decision, policy, confirmation: order.status === "delivered" ? order.result?.confirmation : undefined,
+    outcome: order.status === "delivered" ? order.result?.conditionalOutcome : undefined,
+    spendStatus, maximumSupplierTinybars: order.supplier_budget,
+    actualSupplierTinybars: terminal || purchased ? order.supplier_cost : null,
+    unusedSupplierTinybars: terminal ? (BigInt(order.supplier_budget) - BigInt(order.supplier_cost)).toString() : null,
+    sellerFeesTinybars: terminal ? fees.toString() : null,
+    contributionBeforeOperatingCostsTinybars: terminal ? (earned - BigInt(order.supplier_cost) - fees).toString() : null,
+  };
+}
+
 export function buyerOrderView(order: StoredOrder) {
+  const result = order.settlement_verified && order.status === "delivered" ? order.result ?? undefined : undefined;
+  const snapshot = result?.kind === "text" && order.supplier_provider !== "rhizo"
+    ? marketSnapshotData(result.content) : undefined;
   return {
     id: order.id,
     status: publicOrderStatus(order.status),
-    capabilityId: order.subcontract_kind === "market_brief" ? "market-brief"
+    capabilityId: order.subcontract_kind === "conditional_market" ? conditionalMarketId
+      : order.subcontract_kind === "market_brief" ? "market-brief"
       : order.supplier_provider === "rhizo" ? "rhizo-chat" : "market-snapshot",
     ...buyerReceiptDetails(order),
-    result: order.settlement_verified && order.status === "delivered" ? order.result ?? undefined : undefined,
+    result,
+    marketSnapshot: order.subcontract_kind === "conditional_market" ? undefined : snapshot,
+    conditionalReceipt: conditionalOrderReceipt(order),
     failure: order.failure ?? undefined,
     buyerPaymentResolution: order.buyer_payment_resolution ?? undefined,
     transaction: order.settlement_verified ? order.payment_tx : undefined,
@@ -558,6 +683,24 @@ export async function redactExpiredChatQuotes(seller: string) {
        ORDER BY expires_at,id LIMIT 200 FOR UPDATE SKIP LOCKED
      )
      UPDATE taskroute_orders o SET task='',supplier_request_hash=NULL FROM unused WHERE o.id=unused.id`,
+    [seller],
+  );
+  return rowCount ?? 0;
+}
+
+// Keep all prepared checkouts and all orders with any payment evidence.
+export async function pruneUnusedQuotes(seller: string) {
+  const { rowCount } = await (await database()).query(
+    `WITH expired AS (
+       SELECT o.id FROM taskroute_orders o WHERE o.pay_to=$1 AND o.status='quoted'
+         AND o.treasury_method IS NULL AND o.payment_tx IS NULL AND o.buyer_account IS NULL
+         AND o.evm_prepared_at IS NULL AND o.evm_intent_proof IS NULL AND NOT o.settlement_verified
+         AND o.supplier_tx IS NULL AND o.refund_tx IS NULL
+         AND o.expires_at<statement_timestamp()-interval '1 day'
+         AND NOT EXISTS (SELECT 1 FROM taskroute_evm_unmatched m WHERE m.order_id=o.id)
+       ORDER BY o.expires_at,o.id LIMIT 200 FOR UPDATE SKIP LOCKED
+     )
+     DELETE FROM taskroute_orders o USING expired WHERE o.id=expired.id`,
     [seller],
   );
   return rowCount ?? 0;
@@ -788,3 +931,4 @@ export async function recordEvmPayment(payment: {
     client.release();
   }
 }
+

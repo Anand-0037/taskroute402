@@ -51,6 +51,11 @@ test("counts builder-funded testnet delivery separately from real revenue and sp
   assert.equal(report.totals.sellerNetworkFees, "0");
   assert.equal(report.totals.externallyPaidNetworkFees, "700000");
   assert.equal(report.totals.sellerNetTransferMovement, "1000000");
+  assert.deepEqual(report.orders[0].economics, {
+    status: "reconciled", earnedTinybars: "2000000", supplierSpendTinybars: "1000000",
+    refundPrincipalTinybars: "0", sellerFeesTinybars: "0", contributionBeforeOperatingCostsTinybars: "1000000",
+  });
+  assert.equal(report.orderContribution.beforeOperatingCostsTinybars, "1000000");
   assert.equal(report.reconciliation.completeForRecordedReferences, true);
   assert.match(report.orders[0].entries[0].hashScan, /hashscan\.io\/testnet\/transaction\//);
   const serialized = JSON.stringify(report);
@@ -67,6 +72,11 @@ test("retains a paid supplier call without delivery, refund principal and the se
   assert.equal(report.totals.refundPrincipal, "2000000");
   assert.equal(report.totals.sellerNetworkFees, "500000");
   assert.equal(report.totals.sellerNetTransferMovement, "-1500000");
+  assert.deepEqual(report.orders[0].economics, {
+    status: "reconciled", earnedTinybars: "0", supplierSpendTinybars: "1000000",
+    refundPrincipalTinybars: "2000000", sellerFeesTinybars: "500000", contributionBeforeOperatingCostsTinybars: "-1500000",
+  });
+  assert.equal(report.orderContribution.beforeOperatingCostsTinybars, "-1500000");
   assert.equal(report.reconciliation.completeForRecordedReferences, true);
 });
 
@@ -118,6 +128,12 @@ test("independent work requires delivered output and both matching payments", ()
   assert.deepEqual(report.independentTestnetWork.reconciledOrderIds, [order.id]);
   const noSupplier = summarizeDemoLedger([{ ...order, supplier_tx: null }], evidence, from, to, counterparties);
   assert.deepEqual(noSupplier.independentTestnetWork.reconciledOrderIds, []);
+  assert.equal(noSupplier.orders[0].economics.status, "incomplete-evidence");
+  assert.equal(noSupplier.orderContribution.beforeOperatingCostsTinybars, null);
+
+  const partialWindow = summarizeDemoLedger([order], evidence, new Date(from.getTime() + 2000), to, counterparties);
+  assert.equal(partialWindow.orders[0].economics.status, "incomplete-evidence");
+  assert.equal(partialWindow.orderContribution.beforeOperatingCostsTinybars, null);
   evidence.set(supplierRef, null);
   const unresolved = summarizeDemoLedger([order], evidence, from, to, counterparties);
   assert.deepEqual(unresolved.independentTestnetWork.reconciledOrderIds, []);
@@ -375,4 +391,39 @@ test("an independent delivery requires a supplier transfer between buyer settlem
     assert.deepEqual(report.independentTestnetWork.reconciledOrderIds, []);
     assert.ok(report.reconciliation.unresolved.some(issue => issue.role === "delivery"));
   }
+});
+
+test("conditional ledger recognizes a valid skip but requires a paid input for independent prize evidence", () => {
+  const time = new Date(from.getTime() + 2_000).toISOString();
+  const primary = { priceUsd: "50000", observedAt: time, retrievedAt: time, source: "Kraken BTC/USD spot trade" };
+  const base = { ...order, pair: "BTC-USD", subcontract_kind: "conditional_market", supplier_budget: "1000000",
+    conditional_policy: { direction: "below", thresholdUsd: "50000" } as const };
+  const skipped: LedgerOrder = { ...base, supplier_tx: null, supplier_cost: "0", supplier_intent: "0",
+    conditional_decision: { branch: "skip", primary }, conditional_outcome: "no-trigger" };
+  const buyerClass = new Map([[order.id, "independent-attested" as const]]);
+  const evidence = new Map([[buyerRef, buyerEvidence], [supplierRef, supplierEvidence]]);
+  const skipReport = summarizeDemoLedger([skipped], evidence, from, to, buyerClass);
+  assert.equal(skipReport.totals.recognizedTestnetReceipts, order.amount);
+  assert.equal(skipReport.totals.supplierDebits, "0");
+  assert.equal(skipReport.orderContribution.beforeOperatingCostsTinybars, order.amount);
+  assert.deepEqual(skipReport.independentTestnetWork.reconciledOrderIds, []);
+
+  const bought: LedgerOrder = { ...base, conditional_decision: { branch: "purchase", primary: { ...primary, priceUsd: "49500" } },
+    conditional_confirmation: { ...primary, observedAt: null, priceUsd: "49000", source: "Oracle7 (Coinbase)" },
+    conditional_outcome: "hold-for-review" };
+  const paidReport = summarizeDemoLedger([bought], evidence, from, to, buyerClass);
+  assert.equal(paidReport.orderContribution.beforeOperatingCostsTinybars, "1000000");
+  assert.deepEqual(paidReport.independentTestnetWork.reconciledOrderIds, [order.id]);
+
+  for (const observedAt of [new Date(from.getTime() - 130_000).toISOString(), new Date(from.getTime() - 31_000).toISOString()]) {
+    const review = { ...bought, conditional_confirmation: { ...bought.conditional_confirmation!, observedAt } };
+    assert.equal(summarizeDemoLedger([review], evidence, from, to, buyerClass).totals.recognizedTestnetReceipts, order.amount);
+  }
+  const confirmed: LedgerOrder = { ...bought, conditional_outcome: "both-reported-trigger",
+    conditional_confirmation: { ...bought.conditional_confirmation!, observedAt: time } };
+  assert.equal(summarizeDemoLedger([confirmed], evidence, from, to, buyerClass).totals.recognizedTestnetReceipts, order.amount);
+
+  const incorrect = summarizeDemoLedger([{ ...bought, conditional_outcome: "both-reported-trigger" }], evidence, from, to, buyerClass);
+  assert.equal(incorrect.totals.recognizedTestnetReceipts, "0");
+  assert.equal(incorrect.orderContribution.beforeOperatingCostsTinybars, null);
 });

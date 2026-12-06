@@ -45,15 +45,18 @@ export async function prepareSupplierPayment(wallet: WorkerWallet, quote: Suppli
   let submitted = false;
   return {
     id,
-    async submitOnce() {
+    async submitOnce(orderDeadlineMs: number) {
       if (submitted) throw Error("This supplier transaction has already been submitted.");
       submitted = true;
-      if (Date.now() >= quote.deadlineMs) throw Error("Supplier quote expired before purchase.");
+      const now = Date.now();
+      if (now >= quote.deadlineMs) throw Error("Supplier quote expired before purchase.");
+      const availableMs = orderDeadlineMs - now;
+      if (!Number.isSafeInteger(availableMs) || availableMs <= 0) throw Error("Order deadline expired before purchase.");
       const reply = await fetch(quote.endpoint, {
         ...request, headers: { Accept: "application/json",
           ...(request.method === "POST" && { "Content-Type": "application/json" }),
           ...client.encodePaymentSignatureHeader(payment) },
-        cache: "no-store", redirect: "error", signal: AbortSignal.timeout(supplierPurchaseTimeoutMs),
+        cache: "no-store", redirect: "error", signal: AbortSignal.timeout(Math.min(availableMs, supplierPurchaseTimeoutMs)),
       });
       const receipt = reply.headers.get("payment-response");
       if (!reply.ok || !receipt || !settlementMatches(decodeX402Header(receipt), id)) {

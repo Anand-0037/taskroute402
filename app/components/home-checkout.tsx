@@ -4,8 +4,9 @@ import { createContext, useContext, useEffect, useState, type ComponentProps, ty
 import { RequestForm } from "./request-form";
 import { WalletButton } from "./wallet-button";
 
-type Status = { ready: boolean; rhizo: boolean; reserve: boolean; facilitator: boolean };
-const paused: Status = { ready: false, rhizo: false, reserve: false, facilitator: false };
+type Status =
+  | { kind: "checked"; checkedAt: number; ready: boolean; rhizo: boolean; conditional: boolean; blocker: string | null }
+  | { kind: "failed" };
 const Checkout = createContext<{ status: Status | null; refresh: () => void } | null>(null);
 
 export function HomeCheckout({ children }: { children: ReactNode }) {
@@ -18,47 +19,62 @@ export function HomeCheckout({ children }: { children: ReactNode }) {
   useEffect(() => {
     const cancel = new AbortController();
     let checked = 0;
+    let inFlight = false;
     async function read() {
-      if (document.hidden || Date.now() - checked < 15_000) return;
+      if (document.hidden || inFlight || Date.now() - checked < 15_000) return;
       checked = Date.now();
+      inFlight = true;
       try {
         const response = await fetch("/api/readiness", { cache: "no-store",
           signal: AbortSignal.any([cancel.signal, AbortSignal.timeout(15_000)]) });
         if (!response.ok) throw Error("Readiness unavailable");
         const data = await response.json();
+        if (typeof data.checkoutAvailable?.testnet !== "boolean") throw Error("Invalid checkout status");
         if (!cancel.signal.aborted) setStatus({
-          ready: data.checkoutAvailable?.testnet === true, rhizo: data.rhizoCheckoutAvailable?.testnet === true,
-          reserve: ["reserve", "reserve_unverified"].includes(data.testnetCheckoutBlocker),
-          facilitator: data.testnetCheckoutBlocker === "facilitator",
+          kind: "checked", checkedAt: Date.now(), ready: data.checkoutAvailable.testnet,
+          rhizo: data.rhizoCheckoutAvailable?.testnet === true,
+          conditional: data.conditionalCheckoutAvailable?.testnet === true,
+          blocker: typeof data.testnetCheckoutBlocker === "string" ? data.testnetCheckoutBlocker : null,
         });
       } catch {
-        if (!cancel.signal.aborted) setStatus(paused);
+        if (!cancel.signal.aborted) setStatus({ kind: "failed" });
+      } finally {
+        inFlight = false;
       }
     }
     void read();
+    const timer = window.setInterval(read, 30_000);
     document.addEventListener("visibilitychange", read);
-    return () => { cancel.abort(); document.removeEventListener("visibilitychange", read); };
+    window.addEventListener("online", read);
+    return () => {
+      cancel.abort();
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", read);
+      window.removeEventListener("online", read);
+    };
   }, [revision]);
   return <Checkout.Provider value={{ status, refresh }}>{children}</Checkout.Provider>;
 }
 
 export function HomeWallet() {
   const status = useContext(Checkout)?.status ?? null;
-  return <WalletButton checkoutReady={status?.ready === true} checkoutChecking={status === null} />;
+  return <WalletButton checkoutReady={status?.kind === "checked" && status.ready} checkoutChecking={status === null} />;
 }
 
 export function HomeRequest(props: Pick<ComponentProps<typeof RequestForm>,
-  "initialTask" | "initialNetwork" | "heroCopy">) {
+  "initialTask" | "initialNetwork" | "heroCopy" | "marketBriefEnabled">) {
   const context = useContext(Checkout);
   const status = context?.status;
-  return <RequestForm {...props} snapshotReady={status?.ready === true} rhizoReady={status?.rhizo === true}
-    checkoutChecking={!status} refreshCheckout={context?.refresh} reservePaused={status?.reserve === true}
-    facilitatorPaused={status?.facilitator === true} />;
+  const checked = status?.kind === "checked" ? status : undefined;
+  return <RequestForm {...props} snapshotReady={checked?.ready === true} rhizoReady={checked?.rhizo === true}
+    conditionalReady={checked?.conditional === true}
+    checkoutChecking={!status} checkoutCheckFailed={status?.kind === "failed"} checkoutCheckedAt={checked?.checkedAt}
+    refreshCheckout={context?.refresh} checkoutBlocker={checked?.blocker} />;
 }
 
-export function PaidAvailability({ requiresRhizo }: { requiresRhizo: boolean }) {
+export function PaidAvailability({ requiresRhizo, conditional = false }: { requiresRhizo: boolean; conditional?: boolean }) {
   const status = useContext(Checkout)?.status ?? null;
-  const ready = requiresRhizo ? status?.rhizo : status?.ready;
-  return <span className="format">{status === null ? "Testnet · Paid service" :
-    ready ? "Paid · Hedera testnet" : "Preview · Hedera testnet"}</span>;
+  const ready = status?.kind === "checked" && (conditional ? status.conditional : requiresRhizo ? status.rhizo : status.ready);
+  return <span className="format">{ready ? "Paid · Hedera testnet"
+    : status?.kind === "checked" ? "Preview · Hedera testnet" : "Hedera testnet"}</span>;
 }

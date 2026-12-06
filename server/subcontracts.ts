@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { database, type Delivery } from "./orders";
+import { supplierPurchaseTimeoutMs } from "./worker-timing";
 
 export type BriefStep = {
-  id: string; claim: string; pair: string; position: 1 | 2; budget: string; snapshot: string | null;
+  id: string; claim: string; pair: string; position: 1 | 2; budget: string; snapshot: string | null; deadline_at: Date;
 };
 
 export type BriefReconciliation = {
@@ -34,7 +35,7 @@ export async function claimBriefStep(seller: string) {
       "AND (s.position=1 OR (input.status='confirmed' AND input.validated_result IS NOT NULL)) " +
       "ORDER BY o.updated_at,o.id,s.position FOR UPDATE OF o SKIP LOCKED LIMIT 1) " +
     "UPDATE taskroute_orders o SET status='subcontract_fulfilling',subcontract_claim=$2,failure=NULL,updated_at=now() " +
-    'FROM candidate c WHERE o.id=c.id RETURNING o.id,o.pair,o.subcontract_claim AS claim,c.position,c.budget,c.snapshot',
+    'FROM candidate c WHERE o.id=c.id RETURNING o.id,o.pair,o.subcontract_claim AS claim,c.position,c.budget,c.snapshot,o.deadline_at',
     [seller, randomUUID()],
   );
   return rows[0] ?? null;
@@ -43,7 +44,7 @@ export async function claimBriefStep(seller: string) {
 export async function beginBriefPayment(step: BriefStep, seller: string, transaction: string, amount: string) {
   const { rowCount } = await (await database()).query(
     "WITH locked_order AS (UPDATE taskroute_orders SET updated_at=now() WHERE id=$1 AND pay_to=$2 " +
-      "AND status='subcontract_fulfilling' AND settlement_verified AND deadline_at>clock_timestamp() " +
+      "AND status='subcontract_fulfilling' AND settlement_verified AND deadline_at>clock_timestamp()+$7::integer*interval '1 millisecond' " +
       "AND subcontract_kind='market_brief' AND subcontract_claim=$3 AND refund_tx IS NULL RETURNING id), " +
     "authorized AS (INSERT INTO taskroute_supplier_attempts (transaction_id,order_id,provider,budgeted_tinybars,status,subcontract_position) " +
       "SELECT $5,o.id,CASE WHEN s.position=1 THEN 'oracle7' ELSE 'rhizo' END,$6::bigint,'pending',s.position " +
@@ -54,7 +55,7 @@ export async function beginBriefPayment(step: BriefStep, seller: string, transac
       "ON CONFLICT DO NOTHING RETURNING transaction_id,order_id) " +
     "UPDATE taskroute_subcontracts s SET transaction_id=a.transaction_id FROM authorized a " +
     "WHERE s.order_id=a.order_id AND s.position=$4::smallint",
-    [step.id, seller, step.claim, step.position, transaction, amount],
+    [step.id, seller, step.claim, step.position, transaction, amount, supplierPurchaseTimeoutMs],
   );
   return rowCount === 1;
 }
@@ -162,3 +163,4 @@ export async function readBriefSteps(id: string) {
   );
   return rows;
 }
+

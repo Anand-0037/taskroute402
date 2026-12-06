@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { randomInt, randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { Pool } from "pg";
-import { claimPayment, issueQuote, recentRefundLosses, reserveCheckout, treasuryCanQuote } from "../server/orders";
+import { canFundVouchQuote, claimPayment, issueQuote, recentRefundLosses, reserveCheckout, treasuryCanQuote } from "../server/orders";
+import { vouchAsset } from "../server/vouch";
 import { canAffordOrder, orderReserve } from "../server/treasury";
 
 const price = "2000000";
@@ -18,6 +19,10 @@ test("requires enough for principal, input, and refund fee and retains a positiv
   assert.equal(canAffordOrder(7_999_999n, 0n, price, supplier), false);
   assert.equal(canAffordOrder(8_000_000n, 1n, price, supplier), false);
   assert.equal(canAffordOrder(50_000_000n, 0n, "1499999", supplier), false);
+  assert.equal(canAffordOrder(50_000_000n, 0n, price, supplier, 0n, 500_000n), true);
+  assert.equal(canAffordOrder(50_000_000n, 0n, price, supplier, 1n, 500_000n), false);
+  assert.equal(canAffordOrder(50_000_000n, 0n, "3500000", "3000000"), false);
+  assert.equal(canAffordOrder(50_000_000n, 0n, "3600000", "3000000"), true);
   const previous = process.env.TASKROUTE_JOB_COST_TINYBARS;
   try {
     process.env.TASKROUTE_JOB_COST_TINYBARS = "500001";
@@ -40,7 +45,11 @@ test("serializes checkout reserves and accounts for a paid order still liable fo
   let balance = 8_000_000;
   let whileReadingBalance: (() => Promise<void>) | undefined;
   context.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
-    assert.equal(String(input), "https://testnet.mirrornode.hedera.com/api/v1/accounts/" + seller);
+    const account = "https://testnet.mirrornode.hedera.com/api/v1/accounts/" + seller;
+    if (String(input) === account + "/tokens?token.id=" + vouchAsset) {
+      return Response.json({ tokens: [{ token_id: vouchAsset, balance: 4000 }] });
+    }
+    assert.equal(String(input), account);
     await whileReadingBalance?.();
     return Response.json({ account: seller, deleted: false, balance: { balance } });
   });
@@ -86,11 +95,35 @@ test("serializes checkout reserves and accounts for a paid order still liable fo
     assert.equal(await reserveCheckout(unreserved, "evm", evmIntent), true);
     assert.equal(await reserveCheckout(unreserved, "evm", { ...evmIntent, proof: "b".repeat(64) }), false);
 
-    assert.deepEqual(await recentRefundLosses(seller), { totalLoss: 0n, settledCount: 0n });
+    assert.deepEqual(await recentRefundLosses(seller), { totalLoss: 0n, deliveredCount: 0n });
     await database.query("UPDATE " + schema + ".taskroute_orders SET status='refunded', refund_amount=amount," +
       " supplier_cost=1000000, refund_fee=240000 WHERE id=$1", [reserved.id]);
-    assert.deepEqual(await recentRefundLosses(seller), { totalLoss: 1_240_000n, settledCount: 1n });
-    assert.deepEqual(await recentRefundLosses("0.0.9999"), { totalLoss: 0n, settledCount: 0n });
+    assert.deepEqual(await recentRefundLosses(seller), { totalLoss: 1_240_000n, deliveredCount: 0n });
+    await database.query("UPDATE " + schema + ".taskroute_orders SET status='delivered', settlement_verified=true WHERE id=$1",
+      [unreserved.id]);
+    assert.deepEqual(await recentRefundLosses(seller), { totalLoss: 1_240_000n, deliveredCount: 1n });
+    assert.deepEqual(await recentRefundLosses("0.0.9999"), { totalLoss: 0n, deliveredCount: 0n });
+
+    balance = 100_000_000;
+    assert.equal(await canFundVouchQuote(seller, 4000n), true);
+    const tokenOrder = await issueQuote({ ...args, supplierProvider: "vouch", supplierOfferAtomic: "4000" });
+    assert.equal(await reserveCheckout(tokenOrder, "native"), true);
+    assert.equal(await canFundVouchQuote(seller, 1n), false, "An existing lease reserves the available token balance.");
+    await database.query("UPDATE " + schema + ".taskroute_orders SET treasury_hold_until=now()-interval '1 second' WHERE id=$1",
+      [tokenOrder.id]);
+    assert.equal(await canFundVouchQuote(seller, 4000n), true, "Expired unpaid leases no longer consume token capacity.");
+
+    const priced = await issueQuote({ ...args, refundLoss: "500000" });
+    const previousCost = process.env.TASKROUTE_JOB_COST_TINYBARS;
+    try {
+      process.env.TASKROUTE_JOB_COST_TINYBARS = "1";
+      assert.equal(await reserveCheckout(priced, "native"), false, "A cost increase must not consume the refund allowance or margin.");
+      process.env.TASKROUTE_JOB_COST_TINYBARS = "0";
+      assert.equal(await reserveCheckout(priced, "native"), true, "The same terms can open checkout when the original economics hold.");
+    } finally {
+      if (previousCost === undefined) delete process.env.TASKROUTE_JOB_COST_TINYBARS;
+      else process.env.TASKROUTE_JOB_COST_TINYBARS = previousCost;
+    }
   } finally {
     await database.query("DROP SCHEMA " + schema + " CASCADE");
     await database.end();

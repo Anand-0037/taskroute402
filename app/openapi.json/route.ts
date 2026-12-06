@@ -5,6 +5,7 @@ import { publicOrigin } from "@/lib/site";
 const string = { type: "string" };
 const commitSha = { type: ["string", "null"], pattern: "^[a-f0-9]{40}$" };
 const timestamp = { ...string, format: "date-time" };
+const nullableTimestamp = { type: ["string", "null"], format: "date-time" };
 const decimal = { ...string, pattern: "^\\d{1,6}(\\.\\d{1,8})?$" };
 const tinybars = { ...string, pattern: "^\\d+$", description: "Decimal tinybars. 100,000,000 tinybars equal 1 HBAR." };
 const accountId = { ...string, pattern: "^0\\.0\\.[1-9]\\d*$" };
@@ -48,7 +49,10 @@ const discoveryListings = { type: "array", items: object({
 }, ["endpoint", "method", "network", "asset", "amountAtomic", "description", "priceEvidence", "sources"]) };
 const coverage = { sources: discoverySources, partial: { type: "boolean" }, observedAt: timestamp };
 const freshnessNote = { ...string, description: "Pre-payment limits on verifying the age of the market price." };
+const usdReading = { ...string, pattern: "^[0-9]{1,12}([.][0-9]{1,8})?$" };
+const conditionalPolicy = object({ direction: { ...string, enum: ["above", "below"] }, thresholdUsd: usdReading });
 const quoteTerms = {
+  conditionalPolicy,
   capability: string, capabilityId: string,
   format: string, supplierMinimum: decimal, estimatedTotal: decimal, network, buyerCap: decimal, supplier: string,
   supplierPrice: string, inputSharing: string, supplierPricingNote: string, freshnessNote,
@@ -65,8 +69,29 @@ const quoteProblem = (kind: "budget" | "unavailable" | "invalid" | "clarify") =>
     alternatives: { type: "array", items: object({ label: string, task: string }) },
     ...quoteTerms }, ["kind", "message"]);
 const orderAccess = object({ orderId: { ...string, format: "uuid" }, status, accessToken: string });
+const conditionalReading = object({ priceUsd: usdReading, observedAt: nullableTimestamp, retrievedAt: timestamp, source: string });
+const conditionalReceipt = object({
+  policy: conditionalPolicy,
+  branch: { ...string, enum: ["skip", "purchase"] }, primary: conditionalReading, confirmation: conditionalReading,
+  outcome: { ...string, enum: ["no-trigger", "both-reported-trigger", "hold-for-review"] },
+  spendStatus: { ...string, enum: ["skipped", "purchased", "pending", "under-review", "not-purchased"] },
+  maximumSupplierTinybars: tinybars,
+  actualSupplierTinybars: { ...tinybars, type: ["string", "null"] },
+  unusedSupplierTinybars: { ...tinybars, type: ["string", "null"] },
+  sellerFeesTinybars: { ...tinybars, type: ["string", "null"] },
+  contributionBeforeOperatingCostsTinybars: { type: ["string", "null"], pattern: "^-?[0-9]+$" },
+}, ["policy", "branch", "primary", "spendStatus", "maximumSupplierTinybars", "actualSupplierTinybars",
+  "unusedSupplierTinybars", "sellerFeesTinybars", "contributionBeforeOperatingCostsTinybars"]);
 const order = object({
+  conditionalReceipt,
   id: { ...string, format: "uuid" }, status, capabilityId: string, result: object({ kind: { ...string, enum: ["text", "svg", "image"] }, content: string }), failure: string, transaction: string,
+  marketSnapshot: object({
+    pair: string,
+    priceUsd: { ...string, pattern: "^\\d+(\\.\\d+)?$", description: "Supplier-reported price from the delivered result, as a decimal USD string." },
+    source: { type: ["string", "null"] },
+    observedAt: nullableTimestamp, aggregatedAt: nullableTimestamp, retrievedAt: nullableTimestamp,
+    threshold: string,
+  }, ["pair", "priceUsd", "source", "observedAt", "aggregatedAt", "retrievedAt"]),
   supplierTransaction: string, refundTransaction: string, amountPaid: tinybars, amountRefunded: tinybars,
   subcontractSteps: { type: "array", items: object({
     position: { type: "integer", enum: [1, 2] }, budget: tinybars, status: string,
@@ -79,7 +104,7 @@ const spec = {
   info: {
     title: "TaskRoute 402 API",
     version: "1.0.0",
-    description: "Quote, purchase and retrieve market price snapshots and one-time USD threshold checks on Hedera testnet. All payments use test HBAR.",
+    description: "Quote, purchase and retrieve market snapshots and conditional BTC/USD threshold checks on Hedera testnet. Buyer payments use test HBAR.",
   },
   servers: [{ url: publicOrigin ?? "/" }],
   externalDocs: { url: (publicOrigin ?? "") + "/docs", description: "TaskRoute integration guide" },
@@ -93,7 +118,7 @@ const spec = {
             description: "Public capability list",
             content: {
               "application/json": {
-                schema: object({ network, currency, networks: { type: "array", items: { ...string, enum: capabilityNetworks } }, quoteEndpoint: string, capabilities: {
+                schema: object({ network, currency, networks: { type: "array", items: { ...string, enum: capabilityNetworks } }, quoteEndpoint: string, discoveryEndpoint: string, capabilities: {
                   type: "array", items: object({ id: string, label: string, description: string, format: string, page: string, exampleTask: string, pairs: { type: "array", items: string }, requiresPayment: { type: "boolean" },
                     availability: { ...string, enum: ["checkout_ready", "preview_only", "free_lookup"] },
                     networks: { type: "array", items: { ...string, enum: capabilityNetworks } } }, ["id", "label", "description", "format", "page", "exampleTask", "requiresPayment", "availability", "networks"]),
@@ -136,11 +161,43 @@ const spec = {
             testnet: { type: ["string", "null"], format: "date-time" }, mainnet: { type: "null" },
           }),
           workerReady: object({ testnet: { type: "boolean" }, mainnet: { type: "boolean", const: false } }),
+          conditionalCheckoutAvailable: object({ testnet: { type: "boolean" }, mainnet: { type: "boolean", const: false } }),
           checkoutAvailable: object({ testnet: { type: "boolean" }, mainnet: { type: "boolean", const: false } }),
           rhizoCheckoutAvailable: object({ testnet: { type: "boolean" }, mainnet: { type: "boolean", const: false } }),
           testnetCheckoutBlocker: { enum: ["configuration", "worker", "reserve", "reserve_unverified", "facilitator", null] },
         }, ["version", "release", "databaseReady", "catalogFresh", "catalogAvailability", "workerLive",
           "workerQueueProgressAt", "workerReady", "checkoutAvailable", "rhizoCheckoutAvailable", "testnetCheckoutBlocker"])) },
+      },
+    },
+    "/api/discovery": {
+      post: {
+        operationId: "discoverSuppliers",
+        summary: "Search Hedera x402 offers and optional unverified public web leads",
+        requestBody: body(object({
+          query: { ...string, minLength: 2, maxLength: 240 },
+          network: { ...string, enum: capabilityNetworks },
+          includeWeb: { type: "boolean", default: false },
+        }, ["query", "network"]), { query: "Find an API for chat completions", network: paymentNetwork, includeWeb: false }),
+        responses: {
+          "200": reply("Indexed offers, source coverage, and optional public search leads", object({
+            network: { ...string, enum: capabilityNetworks }, query: string,
+            terms: { type: "array", items: string }, interpreted: { type: "boolean" },
+            domain: string, paymentRequired: { const: false },
+            catalog: object({
+              available: { type: "boolean" }, partial: { type: "boolean" },
+              observedAt: nullableTimestamp, sources: { type: "array", items: { type: "object" } },
+              offers: { type: "integer" }, listings: { type: "array", items: { type: "object" } },
+              csv: string, exportedOffers: { type: "integer" },
+            }, ["available", "partial", "observedAt", "sources", "offers", "listings", "exportedOffers"]),
+            web: object({
+              state: { ...string, enum: ["not_requested", "unconfigured", "available", "unavailable"] },
+              provider: { ...string, enum: ["github", "firecrawl"] },
+              leads: { type: "array", items: object({ url: string, title: string, description: string }) },
+            }, ["state", "leads"]),
+          }, ["network", "query", "terms", "interpreted", "paymentRequired", "catalog", "web"])),
+          "400": reply("Invalid network or public research query"),
+          "503": { description: "No requested source is currently available. The body includes source status." },
+        },
       },
     },
     "/api/catalog": {

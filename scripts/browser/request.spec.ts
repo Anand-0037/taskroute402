@@ -64,8 +64,9 @@ test("pair selection only fills the form; task-specific checkout can recover wit
   await page.goto("/?capability=market-snapshot");
   const form = page.locator("#request form").first();
   await page.getByRole("group", { name: "Prefill a market snapshot request" }).getByRole("button", { name: "BTC/USD" }).click();
-  await expect(page.locator("#task")).toBeFocused();
+  await expect(page.getByRole("button", { name: "BTC/USD", exact: true })).toHaveAttribute("aria-pressed", "true");
   await expect(form.getByRole("button", { name: "Preview price" })).toBeVisible();
+  await page.getByRole("button", { name: "Set a budget and deadline" }).click();
   await page.locator("#maxPrice").fill("0.2");
   await expect(form.getByRole("button", { name: "Check quote" })).toBeVisible();
   const brief = "Get a BTC market brief";
@@ -77,4 +78,81 @@ test("pair selection only fills the form; task-specific checkout can recover wit
   await expect(page.locator("#task")).toHaveValue(brief);
   await expect(page.locator("#maxPrice")).toHaveValue("0.2");
   expect(requests).toBe(0);
+});
+
+test("a smaller request clears the previous spending limit and starts an unsigned estimate", async ({ page }) => {
+  const payloads: Record<string, unknown>[] = [];
+  await page.route("**/api/readiness", route => route.fulfill({ status: 503 }));
+  await page.route("**/api/quote", route => {
+    payloads.push(route.request().postDataJSON());
+    return route.fulfill({ json: payloads.length === 1
+      ? { kind: "unavailable", message: "The explanation supplier could not quote this brief.",
+        alternatives: [{ label: "Check BTC/USD price only", task: "Get a current BTC/USD market snapshot" }] }
+      : { kind: "matched", message: "Price estimate only.", estimatedTotal: "0.015" } });
+  });
+  await page.goto("/");
+  await page.locator("#task").fill("Get a BTC/USD market brief");
+  await expect(page.getByText(/Could not check checkout status/)).toBeVisible();
+  await expect(page.locator("#maxPrice")).toBeHidden();
+  await page.getByRole("button", { name: "Set a budget and deadline" }).click();
+  await page.locator("#maxPrice").fill("0.10");
+  await page.getByRole("button", { name: "Preview price" }).click();
+  await page.getByRole("button", { name: "Check BTC/USD price only" }).click();
+  await expect(page.getByText("Price estimate only.", { exact: true })).toBeVisible();
+  await expect(page.locator("#maxPrice")).toBeHidden();
+  await expect(page.locator("#maxPrice")).toHaveValue("");
+  expect(payloads).toMatchObject([
+    { task: "Get a BTC/USD market brief", maxPrice: "0.10" },
+    { task: "Get a current BTC/USD market snapshot" },
+  ]);
+  expect(payloads[1]).not.toHaveProperty("maxPrice");
+  await expect(page.getByRole("button", { name: /pay|connect wallet to pay/i })).toHaveCount(0);
+});
+
+test("the capabilities page and its free tools are visible before checkout readiness completes", async ({ page }) => {
+  let unblock!: () => void;
+  const pending = new Promise<void>(resolve => { unblock = resolve; });
+  await page.route("**/api/readiness", async route => {
+    await pending;
+    await route.fulfill({ json: { checkoutAvailable: { testnet: false } } });
+  });
+  try {
+    await page.goto("/capabilities", { waitUntil: "domcontentloaded" });
+    await expect(page.getByRole("link", { name: "Hedera x402 supplier search", exact: true })).toBeVisible();
+    await expect(page.getByRole("link", { name: "Hedera network exchange rate", exact: true })).toBeVisible();
+  } finally { unblock(); }
+});
+
+test("keeps the selected network, previews both spending branches, and refreshes stale checkout", async ({ page }) => {
+  await page.clock.install();
+  let ready = true;
+  const networks: string[] = [];
+  await page.route("**/api/readiness", route => route.fulfill({ json: {
+    checkoutAvailable: { testnet: ready }, conditionalCheckoutAvailable: { testnet: ready },
+  } }));
+  await page.route("**/api/quote", route => {
+    const { network } = route.request().postDataJSON();
+    networks.push(network);
+    return route.fulfill({ json: network === "hedera:mainnet"
+      ? { kind: "unavailable", message: "Paid orders use testnet." }
+      : { kind: "matched", estimatedTotal: "0.015", conditionalPolicy: { direction: "below", thresholdUsd: "50000" } }
+    });
+  });
+  await page.goto("/?network=hedera:mainnet");
+  const form = page.locator("#request form");
+  const network = form.getByLabel("Hedera network");
+  await expect(network).toHaveValue("hedera:mainnet");
+  await expect(page.getByRole("heading", { name: "Hire an agent to get work done." })).toBeVisible();
+  await form.locator("#task").fill("Check if BTC/USD is below $50,000 and buy confirmation only if Kraken meets the condition.");
+  await form.getByRole("button", { name: "Check availability" }).click();
+  await expect(page.getByText("Paid orders use testnet.")).toBeVisible();
+  await network.selectOption("hedera:testnet");
+  await form.getByRole("button", { name: "Preview price" }).click();
+  const spending = page.getByRole("region", { name: "When TaskRoute pays a supplier" });
+  await expect(spending.getByText("Kraken meets the rule", { exact: true })).toBeVisible();
+  await expect(spending.getByText(/Supplier spend is 0 test HBAR/)).toBeVisible();
+  expect(networks).toEqual(["hedera:mainnet", "hedera:testnet"]);
+  ready = false;
+  await page.clock.runFor(30_500);
+  await expect(form.getByText(/Hedera testnet checkout is unavailable/)).toBeVisible();
 });

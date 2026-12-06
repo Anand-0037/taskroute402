@@ -19,6 +19,7 @@ test("expired quote refreshes without opening a wallet or approving a payment", 
   await page.route("**/api/quote", route => route.fulfill({ json: quote(++quotes === 1 ? 500 : 240_000) }));
   await page.goto("/");
   await page.locator("#task").fill("Get the BTC/USD price");
+  await page.getByRole("button", { name: "Set a budget and deadline" }).click();
   await page.locator("#maxPrice").fill("0.1");
   await page.locator("#request form button[type=submit]").click();
   await expect(page.getByRole("button", { name: "Refresh quote" })).toBeVisible();
@@ -63,6 +64,7 @@ test("closing a tab after wallet approval resumes the original transfer and open
   await page.getByRole("button", { name: "Connect wallet", exact: true }).first().click();
   await page.getByRole("button", { name: "MetaMask", exact: true }).click();
   await page.locator("#task").fill("Get the BTC/USD price");
+  await page.getByRole("button", { name: "Set a budget and deadline" }).click();
   await page.locator("#maxPrice").fill("0.1");
   await page.locator("#request form button[type=submit]").click();
   await expect(page.getByText(/0.02022 test HBAR/)).toBeVisible();

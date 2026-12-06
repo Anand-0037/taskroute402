@@ -40,6 +40,8 @@ export const exampleQuote = {
 export const exampleDeliveredOrder = {
   id: quoteId, status: "delivered", capabilityId: "market-snapshot",
   result: { kind: "text", content: "ETH-USD market snapshot\nReported price: $1,500.00\nSupplier: Oracle7\nRetrieved: 2026-12-05T12:00:30.000Z\nPaid on Hedera testnet. Supplier data is informational." },
+  marketSnapshot: { pair: "ETH/USD", priceUsd: "1500.00", source: "Oracle7", observedAt: null,
+    aggregatedAt: null, retrievedAt: "2026-12-05T12:00:30.000Z" },
   transaction: buyerTransaction, supplierTransaction, amountPaid: "2000000",
 };
 

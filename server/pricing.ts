@@ -1,12 +1,12 @@
-import { minimumMargin, sellerJobCost } from "./treasury";
+import { minimumContribution, sellerJobCost } from "./treasury";
 
-export function averageRefundLoss(totalLoss: bigint, settledCount: bigint) {
-  return settledCount > 0n ? (totalLoss + settledCount - 1n) / settledCount : 0n;
+export function averageRefundLoss(totalLoss: bigint, deliveredCount: bigint) {
+  // Only deliveries earn revenue. Until there is one, the next delivery has to cover the observed loss.
+  const revenueOrders = deliveredCount > 0n ? deliveredCount : 1n;
+  return (totalLoss + revenueOrders - 1n) / revenueOrders;
 }
 
 export function quotePrice(supplierCost: bigint, expectedRefundLoss: bigint, operatingCost = sellerJobCost()) {
   const successfulDeliveryCost = supplierCost + operatingCost;
-  const percentageMargin = (successfulDeliveryCost + 4n) / 5n;
-  const margin = percentageMargin > minimumMargin ? percentageMargin : minimumMargin;
-  return successfulDeliveryCost + expectedRefundLoss + margin;
+  return successfulDeliveryCost + expectedRefundLoss + minimumContribution(successfulDeliveryCost);
 }

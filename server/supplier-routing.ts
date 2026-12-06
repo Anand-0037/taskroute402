@@ -21,7 +21,6 @@ export type SupplierDecision = {
 type SupplierAdapter = {
   supports: (pair: MarketPair) => boolean;
   quote: (pair: MarketPair, budget?: string, atomicBudget?: string) => Promise<SupplierQuote>;
-  canFund?: (seller: string, quote: SupplierQuote) => Promise<boolean>;
   matchesTransfer: (payload: unknown, transaction: string, seller: string, quote: SupplierQuote) => boolean;
   result: (quote: SupplierQuote, input: unknown, earliestAggregation: number) => string;
 };
@@ -37,13 +36,15 @@ const adapters = {
   vouch: {
     supports: (pair) => pair === "BTC-USD",
     quote: (_pair, _budget, atomicBudget) => getVouchQuote(atomicBudget === undefined ? undefined : BigInt(atomicBudget)),
-    canFund: async (seller, quote) => await vouchBalance(seller) >= BigInt(quote.amount),
     matchesTransfer: (payload, transaction, seller, quote) => vouchTransferMatches(payload, transaction, seller, quote.amount),
     result: (_quote, input, earliestAggregation) => vouchMarketResult(input, earliestAggregation),
   },
 } satisfies Record<SupplierId, SupplierAdapter>;
 
-async function inspectCandidate(provider: SupplierId, pair: MarketPair, seller?: string): Promise<{
+type VouchCapacity = (seller: string, tokenCost: bigint) => Promise<boolean>;
+
+async function inspectCandidate(provider: SupplierId, pair: MarketPair, seller: string | undefined,
+  vouchCapacity: VouchCapacity): Promise<{
   candidate: Candidate;
   quote?: SupplierQuote;
 }> {
@@ -54,7 +55,7 @@ async function inspectCandidate(provider: SupplierId, pair: MarketPair, seller?:
     if (seller && (quote.payTo === seller || quote.requirement.extra.feePayer === seller)) {
       return { candidate: { ...terms, status: "conflict" } };
     }
-    if (seller && adapter.canFund && !await adapter.canFund(seller, quote)) {
+    if (seller && provider === "vouch" && !await vouchCapacity(seller, BigInt(quote.amount))) {
       return { candidate: { ...terms, status: "insufficient-balance" } };
     }
     return { candidate: { ...terms, status: "eligible" }, quote };
@@ -63,10 +64,12 @@ async function inspectCandidate(provider: SupplierId, pair: MarketPair, seller?:
   }
 }
 
-export async function selectSupplierRoute(pair: MarketPair, { seller }: { seller?: string } = {}) {
+export async function selectSupplierRoute(pair: MarketPair, {
+  seller, vouchCapacity = async (account, cost) => await vouchBalance(account) >= cost,
+}: { seller?: string; vouchCapacity?: VouchCapacity } = {}) {
   const suppliers: SupplierId[] = ["oracle7"];
   if (process.env.TASKROUTE_VOUCH_FALLBACK === "true" && adapters.vouch.supports(pair)) suppliers.push("vouch");
-  const inspected = await Promise.all(suppliers.map(supplier => inspectCandidate(supplier, pair, seller)));
+  const inspected = await Promise.all(suppliers.map(supplier => inspectCandidate(supplier, pair, seller, vouchCapacity)));
   let selected: SupplierQuote | null = null;
   const candidates: Candidate[] = [];
   for (const { candidate, quote } of inspected) {

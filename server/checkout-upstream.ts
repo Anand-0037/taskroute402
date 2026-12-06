@@ -46,7 +46,8 @@ export async function relayCheckout(path: string, request?: Request, body?: stri
     method, headers, body, redirect: "error", cache: "no-store",
     signal: AbortSignal.timeout(method === "GET" && path === "/api/readiness" ? 7500 : 18000),
   });
-  if (upstream.status >= 500 || !upstream.headers.get("content-type")?.includes("application/json")) {
+  const recoverable = upstream.status === 503 && path !== "/api/readiness";
+  if ((upstream.status >= 500 && !recoverable) || !upstream.headers.get("content-type")?.includes("application/json")) {
     throw Error("The checkout worker returned an unavailable response.");
   }
   const returned = new Headers({ "Content-Type": "application/json", "Cache-Control": "no-store" });

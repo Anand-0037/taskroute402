@@ -117,6 +117,7 @@ test("the agent rejects a different paid capability and preserves both subcontra
   const checkout = "/api/checkout/" + id;
   let origin = "";
   let duplicateDebit = false;
+  let conditionalOutcome: string | undefined;
   let previewOnly = false;
   const first = "0.0.2003-1796400000-000000001";
   const second = "0.0.2003-1796400000-000000002";
@@ -133,6 +134,17 @@ test("the agent rejects a different paid capability and preserves both subcontra
       capability: "BTC-USD market snapshot", quote: { id, amount: "0.015", checkoutPath: checkout, currency: "HBAR",
         network: "hedera:testnet", expiresAt: new Date(Date.now() + 60_000).toISOString() } });
     if (path === orderPath && request.headers.authorization === "Bearer " + accessToken) {
+      if (conditionalOutcome) {
+        const time = "2026-12-04T18:00:04.000Z";
+        return json({ id, status: "delivered", capabilityId: "conditional-market-verification",
+          result: { kind: "text", content: "Review the missing source time" }, supplierTransaction: first,
+          conditionalReceipt: {
+            policy: { direction: "below", thresholdUsd: "50000" }, branch: "purchase", spendStatus: "purchased",
+            outcome: conditionalOutcome, maximumSupplierTinybars: "1000000", actualSupplierTinybars: "1000000", unusedSupplierTinybars: "0",
+            primary: { source: "Kraken BTC/USD spot trade", priceUsd: "49990", observedAt: time, retrievedAt: time },
+            confirmation: { source: "Oracle7 (Coinbase)", priceUsd: "49980", observedAt: null, retrievedAt: time },
+          } });
+      }
       return json({ id, capabilityId: "market-brief", status: "delivered", result: { kind: "text", content: "Market brief fixture" },
         subcontractSteps: [
           { position: 1, status: "confirmed", amount: "1000000", budget: "1000000", transaction: first },
@@ -168,6 +180,13 @@ test("the agent rejects a different paid capability and preserves both subcontra
     assert.deepEqual(receipt.subcontractSteps.map((step: { transaction: string }) => step.transaction), [first, second]);
     duplicateDebit = true;
     await assert.rejects(invoke("--receipt", receiptPath), { stderr: /missing distinct confirmed supplier payments/ });
+    conditionalOutcome = "hold-for-review";
+    const review = JSON.parse((await invoke("--receipt", receiptPath)).stdout);
+    assert.equal(review.conditionalReceipt.outcome, "hold-for-review");
+    assert.equal(review.supplierTransaction, first);
+    conditionalOutcome = "both-reported-trigger";
+    await assert.rejects(invoke("--receipt", receiptPath), { stderr: /does not match its confirmed supplier spend and market evidence/ });
+
   } finally {
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
     await rm(directory, { recursive: true, force: true });
