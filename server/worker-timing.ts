@@ -1,4 +1,4 @@
-export const orderDbConnectTimeoutMs = 3_000;
+export const orderDbConnectTimeoutMs = 8_000;
 export const orderDbStatementTimeoutMs = 3_000;
 export const orderDbQueryTimeoutMs = 4_000;
 
@@ -9,7 +9,9 @@ export const supplierQuoteAttempts = 2;
 export const vouchMirrorTimeoutMs = 4_500;
 export const rhizoQuoteTimeoutMs = 8_000;
 export const rhizoQuoteAttempts = 2;
-export const supplierPurchaseTimeoutMs = 18_000;
+// Reasoning LLM suppliers (e.g. Rhizo nemotron) can take well over 18 s. Rhizo settles payment before answering,
+// so a short timeout loses a paid result. The progress limit below is derived from this value.
+export const supplierPurchaseTimeoutMs = 60_000;
 export const supplierMirrorTimeoutMs = 4_000;
 export const supplierMirrorAttempts = 7;
 export const supplierMirrorRetryDelayMs = 1_200;
