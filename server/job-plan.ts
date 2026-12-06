@@ -19,6 +19,23 @@ const networkLabels: Record<string, string> = {
 
 const micro = (value: number) => Math.round(value * 1e6) / 1e6;
 
+export function jobPlanConstraintWarnings(task: string, steps: JobStep[], buyerPriceUsd: number) {
+  const warnings: string[] = [];
+  const testnetOnly = /\b(?:only|exclusively)\s+(?:(?:on|with|via|using)\s+)?(?:Hedera\s+)?testnet\b|\b(?:Hedera\s+)?testnet\s+(?:suppliers?|agents?|services?|apis?)\s+only\b|\b(?:Hedera\s+)?testnet\s+only\b/i.test(task);
+  if (testnetOnly) {
+    const incompatible = [...new Set(steps.filter(step => step.network !== "hedera:testnet").map(step => step.networkLabel))];
+    if (incompatible.length) warnings.push("Your Hedera testnet-only requirement cannot be met by these leads: " + incompatible.join(", ") + " would be needed.");
+  }
+  const before = /\b(under|below|less than|at most|max(?:imum)?|within|budget(?: of)?)\s+\$(\d{1,5}(?:\.\d{1,2})?)\b/i.exec(task);
+  const after = /\$(\d{1,5}(?:\.\d{1,2})?)\s+(max(?:imum)?|budget|limit)\b/i.exec(task);
+  const cap = before ? Number(before[2]) : after ? Number(after[1]) : null;
+  const strict = before ? /^(?:under|below|less than)$/i.test(before[1]) : false;
+  if (cap !== null && (strict ? buyerPriceUsd >= cap : buyerPriceUsd > cap)) {
+    warnings.push("The illustrative combined price $" + buyerPriceUsd.toFixed(2) + " does not fit your $" + cap.toFixed(2) + " USD limit.");
+  }
+  return warnings;
+}
+
 export function videoDurationSeconds(task: string) {
   const durations = [...task.matchAll(/\b(\d{1,2})\s*[- ]?\s*(?:seconds?|secs?|s)\b/gi)]
     .map(match => Number(match[1])).filter(seconds => seconds >= 5 && seconds <= 60);
@@ -133,9 +150,10 @@ export async function planJob(task: string): Promise<JobPlan | null> {
   const networks = [...new Set(staffed.map(step => step.networkLabel))];
   const readySteps = staffed.filter(step => step.status === "ready");
   const covered = staffed.length;
-  const verdict = covered === expected
+  const baseVerdict = covered === expected
     ? "Not available for purchase yet. TaskRoute found " + expected + " listed steps, but cannot execute and assemble the full job."
     : "Not available for purchase yet. TaskRoute found only " + covered + " of " + expected + " required supplier steps.";
+  const verdict = [baseVerdict, ...jobPlanConstraintWarnings(task, staffed, buyerPriceUsd)].join(" ");
   const readyTask = template.id === "ugc-video"
     ? "Ask Rhizo: Write a " + videoSeconds + "-second UGC video ad script for " + subject + ". Include a 3-second hook, short scenes with on-screen captions, and a clear call to action. Plain text, under " + Math.min(150, Math.max(30, Math.round(videoSeconds * 2.5))) + " words."
     : "Ask Rhizo: Write launch copy for " + subject + ": a tagline, a two-sentence value proposition and three short social posts. Plain text, under 150 words.";

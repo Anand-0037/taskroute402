@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { jobSubject, jobTemplate } from "../lib/job-plan";
-import { videoDurationSeconds } from "../server/job-plan";
+import { jobPlanConstraintWarnings, videoDurationSeconds } from "../server/job-plan";
 
 test("recognises multi-agent jobs and leaves single tasks to their own routes", () => {
   for (const task of ["Create a UGC video ad for Nike running shoes", "Make a TikTok ad for my coffee shop",
@@ -26,4 +26,19 @@ test("a video sourcing plan follows the requested ad duration instead of a fixed
   assert.equal(videoDurationSeconds("Create a 30-second UGC video ad with a 3-second hook"), 30);
   assert.equal(videoDurationSeconds("Make a 5s video for my product"), 5);
   assert.equal(videoDurationSeconds("Make a UGC video for my product"), 15);
+});
+
+test("flags incompatible networks and budgets in non-payable UGC sourcing plans", () => {
+  const steps = [
+    { network: "hedera:testnet", networkLabel: "Hedera testnet" },
+    { network: "hedera:mainnet", networkLabel: "Hedera mainnet" },
+    { network: "eip155:8453", networkLabel: "Base" },
+    { network: "api", networkLabel: "API account" },
+  ] as Parameters<typeof jobPlanConstraintWarnings>[1];
+  const warnings = jobPlanConstraintWarnings("Create a UGC video ad using only Hedera testnet suppliers, under $1", steps, 4.29);
+  assert.equal(warnings.length, 2);
+  assert.match(warnings[0], /testnet-only requirement cannot be met/);
+  assert.match(warnings[0], /Hedera mainnet.*Base.*API account/);
+  assert.match(warnings[1], /\$4\.29 does not fit your \$1\.00 USD limit/);
+  assert.deepEqual(jobPlanConstraintWarnings("Create a UGC video ad under $5", steps, 4.29), []);
 });
