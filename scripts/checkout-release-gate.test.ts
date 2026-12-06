@@ -65,6 +65,9 @@ test("split checkout requires matching release evidence before it advertises or 
     assert.equal(response.status, 200);
     assert.equal(await response.clone().json().then(data => data.quote), undefined);
     assert.match((await response.json()).message, /Quote preview only/);
+    const preview = await (await quoteRequest({ task: task.task }, true)).json();
+    assert.equal(preview.estimatedTotal, undefined, "An unverified refund allowance must not become a buyer price");
+    assert.equal(preview.quote, undefined);
     assert.equal(quoteForwards.length, 0);
   }
 
@@ -88,5 +91,8 @@ test("split checkout requires matching release evidence before it advertises or 
   assert.equal(await publicCheckoutBlocker(), null);
   const matched = await (await quoteRequest(task, true)).json();
   assert.equal(matched.message, "Returned from matching checkout.");
-  assert.deepEqual(quoteForwards, [{ ...task, network: "hedera:testnet" }]);
+  const preview = await (await quoteRequest({ task: task.task }, true)).json();
+  assert.equal(preview.message, "Returned from matching checkout.");
+  assert.deepEqual(quoteForwards, [{ ...task, network: "hedera:testnet" },
+    { task: task.task, deadline: "asap", network: "hedera:testnet" }]);
 });

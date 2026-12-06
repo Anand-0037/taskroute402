@@ -277,7 +277,7 @@ export async function quoteRequest(input: unknown, useRemoteCheckout = false): P
   }
   const remoteCheckout = useRemoteCheckout && !!checkoutUpstream();
   let relayPaused = false;
-  if (remoteCheckout && !preview && (!scoutbookRequired || scoutbookCheckout)) {
+  if (remoteCheckout && (!scoutbookRequired || scoutbookCheckout)) {
     const blocker = scoutbookRequired ? await publicCheckoutBlocker(composed?.requiresRhizo === true, false, composed?.requiresRhizo === true, "scoutbook")
       : mixed ? await publicCheckoutBlocker(mixed.requiresRhizo, false, false, true)
       : composed ? await publicCheckoutBlocker(true, false, true)
@@ -288,7 +288,7 @@ export async function quoteRequest(input: unknown, useRemoteCheckout = false): P
         return await relayCheckout("/api/quote", undefined,
           JSON.stringify({ task: brief, maxPrice, deadline: delivery, network: selectedNetwork, ...(confirmTestnet && { confirmTestnet }) }));
       } catch {
-        // A failed quote relay can still provide a local, non-payable estimate.
+        // A failed relay can still show supplier terms, but not the buyer price.
       }
     }
   }
@@ -394,17 +394,22 @@ export async function quoteRequest(input: unknown, useRemoteCheckout = false): P
         : chatPrompt ? "The fixed buyer price covers TaskRoute’s maximum supplier spend for this request. Rhizo can quote a different price for your prompt. A charge above this limit is never authorized."
           : undefined,
       conditionalPolicy: conditionalPlan?.conditionalVerification,
-      buyerCap: preview ? undefined : formatHbar(budget), estimatedTotal: formatHbar(price), work, freshnessNote, procurement: decision,
-      estimate: { operatingCost: formatHbar(operatingCost), operatingCostConfigured, refundLoss: formatHbar(risk),
-        contribution: formatHbar(price - cost - operatingCost - risk) } };
-    if (paused) return response({ ...base, message: pausedQuoteMessage });
+      buyerCap: preview ? undefined : formatHbar(budget),
+      ...(!remoteCheckout && { estimatedTotal: formatHbar(price) }), work, freshnessNote, procurement: decision,
+      ...(!remoteCheckout && { estimate: { operatingCost: formatHbar(operatingCost), operatingCostConfigured,
+        refundLoss: formatHbar(risk), contribution: formatHbar(price - cost - operatingCost - risk) } }) };
+    if (paused) return response({ ...base, message: remoteCheckout
+      ? "New Testnet checkout is paused. Supplier terms are visible, but the buyer price needs the checkout host's refund history."
+      : pausedQuoteMessage });
     if (preview) {
       return response({ ...base, message: (scoutbookRequired && !scoutbookCheckout) ? "Price estimate only. Scoutbook checkout is in preview."
-        : seller || remoteCheckout
+        : seller
         ? "Price estimate only. Enter a test HBAR budget to check checkout availability and funding."
+        : remoteCheckout
+        ? "Supplier terms only. The checkout host is unavailable, so the buyer price and refund allowance cannot be verified. No payment is available."
         : "Price estimate only. Testnet checkout is unavailable here." });
     }
-    if (budget < price) {
+    if (!remoteCheckout && budget < price) {
       const message = "The estimated order price of " + formatHbar(price) +
         " test HBAR is above your " + base.buyerCap + " test HBAR cap.";
       if (briefPair && briefOffers) {
