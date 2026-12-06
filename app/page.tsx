@@ -3,7 +3,7 @@ import Link from "next/link";
 import { ConditionalExample } from "./components/conditional-example";
 import { conditionalMarketId } from "@/lib/conditional-market";
 import { HomeCheckout, HomeRequest, HomeWallet, PaidAvailability } from "./components/home-checkout";
-import { capabilities, conditionalMarket, isCapabilityNetwork, marketPairs, marketSnapshot, needsRhizoWorker, paymentNetwork } from "@/lib/capabilities";
+import { capabilities, isCapabilityNetwork, marketPairs, marketSnapshot, needsRhizoWorker, paymentNetwork } from "@/lib/capabilities";
 
 import { scoutbookFeed } from "@/lib/scoutbook-task";
 import { homeDescription, pageMetadata, publicOrigin, siteName } from "@/lib/site";
@@ -54,7 +54,7 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ c
             <p>{selected?.description ?? "Describe the result you need. TaskRoute checks which jobs it can fulfill, quotes a fixed price, and pays the suppliers needed to deliver it."}</p>
             {selected?.id === conditionalMarketId ? <ConditionalExample /> : <>
               <Link className="workspace-link" href="/capabilities">Browse capabilities</Link>
-              <Link className="workspace-link workspace-example-link" href={conditionalMarket.page}>See a sample purchase decision</Link>
+              <Link className="workspace-link workspace-example-link" href="/?capability=market-snapshot&pair=BTC-USD#request">Check a BTC/USD quote</Link>
             </>}
           </div>
         } />
