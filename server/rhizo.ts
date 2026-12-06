@@ -19,7 +19,7 @@ export function rhizoPrompt(task: string) {
 
 export function rhizoRequest(prompt: string) {
   if (!prompt.trim() || prompt.length > 1000) throw Error("Expected a Rhizo prompt of at most 1000 characters.");
-  return JSON.stringify({ model, messages: [{ role: "user", content: prompt }], max_tokens: 1024, stream: false });
+  return JSON.stringify({ model, messages: [{ role: "user", content: prompt }], max_tokens: 4096, stream: false });
 }
 
 export function rhizoCommitment(prompt: string) {
@@ -47,7 +47,12 @@ export function rhizoResult(value: unknown) {
     message?: { role?: string; content?: unknown } }> } | null;
   const choice = Array.isArray(completion?.choices) && completion.choices.length === 1 ? completion.choices[0] : null;
   const text = choice?.message?.content;
-  if (completion?.model !== model || choice?.message?.role !== "assistant" || choice.finish_reason !== "stop" ||
-      typeof text !== "string" || !text.trim() || text.length > 8_000) throw Error("Rhizo did not return a complete text response.");
+  const problem = completion?.model !== model ? "model " + String(completion?.model)
+    : choice?.message?.role !== "assistant" ? "missing assistant message"
+    : choice.finish_reason !== "stop" ? "finish_reason " + String(choice.finish_reason)
+    : typeof text !== "string" || !text.trim() ? "empty content"
+    : text.length > 8_000 ? "content too long" : null;
+  if (problem) throw Error("Rhizo did not return a complete text response (" + problem + ").");
+  if (typeof text !== "string") throw Error("Rhizo did not return a complete text response.");
   return text.trim();
 }

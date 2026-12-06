@@ -146,7 +146,7 @@ async function runBriefOnce(wallet: WorkerWallet, supportsRhizo: boolean, progre
     const quote = await quoteBriefStep(step);
     if (quote.provider !== step.provider) throw Error("The supplier quote does not match the saved step.");
     const prepared = await prepareSupplierPayment(wallet, quote, quote.provider === "rhizo" ? quote.request : { method: "GET" },
-      quote.provider === "scoutbook" ? 96 * 1024 : undefined);
+      quote.provider === "scoutbook" || quote.provider === "rhizo" ? 96 * 1024 : undefined);
     if (!await beginBriefPayment(step, wallet.account, prepared.id, quote.costTinybars)) {
       await parkBriefStep(step, "The subcontract is no longer eligible under the saved budget and deadline.");
       return true;
@@ -272,7 +272,7 @@ export async function runSupplierWorkerOnce(wallet: WorkerWallet, progress: () =
       throw Error("Seller has insufficient test USDC for Vouch");
     }
     const prepared = await prepareSupplierPayment(wallet, quote, quote.provider === "rhizo" ? quote.request : { method: "GET" },
-      quote.provider === "scoutbook" ? 96 * 1024 : undefined);
+      quote.provider === "scoutbook" || quote.provider === "rhizo" ? 96 * 1024 : undefined);
     const supplierTransaction = prepared.id;
 
     // Persist the exact transaction before the only HTTP request allowed to settle it.
@@ -299,8 +299,9 @@ export async function runSupplierWorkerOnce(wallet: WorkerWallet, progress: () =
           : { kind: "text", content: quote.provider === "rhizo" ? rhizoResult(output)
             : applyMarketTaskResult(order.marketPlan, formatSupplierResult(quote, output, earliestMarketTime), output) };
       }
-    } catch {
+    } catch (error) {
       // Payment could have completed before the supplier lost the response.
+      console.error("Supplier result rejected for order " + order.id + ": " + (error instanceof Error ? error.message : "unknown error"));
     }
 
     if (delivery !== undefined) {
