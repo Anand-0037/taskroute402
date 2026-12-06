@@ -21,7 +21,7 @@ export function catalogTaskQuery(task: string) {
     .replace(/^\s*(?:search (?:the )?web for|search for|search)\b/i, " ")
     .replace(/^\s*(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?(?:check(?:\s+(?:whether|if))?|tell\s+me\s+(?:whether|if))\b/i, " ")
     .replace(/\bx\s*402\b|\bx\s*four\s*zero\s*two\b/gi, " ")
-    .replace(/\b(list|export|find|browse|catalog|directory|discover|show|me|all|of|the|that|as|a|an|and|on|in|for|at|about|under|from|site|website|domain|available|hedera|testnet|mainnet|endpoints?|apis?|services?|suppliers?|providers?|listings?|accept(?:s|ing|ed)?|payments?|using|support(?:s|ing)?|which|what|where|who|do|does|is|are|there|can|could|would|you|i|want|need|would like|any|paid|has|have|offers?|offering|provides?|providing|hosts?|exposes?|serves?|give|format|csv|please)\b/gi, " ");
+    .replace(/\b(list|export|find|browse|catalog|directory|discover|show|me|all|of|the|that|as|a|an|and|on|in|for|at|about|under|from|site|website|domain|available|hedera|testnet|mainnet|endpoints?|apis?|services?|suppliers?|providers?|agents?|listings?|accept(?:s|ing|ed)?|payments?|using|support(?:s|ing)?|which|what|where|who|do|does|is|are|there|can|could|would|you|i|want|need|would like|any|paid|has|have|offers?|offering|provides?|providing|hosts?|exposes?|serves?|give|format|csv|please|one|two|three|four|five|generate|compare|their|prices?)\b/gi, " ");
   const terms = query.replace(/[^\p{L}\p{N}]+/gu, " ").trim().replace(/\s+/g, " ");
   return { query: [contextDomain && terms ? "" : domain?.[1]?.toLowerCase(), terms].filter(Boolean).join(" ").slice(0, 120),
     csv: /\bcsv\b/i.test(task) };

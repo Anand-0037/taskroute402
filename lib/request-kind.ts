@@ -9,7 +9,7 @@ export type RequestKind = "catalog" | "exchange-rate" | "web-search" | "order";
 const catalogProduct = /\b(?:x\s*402|x\s*four\s*zero\s*two)\b/i;
 const searchForCatalog = /\b(?:search (?:the )?(?:web|internet)|search online|browse (?:the )?web)\s+for\s+(?:any\s+|available\s+|paid\s+)?x\s*(?:402|four\s*zero\s*two)\s+(?:endpoints?|services?|suppliers?|listings?|directories|directory|catalog|apis?)\b/i;
 const webSearchAction = /\b(?:search (?:the )?(?:web|internet)|search online|look up online|google(?: search)?|browse (?:the )?web|web search for)\b/i;
-const serviceNoun = /\b(?:endpoints?|apis?|suppliers?|providers?|listings?|services?)\b/i;
+const serviceNoun = /\b(?:endpoints?|apis?|suppliers?|providers?|agents?|listings?|services?)\b/i;
 const technicalNoun = /\b(?:endpoints?|apis?)\b/i;
 const discoveryQuestion = /^(?:(?:hey[, ]+|please\s+|(?:can|could|would)\s+you\s+(?:please\s+)?|on\s+(?:hedera\s+)?(?:testnet|mainnet)[,\s]+))*(?:list|export|find|search|browse|discover|show|give|check|which|what|where|who|are there|is there|do(?:es)?|i (?:want|need|would like) (?:a|the) (?:list|catalog|directory) of)\b/i;
 const usingService = /\b(?:using|via|by (?:calling|using)|with (?:the|a|an))\s+(?:an?\s+|the\s+)?(?:paid\s+|x402\s+)?(?:apis?|endpoints?|providers?|suppliers?|services?)\b/i;
@@ -94,6 +94,8 @@ export function generalTextPrompt(task: string) {
     /(?:\/|-)\s*usd\b|\b(?:prices?|pricing|quote|market|snapshot|volatility|cost|worth|trading at|how much|above|below|rate|value)\b/i.test(text)) return null;
   if (needsLiveData.test(text) || sensitiveText.test(text) || moneyAction.test(text) || mediaOutput.test(text) ||
       /https?:\/\/|\bx\s*402\b/i.test(text) || splitTaskCommands(text)) return null;
+  if (/\b(?:audit|patch|fix|debug|refactor|compile|test)\b/i.test(text) &&
+      /\b(?:code|solidity|smart contracts?|repository|repo)\b/i.test(text)) return null;
   return generalTextInstruction + text;
 }
 

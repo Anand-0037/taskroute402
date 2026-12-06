@@ -160,8 +160,8 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
   const requestNetwork = testnetApproved ? paymentNetwork : mainnetOrder ? network : networkFromTask ?? network;
   const paidNetwork = requestNetwork === paymentNetwork;
   const networkFixedByTask = networkFromTask === requestNetwork;
-  const showPaidFields = marketOrder && paidNetwork;
   const needsTextSupplier = usesTextSupplier(task) || !!briefPair;
+  const showPaidFields = marketOrder && paidNetwork && (!needsTextSupplier || rhizoReady);
   const needsConditionalWorker = acceptsConditionalTask(task);
   const intakePaused = checkoutBlocker === "paused";
   const checkoutReady = !intakePaused && (scoutbookOrder ? scoutbookReady
@@ -736,18 +736,20 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
                 : scoutbookOrder ? "Get up to five source links with supplier-reported deadlines."
                 : scoutbookComposition ? "Get the original shortlist and the other requested result under one price."
                 : kind === "exchange-rate" ? "See the HBAR-to-USD conversion Hedera uses for network fees."
-                : usesTextSupplier(task) ? "Short text on Hedera testnet. Your prompt goes to the supplier after payment."
+                : usesTextSupplier(task) ? rhizoReady
+                  ? "Short text on Hedera testnet. Your prompt goes to the supplier after payment."
+                  : "Text work is unavailable while its supplier is paused. Check availability for another route."
                 : showPaidFields ? "Leave the order limit blank to preview the price."
                 : "Include any requirements the result must meet."}</p>
-              {marketOrder && <button className="terms-toggle" type="button" aria-expanded={showTerms}
+              {showPaidFields && <button className="terms-toggle" type="button" aria-expanded={showTerms}
                 aria-controls="order-terms" disabled={fieldsLocked} onClick={() => {
                   clearResult();
                   setShowTerms(!showTerms);
                   if (showTerms) setOrderLimit("");
                 }}>{showTerms ? "Hide budget and deadline" : "Set a budget and deadline"}</button>}
-              <div id="order-terms" className="order-fields" hidden={!marketOrder || !showTerms}>
+              <div id="order-terms" className="order-fields" hidden={!showPaidFields || !showTerms}>
                 <label htmlFor="deadline">Delivery deadline
-                  <select id="deadline" name="deadline" defaultValue="asap" disabled={fieldsLocked || !marketOrder || !showTerms}>
+                  <select id="deadline" name="deadline" defaultValue="asap" disabled={fieldsLocked || !showPaidFields || !showTerms}>
                     <option value="asap">Within 15 minutes</option>
                     <option value="hour">Within an hour</option>
                     <option value="today">Within 8 hours</option>
@@ -756,12 +758,12 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
                 </label>
                 <label htmlFor="maxPrice">Order limit, excluding wallet fees
                   <span className="price-field">
-                    <input id="maxPrice" name="maxPrice" type="number" value={orderLimit} onChange={event => setOrderLimit(event.target.value)} min="0.00000001" max="999999" step="0.00000001" placeholder="Your HBAR limit" inputMode="decimal" disabled={fieldsLocked || !marketOrder || !showTerms} />
+                    <input id="maxPrice" name="maxPrice" type="number" value={orderLimit} onChange={event => setOrderLimit(event.target.value)} min="0.00000001" max="999999" step="0.00000001" placeholder="Your HBAR limit" inputMode="decimal" disabled={fieldsLocked || !showPaidFields || !showTerms} />
                     <span>HBAR</span>
                   </span>
                 </label>
               </div>
-              {marketOrder && showTerms && <p className="form-hint">Limits are in test HBAR. MetaMask adds its network fee separately.</p>}
+              {showPaidFields && showTerms && <p className="form-hint">Limits are in test HBAR. MetaMask adds its network fee separately.</p>}
               {testnetApproved && <p className="form-hint">Checking prices on Hedera Testnet as requested.</p>}
               {showPaidFields && checkoutChecking && <p className="form-hint" role="status">Checking payment availability…</p>}
               {(showPaidFields || (intakePaused && paidNetwork && !isFreeLookup)) && !checkoutChecking && !checkoutReady &&
