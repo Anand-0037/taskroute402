@@ -20,7 +20,7 @@
 
 ---
 
-> Availability changes with worker and supplier health. Check [live status](https://taskroute402.0xpay.fun/api/readiness) before paying. A sourcing plan or quote preview is not a delivered order. The UGC video plan currently researches suppliers only; it cannot purchase and assemble a video.
+> Availability changes with worker and supplier health. Check [live status](https://taskroute402.0xpay.fun/api/readiness) and obtain a fresh quote before paying. A sourcing plan or quote preview is not a delivered order. The UGC video plan researches suppliers only; it cannot purchase and assemble a video. Rhizo text orders are paused after failed live deliveries, and Oracle7 is currently unavailable.
 
 ## What it does
 
@@ -42,7 +42,7 @@ The buyer never handles supplier wallets, prices or failures. TaskRoute keeps th
         │  "Write a short welcome note"
         ▼
  ┌──────────────┐   fixed quote    ┌────────────────────┐
- │ TaskRoute    │ ───────────────▶ │ Buyer pays on      │
+  │ TaskRoute    │ ───────────────▶ │ Buyer pays on      │
  │ quote engine │                  │ Hedera (x402)      │
  └──────┬───────┘                  └─────────┬──────────┘
         │ live 402 challenges                │ settlement verified
@@ -57,19 +57,15 @@ The buyer never handles supplier wallets, prices or failures. TaskRoute keeps th
 
 ## Try it
 
-Open **[taskroute402.0xpay.fun](https://taskroute402.0xpay.fun)**, connect a Hedera testnet wallet (WalletConnect or MetaMask), and try:
+Open **[taskroute402.0xpay.fun](https://taskroute402.0xpay.fun)** and check a quote without a wallet. Connect a Hedera testnet wallet (WalletConnect or MetaMask) only when you choose to pay.
 
 | Request | What TaskRoute does |
 | --- | --- |
-| `Write a short welcome note` | Subcontracts open-ended text work to an x402 LLM agent |
-| `Explain how a Merkle tree works in simple terms` | Buys a short AI explanation |
-| `Get a current BTC/USD market snapshot` | Checks approved supplier terms and buys an eligible source when checkout is available |
-| `Check if BTC/USD is below $50,000 and buy confirmation only if Kraken meets the condition` | Makes a conditional purchase: it buys a second input only when the buyer's rule is met |
-| `Get a BTC/USD market brief` | Chains two suppliers: a market snapshot, then an AI explanation of the checked facts |
-| `Write a short welcome note, then translate it into Spanish` | Runs dependent steps, feeding the first output into the second purchase |
-| `Find x402 endpoints for LLM inference` | Searches the Hedera x402 supplier directory for free, with CSV export |
+| `Get a current BTC/USD market snapshot` | Quotes and, after payment, buys a Vouch input when its live terms meet the order cap. This route delivered in a controlled testnet order. |
+| `Find x402 endpoints for LLM inference` | Searches Hedera x402 listings for free, with CSV export. |
+| `Show the Hedera network exchange rate` | Returns the network fee conversion for free. |
 
-Every quote shows the breakdown: supplier cost, operating cost, refund reserve and TaskRoute's contribution.
+Every quote shows the supplier cap, refund allowance and estimated contribution. Operating cost is shown as unconfigured until a measured amount is set. Conditional verification and multi-step text workflows remain in the code, but are not currently payable while their suppliers cannot deliver reliably.
 
 ## For AI agents
 
@@ -79,13 +75,13 @@ Agents use the same API and checkout as the website. Discovery starts at [`/llms
 # 1. Ask for a price, with no wallet needed
 curl -s https://taskroute402.0xpay.fun/api/quote \
   -H 'Content-Type: application/json' \
-  -d '{"task":"Give me 5 startup ideas for AI agents","network":"hedera:testnet"}'
+  -d '{"task":"Get a BTC/USD market snapshot","network":"hedera:testnet"}'
 
 # 2. Run the reference buyer agent: llms.txt → capabilities → quote → x402 challenge
-npm run agent:buy -- --url https://taskroute402.0xpay.fun --max-hbar 0.2 --challenge "Give me 5 startup ideas for AI agents"
+npm run agent:buy -- --url https://taskroute402.0xpay.fun --max-hbar 0.5 --challenge "Get a BTC/USD market snapshot"
 
 # 3. Pay with the agent's own Hedera key and poll for the result (see /docs#agent-client)
-npm run agent:buy -- --url https://taskroute402.0xpay.fun --max-hbar 0.2 --pay --payment-file .local/order.json "Give me 5 startup ideas for AI agents"
+npm run agent:buy -- --url https://taskroute402.0xpay.fun --max-hbar 0.5 --pay --payment-file .local/order.json "Get a BTC/USD market snapshot"
 ```
 
 | Endpoint | Purpose |
@@ -103,15 +99,15 @@ npm run agent:buy -- --url https://taskroute402.0xpay.fun --max-hbar 0.2 --pay -
 Each quote is priced from live data. It is fixed once the buyer accepts it.
 
 ```text
-buyer price = live supplier price
-            + operating cost
+buyer price = live supplier price (converted when assets differ)
+            + configured operating cost
             + refund-loss reserve (from recent orders)
             + contribution (the larger of 20% of delivery cost or 0.005 HBAR)
 ```
 
-The seller worker buys only within the per-order supplier cap. It rechecks supplier terms right before paying and records every debit. The **[financial ledger](https://taskroute402.0xpay.fun/ledger)** reconciles buyer receipts, supplier costs, network fees and refunds against Hedera Mirror Node. It can publish a tamper-evident copy to the **Hedera Consensus Service**.
+The seller worker buys only within the per-order supplier cap. It rechecks supplier terms right before paying and records every debit. The **[financial ledger](https://taskroute402.0xpay.fun/ledger)** reconciles buyer receipts, supplier costs, network fees and refunds against Hedera Mirror Node. It can publish a tamper-evident copy to the **Hedera Consensus Service**. Operating cost is not configured in this deployment, so quoted contribution is not net profit.
 
-**On-chain example:** TaskRoute [received 0.02 test HBAR from a buyer](https://hashscan.io/testnet/transaction/1796402752.536938506) and [paid the Oracle7 agent 0.01 test HBAR](https://hashscan.io/testnet/transaction/1796402757.007328233) to deliver it.
+**Controlled testnet order:** TaskRoute [received 0.2119179 test HBAR](https://hashscan.io/testnet/transaction/0.0.7162784-1796565690-836524437), [paid Vouch 0.003 test USDC](https://hashscan.io/testnet/transaction/0.0.7162784-1796565700-895071269), and delivered a BTC/USD snapshot. This buyer was controlled by the builder and does not satisfy Hedera's independent-revenue requirement. Two other controlled Rhizo orders were fully refunded after supplier debits; their losses belong in the demo-period ledger.
 
 ## Built for trust
 
@@ -132,7 +128,7 @@ The seller worker buys only within the per-order supplier cap. It rechecks suppl
 | Audit | Hedera Consensus Service ledger commitments and HashScan evidence links |
 | Discovery | Blocky402, AMNT Bazaar and supplier manifests, with live 402 challenge probes |
 
-Suppliers currently integrated: **Rhizo** (LLM text), **Oracle7** and **Vouch** (market data), **Kraken** (public reference trades) and **Scoutbook** (opportunity feed).
+Supplier adapters include **Vouch** (currently verified for BTC/USD), **Rhizo** (text checkout paused), **Oracle7** (currently unavailable), **Kraken** (public reference trades) and **Scoutbook** (opportunity feed). Integration alone does not establish that a route can deliver today.
 
 ```text
 app/          Web UI, docs and API route handlers
