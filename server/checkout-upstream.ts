@@ -25,7 +25,7 @@ export function relayUnavailable() {
     { status: 503, headers: { "Cache-Control": "no-store" } });
 }
 
-export async function relayCheckout(path: string, request?: Request, body?: string) {
+export async function relayCheckout(path: string, request?: Request, body?: string, signal?: AbortSignal) {
   const origin = checkoutUpstream();
   if (!origin || !allowed.test(path)) throw Error("The checkout route is unavailable.");
   const method = request?.method ?? (body === undefined ? "GET" : "POST");
@@ -44,9 +44,10 @@ export async function relayCheckout(path: string, request?: Request, body?: stri
   if (body !== undefined && Buffer.byteLength(body) > 16_384) {
     return Response.json({ message: "Checkout request is too large." }, { status: 413 });
   }
+  const timeout = AbortSignal.timeout(method === "GET" && path === "/api/readiness" ? 7500 : 18000);
   const upstream = await fetch(origin + path, {
     method, headers, body, redirect: "error", cache: "no-store",
-    signal: AbortSignal.timeout(method === "GET" && path === "/api/readiness" ? 7500 : 18000),
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   const recoverable = upstream.status === 503 && path !== "/api/readiness";
   if ((upstream.status >= 500 && !recoverable) || !upstream.headers.get("content-type")?.includes("application/json")) {

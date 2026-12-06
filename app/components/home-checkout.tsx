@@ -5,7 +5,7 @@ import { RequestForm } from "./request-form";
 import { WalletButton } from "./wallet-button";
 
 type Status =
-  | { kind: "checked"; checkedAt: number; ready: boolean; rhizo: boolean; conditional: boolean; blocker: string | null }
+  | { kind: "checked"; checkedAt: number; ready: boolean; rhizo: boolean; conditional: boolean; composed: boolean; mixed: boolean; scoutbook: boolean; blocker: string | null }
   | { kind: "failed" };
 const Checkout = createContext<{ status: Status | null; refresh: () => void } | null>(null);
 
@@ -34,6 +34,9 @@ export function HomeCheckout({ children }: { children: ReactNode }) {
           kind: "checked", checkedAt: Date.now(), ready: data.checkoutAvailable.testnet,
           rhizo: data.rhizoCheckoutAvailable?.testnet === true,
           conditional: data.conditionalCheckoutAvailable?.testnet === true,
+          composed: data.composedCheckoutAvailable?.testnet === true,
+          mixed: data.mixedCheckoutAvailable?.testnet === true,
+          scoutbook: data.scoutbookCheckoutAvailable?.testnet === true,
           blocker: typeof data.testnetCheckoutBlocker === "string" ? data.testnetCheckoutBlocker : null,
         });
       } catch {
@@ -67,14 +70,17 @@ export function HomeRequest(props: Pick<ComponentProps<typeof RequestForm>,
   const status = context?.status;
   const checked = status?.kind === "checked" ? status : undefined;
   return <RequestForm {...props} snapshotReady={checked?.ready === true} rhizoReady={checked?.rhizo === true}
-    conditionalReady={checked?.conditional === true}
+    conditionalReady={checked?.conditional === true} composedReady={checked?.composed === true} mixedReady={checked?.mixed === true} scoutbookReady={checked?.scoutbook === true}
     checkoutChecking={!status} checkoutCheckFailed={status?.kind === "failed"} checkoutCheckedAt={checked?.checkedAt}
     refreshCheckout={context?.refresh} checkoutBlocker={checked?.blocker} />;
 }
 
-export function PaidAvailability({ requiresRhizo, conditional = false }: { requiresRhizo: boolean; conditional?: boolean }) {
+export function PaidAvailability({ requiresRhizo, conditional = false, scoutbook = false }: {
+  requiresRhizo: boolean; conditional?: boolean; scoutbook?: boolean;
+}) {
   const status = useContext(Checkout)?.status ?? null;
-  const ready = status?.kind === "checked" && (conditional ? status.conditional : requiresRhizo ? status.rhizo : status.ready);
+  const ready = status?.kind === "checked" &&
+    (conditional ? status.conditional : scoutbook ? status.scoutbook : requiresRhizo ? status.rhizo : status.ready);
   return <span className="format">{ready ? "Paid · Hedera testnet"
     : status?.kind === "checked" ? "Preview · Hedera testnet" : "Hedera testnet"}</span>;
 }

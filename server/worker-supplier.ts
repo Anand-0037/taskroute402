@@ -1,3 +1,4 @@
+import { readQualifiedChallenge } from "./execution/qualified-route";
 import { readQuoteMetadata } from "./upstream-quote";
 import { marketAssets, marketPairs, paymentNetwork } from "../lib/capabilities";
 import type { PaymentRequired, PaymentRequirements } from "@x402/core/types";
@@ -33,10 +34,7 @@ export function isMarketPair(pair: string): pair is MarketPair {
   return marketPairs.some((value) => value === pair);
 }
 
-export function decodeX402Header(header: string): unknown {
-  if (header.length > 32_768) throw new Error("x402 header exceeds the supported size");
-  return JSON.parse(header.trimStart().startsWith("{") ? header : Buffer.from(header, "base64").toString("utf8"));
-}
+export { decodeX402Header } from "./x402-header";
 
 export type SupplierQuote = {
   pair: MarketPair;
@@ -64,25 +62,13 @@ export async function getSupplierQuote(pair: string, maximumAmount = supplierPri
   await response.body?.cancel();
   if (response.status !== 402 || !header) throw new Error("Supplier did not return an x402 quote");
 
-  const challenge = decodeX402Header(header) as Partial<PaymentRequired> | null;
-  if (challenge?.x402Version !== 2 || !Array.isArray(challenge.accepts) || challenge.resource?.mimeType !== "application/json") {
-    throw new Error("Supplier returned an unsupported x402 challenge");
-  }
-  if (challenge.resource.url !== supplierOrigin + "/quote/:pair" && challenge.resource.url !== endpoint) {
-    throw new Error("Supplier quoted a different resource");
-  }
-
-  const requirement = challenge.accepts.find((item) =>
-    item?.network === supplierNetwork && item.scheme === "exact" &&
-    item.asset === supplierAsset && item.payTo === supplierPayTo &&
-    item.extra?.feePayer === approvedFeePayer &&
-    (item.extra.assetTransferMethod === undefined || item.extra.assetTransferMethod === "cryptoTransfer") &&
-    typeof item.amount === "string" && /^\d{1,12}$/.test(item.amount) &&
-    BigInt(item.amount) > 0n && BigInt(item.amount) <= BigInt(maximumAmount) &&
-    BigInt(item.amount) <= BigInt(supplierPriceCap) &&
-    Number.isSafeInteger(item.maxTimeoutSeconds) && item.maxTimeoutSeconds >= 30 && item.maxTimeoutSeconds <= 120,
-  );
-  if (!requirement) throw new Error("Supplier quote did not match the approved testnet route or spend limit");
+  const maximum = BigInt(maximumAmount);
+  const cap = BigInt(supplierPriceCap);
+  const { paymentRequired, requirement } = readQualifiedChallenge(header, {
+    endpoint, resourceUrl: supplierOrigin + "/quote/:pair", network: supplierNetwork, asset: supplierAsset,
+    payTo: supplierPayTo, feePayer: approvedFeePayer, maxAmount: maximum < cap ? maximum : cap,
+    minTimeoutSeconds: 30, maxTimeoutSeconds: 120,
+  });
 
   return {
     pair,
@@ -94,7 +80,7 @@ export async function getSupplierQuote(pair: string, maximumAmount = supplierPri
     network: supplierNetwork,
     payTo: requirement.payTo,
     deadlineMs: Date.now() + requirement.maxTimeoutSeconds * 1000,
-    paymentRequired: { ...challenge, x402Version: 2, resource: challenge.resource, accepts: [requirement] },
+    paymentRequired,
     requirement,
   };
 }

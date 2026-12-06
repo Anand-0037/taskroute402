@@ -7,11 +7,12 @@ import { conditionalMarketExample, meetsThreshold } from "../lib/conditional-mar
 import { conditionalOracleResult, planConditionalMarketTask } from "../server/market-task";
 import { krakenReading } from "../server/kraken";
 import { beginSupplierAttempt, buyerOrderView, claimConditionalOrder, claimPaidOrder, claimRefundOrder, findOrder,
-  issueQuote, listSupplierReviews, pruneUnusedQuotes, QuoteCapacityReached, recordConditionalDecision } from "../server/orders";
+  issueQuote, listSupplierReviews, pruneUnusedQuotes, QuoteCapacityReached, recordConditionalDecision, recoverStaleFulfillment } from "../server/orders";
 import { inspectCheckout } from "../server/checkout-readiness";
 import { runSupplierWorkerOnce } from "../server/worker";
+import { prepareSupplierPayment } from "../server/execution/executor";
 import { reconcileSupplierReview } from "../server/refunds";
-import { supplierPayTo, supplierTransactionKey } from "../server/worker-supplier";
+import { getSupplierQuote, supplierPayTo, supplierTransactionKey } from "../server/worker-supplier";
 import { quoteRequest } from "../server/quotes";
 import { encode, facilitator, paymentRequirement } from "../server/hedera-payments";
 import { publishWorkerHeartbeat, workerProtocolVersion } from "../server/worker-readiness";
@@ -76,6 +77,20 @@ test("quotes the capped conditional branch without fetching or paying for a trad
   assert.equal(fetches.mock.callCount(), 1);
 });
 
+test("a missing conditional supplier stops checkout and tells the buyer which step is unavailable", async context => {
+  const fetches = context.mock.method(globalThis, "fetch", async (target: RequestInfo | URL) => {
+    assert.equal(String(target), oracle + "/quote/BTC-USD");
+    return new Response(null, { status: 404 });
+  });
+  const response = await quoteRequest({ task: conditionalMarketExample, maxPrice: "0.05", deadline: "asap" });
+  assert.equal(response.status, 503);
+  const quote = await response.json();
+  assert.equal(quote.kind, "unavailable");
+  assert.match(quote.message, /Oracle7 could not quote the confirmation.*not been charged/);
+  assert.equal(quote.quote, undefined);
+  assert.equal(fetches.mock.callCount(), 1);
+});
+
 const fixtureDatabase = process.env.TASKROUTE_TEST_DATABASE_URL;
 test("conditional orders enforce the saved branch through concurrent claims, recovery, and supplier settlement",
   { skip: !fixtureDatabase }, async context => {
@@ -112,9 +127,10 @@ test("conditional orders enforce the saved branch through concurrent claims, rec
     let oracleAgeSeconds = 0;
     let supplierCharge = "1000000";
     let krakenReads = 0;
-  let krakenUnavailable = false;
+    let krakenUnavailable = false;
     let signedRequests = 0;
     let withheld = false;
+    let malformed = false;
     const supplierTransactions = new Set<string>();
     const buyerTransactions = new Map<string, string>();
     let nativeSettlements = 0;
@@ -146,8 +162,7 @@ test("conditional orders enforce the saved branch through concurrent claims, rec
           token_transfers: [], nft_transfers: [],
           transfers: [{ account: buyer, amount: -1_500_000 }, { account: seller, amount: 1_500_000 }],
         }] });
-        assert.ok(supplierTransactions.has(tx));
-        return withheld ? new Response(null, { status: 404 }) : Response.json({ transactions: [{
+        return (withheld || !supplierTransactions.has(tx)) ? new Response(null, { status: 404 }) : Response.json({ transactions: [{
           transaction_id: tx, name: "CRYPTOTRANSFER", result: "SUCCESS",
           transfers: [{ account: seller, amount: -1_000_000 }, { account: supplierPayTo, amount: 1_000_000 }],
         }] });
@@ -160,6 +175,7 @@ test("conditional orders enforce the saved branch through concurrent claims, rec
       const tx = supplierTransactionKey(Transaction.fromBytes(Buffer.from(payload.transaction, "base64")).transactionId!.toString())!;
       supplierTransactions.add(tx);
       if (withheld) throw Error("Supplier HTTP response was lost.");
+      if (malformed) return new Response("Malformed output", { status: 200 });
       return Response.json({ pair: "BTC-USD", price: oraclePrice, source: "Coinbase spot candles", observedAt: new Date(Date.now() - oracleAgeSeconds * 1000).toISOString() }, {
         headers: { "payment-response": JSON.stringify({ success: true, network: "hedera:testnet", transaction: tx }) },
       });
@@ -342,6 +358,85 @@ test("conditional orders enforce the saved branch through concurrent claims, rec
       assert.equal(buyerOrderView(stale).conditionalReceipt?.outcome, "hold-for-review");
       assert.equal(buyerOrderView(stale).conditionalReceipt?.actualSupplierTinybars, "1000000");
       oracleAgeSeconds = 0;
+
+      async function claimAndPrepare(sequence: number) {
+        const { id } = await settled(sequence);
+        const claim = (await claimConditionalOrder(seller))!;
+        assert.equal(claim.order.id, id);
+        await recordConditionalDecision(claim.order, claim.claim, krakenReading(krakenData("49000")));
+        return { id, claim, prepared: await prepareSupplierPayment(wallet, await getSupplierQuote("BTC-USD"), { method: "GET" }) };
+      }
+      const prePersistence = await claimAndPrepare(12);
+      const sentBeforePreparationRecovery = signedRequests;
+      await db.query("UPDATE " + schema + ".taskroute_orders SET updated_at=now()-interval '91 seconds' WHERE id=$1",
+        [prePersistence.id]);
+      await Promise.all([runSupplierWorkerOnce(wallet), runSupplierWorkerOnce(wallet)]);
+      assert.equal((await findOrder(prePersistence.id))?.status, "delivered");
+      assert.equal(signedRequests, sentBeforePreparationRecovery + 1);
+      assert.ok(!supplierTransactions.has(prePersistence.prepared.id), "A prepared but unpersisted transaction was never submitted.");
+
+      const preSubmission = await claimAndPrepare(13);
+      const sentBeforeCrash = signedRequests;
+      assert.equal(await beginSupplierAttempt(preSubmission.id, preSubmission.prepared.id, "1000000", undefined, preSubmission.claim.claim), true);
+      await db.query("UPDATE " + schema + ".taskroute_orders SET updated_at=now()-interval '121 seconds' WHERE id=$1",
+        [preSubmission.id]);
+      await recoverStaleFulfillment(seller);
+      await Promise.all([runSupplierWorkerOnce(wallet), runSupplierWorkerOnce(wallet)]);
+      const orphan = (await findOrder(preSubmission.id))!;
+      assert.equal(orphan.status, "needs_review");
+      assert.equal(orphan.supplier_tx, preSubmission.prepared.id);
+      assert.equal(orphan.supplier_cost, "0");
+      assert.equal(signedRequests, sentBeforeCrash);
+      const [beforeSubmitReview] = await listSupplierReviews(seller, preSubmission.id);
+      await reconcileSupplierReview(seller, beforeSubmitReview);
+      assert.equal((await findOrder(preSubmission.id))?.supplier_tx, preSubmission.prepared.id,
+        "Missing Mirror evidence cannot replace the stored intent.");
+      assert.equal(signedRequests, sentBeforeCrash);
+
+      malformed = true;
+      const { id: malformedId } = await settled(14);
+      await runSupplierWorkerOnce(wallet);
+      malformed = false;
+      const malformedOrder = (await findOrder(malformedId))!;
+      assert.equal(malformedOrder.status, "needs_review");
+      assert.equal(malformedOrder.result, null);
+      assert.equal(malformedOrder.supplier_cost, "1000000");
+      assert.ok(malformedOrder.supplier_tx);
+      await runSupplierWorkerOnce(wallet);
+      assert.equal(signedRequests, sentBeforeCrash + 1);
+
+      // Abort the exact database write after a mock supplier returns a valid output.
+      async function interruptedWrite(sequence: number, blockResult: boolean) {
+        const { id } = await settled(sequence);
+        const table = schema + (blockResult ? ".taskroute_supplier_attempts" : ".taskroute_orders");
+        const changed = blockResult ? "NEW.validated_result IS DISTINCT FROM OLD.validated_result" : "NEW.supplier_cost > OLD.supplier_cost";
+        await db.query("CREATE FUNCTION " + schema + ".reject_fixture_write() RETURNS trigger LANGUAGE plpgsql AS $$ " +
+          "BEGIN RAISE EXCEPTION 'fixture write interrupted'; END $$");
+        await db.query("CREATE TRIGGER reject_fixture_write BEFORE UPDATE ON " + table + " FOR EACH ROW WHEN (" + changed +
+          ") EXECUTE FUNCTION " + schema + ".reject_fixture_write()");
+        const sent = signedRequests;
+        try {
+          await runSupplierWorkerOnce(wallet);
+        } finally {
+          await db.query("DROP TRIGGER reject_fixture_write ON " + table);
+          await db.query("DROP FUNCTION " + schema + ".reject_fixture_write()");
+        }
+        const pending = (await findOrder(id))!;
+        assert.equal(pending.status, "needs_review");
+        assert.ok(pending.supplier_tx && supplierTransactions.has(pending.supplier_tx));
+        assert.equal(pending.supplier_cost, "0");
+        const [review] = await listSupplierReviews(seller, id);
+        assert.equal(await reconcileSupplierReview(seller, review), "confirmed-debit");
+        const recovered = (await findOrder(id))!;
+        assert.equal(recovered.supplier_tx, pending.supplier_tx);
+        assert.equal(recovered.supplier_cost, "1000000");
+        assert.equal(recovered.status, blockResult ? "needs_review" : "delivered");
+        assert.equal(recovered.result !== null, !blockResult);
+        await runSupplierWorkerOnce(wallet);
+        assert.equal(signedRequests, sent + 1);
+      }
+      await interruptedWrite(15, true);
+      await interruptedWrite(16, false);
 
       const otherSeller = "0.0.12342";
       const makeQuote = (seconds: number) => issueQuote({

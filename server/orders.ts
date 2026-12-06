@@ -1,18 +1,26 @@
+import { scoutbookFeed } from "../lib/scoutbook-task";
 import { conditionalMarketId, meetsThreshold, type ConditionalDecision, type ConditionalReceipt, type MarketReading } from "../lib/conditional-market";
+import { composedWorkId, scoutbookStepInput, type ComposedPaidStep } from "../lib/composed-work";
+import { mixedLookupsMatch, mixedWorkId, readMixedLookups, type MixedLookupResult, type MixedLookupStep } from "../lib/mixed-work";
 import { marketSnapshotData } from "../lib/market-receipt";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { Pool, type PoolClient } from "pg";
 import type { MarketTaskPlan } from "./market-task";
 import type { SupplierDecision } from "./supplier-routing";
 import { mirrorPayment, network, type NativePaymentObservation } from "./hedera-payments";
 import { buyerReceiptDetails } from "./buyer-receipt-details";
+import { dependentTextCommitment, readTextTransform } from "./composed-dependency";
 import { nativeObservationWindowMs } from "./native-payment-evidence";
 import { vouchBalance } from "./vouch";
+import { rhizoCommitment } from "./rhizo";
+import { isMarketPair } from "./worker-supplier";
+import { reportReadinessError } from "./readiness-observations";
 import { canAffordOrder, maximumRefundFee, readSellerBalance, sellerJobCost } from "./treasury";
 import { orderDbConnectTimeoutMs, orderDbQueryTimeoutMs, orderDbStatementTimeoutMs, supplierPurchaseTimeoutMs } from "./worker-timing";
 
 export type OrderStatus = "quoted" | "settling" | "paid" | "fulfilling" | "delivered" | "needs_review" | "refund_pending" | "refunded";
-export type Delivery = { kind: "text" | "svg" | "image"; content: string; confirmation?: MarketReading; conditionalOutcome?: ConditionalReceipt["outcome"] };
+export type Delivery = { kind: "text" | "svg" | "image"; content: string; confirmation?: MarketReading; conditionalOutcome?: ConditionalReceipt["outcome"]; lookupResults?: MixedLookupResult[]; scoutbookSourceText?: string };
 
 export type StoredOrder = {
   id: string;
@@ -20,8 +28,12 @@ export type StoredOrder = {
   pair: string;
   amount: string;
   supplier_budget: string;
-  supplier_provider: "oracle7" | "vouch" | "rhizo";
-  subcontract_kind?: "market_brief" | "conditional_market" | null;
+  supplier_provider: "oracle7" | "vouch" | "rhizo" | "scoutbook";
+  subcontract_kind?: "market_brief" | "conditional_market" | "composed_work" | "composed_scoutbook" | "composed_independent_scoutbook" | "mixed_work" | "scoutbook_feed" | null;
+  subcontract_claim?: string | null;
+  composed_requires_rhizo?: boolean | null;
+  mixed_lookups?: MixedLookupStep[] | null;
+  mixed_lookup_results?: MixedLookupResult[] | null;
   conditional_decision?: ConditionalDecision | null;
   supplier_request_hash?: string | null;
   supplier_offer_atomic: string | null;
@@ -59,6 +71,13 @@ export type StoredOrder = {
 };
 
 const schema = `
+  CREATE TABLE IF NOT EXISTS taskroute_checkout_control (
+    network text NOT NULL CHECK (network='hedera:testnet'),
+    seller text NOT NULL CHECK (seller ~ '^0[.]0[.][1-9][0-9]{0,18}$'),
+    paused boolean NOT NULL,
+    changed_at timestamptz NOT NULL,
+    PRIMARY KEY (network,seller)
+  );
   CREATE TABLE IF NOT EXISTS taskroute_catalog_snapshots (
     network text PRIMARY KEY CHECK (network IN ('hedera:testnet', 'hedera:mainnet')),
     observed_at timestamptz NOT NULL,
@@ -168,12 +187,16 @@ const schema = `
     ON taskroute_supplier_attempts(order_id,subcontract_position) WHERE subcontract_position IS NOT NULL;
   CREATE INDEX IF NOT EXISTS taskroute_supplier_attempt_order_idx ON taskroute_supplier_attempts(order_id);
   ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS subcontract_kind text;
+  ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS composed_requires_rhizo boolean;
+  ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS mixed_lookups jsonb;
+  ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS mixed_lookup_results jsonb;
   DO $$ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='taskroute_orders'::regclass
-      AND conname='taskroute_orders_supported_subcontract_check') THEN
+      AND conname='taskroute_orders_supported_subcontract_check' AND strpos(pg_get_constraintdef(oid), 'composed_independent_scoutbook') > 0) THEN
       ALTER TABLE taskroute_orders DROP CONSTRAINT IF EXISTS taskroute_orders_subcontract_kind_check;
+      ALTER TABLE taskroute_orders DROP CONSTRAINT IF EXISTS taskroute_orders_supported_subcontract_check;
       ALTER TABLE taskroute_orders ADD CONSTRAINT taskroute_orders_supported_subcontract_check
-        CHECK (subcontract_kind IN ('market_brief','conditional_market'));
+        CHECK (subcontract_kind IN ('market_brief','conditional_market','composed_work','composed_scoutbook','composed_independent_scoutbook','mixed_work','scoutbook_feed'));
     END IF;
   END $$;
   ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS conditional_decision jsonb;
@@ -187,8 +210,50 @@ const schema = `
     probe_count integer NOT NULL DEFAULT 0,
     PRIMARY KEY (order_id, position)
   );
+  ALTER TABLE taskroute_subcontracts ADD COLUMN IF NOT EXISTS provider text;
+  DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='taskroute_subcontracts'::regclass
+      AND conname='taskroute_subcontracts_supported_provider_check' AND strpos(pg_get_constraintdef(oid), 'position')=0) THEN
+      ALTER TABLE taskroute_subcontracts DROP CONSTRAINT IF EXISTS taskroute_subcontracts_provider_check;
+      ALTER TABLE taskroute_subcontracts DROP CONSTRAINT IF EXISTS taskroute_subcontracts_supported_provider_check;
+      ALTER TABLE taskroute_subcontracts ADD CONSTRAINT taskroute_subcontracts_supported_provider_check
+        CHECK (provider IN ('oracle7','rhizo','scoutbook'));
+    END IF;
+  END $$;
+  ALTER TABLE taskroute_subcontracts ADD COLUMN IF NOT EXISTS input text CHECK (char_length(input) BETWEEN 1 AND 1000);
+  ALTER TABLE taskroute_subcontracts ADD COLUMN IF NOT EXISTS request_hash text CHECK (request_hash ~ '^[0-9a-f]{64}$');
+  ALTER TABLE taskroute_subcontracts ADD COLUMN IF NOT EXISTS label text CHECK (char_length(label) BETWEEN 1 AND 160);
+  ALTER TABLE taskroute_subcontracts ADD COLUMN IF NOT EXISTS input_source text
+    CHECK (input_source IS NULL OR (input_source='prior_text' AND position=2 AND provider IS NOT DISTINCT FROM 'rhizo'));
   CREATE INDEX IF NOT EXISTS taskroute_expired_rhizo_idx ON taskroute_orders(pay_to, expires_at, id)
     WHERE status='quoted' AND supplier_provider='rhizo' AND payment_tx IS NULL AND task<>'';
+  CREATE TABLE IF NOT EXISTS taskroute_public_admission (
+    id uuid PRIMARY KEY,
+    scope text NOT NULL,
+    caller text NOT NULL,
+    counted_until timestamptz NOT NULL,
+    active_until timestamptz
+  );
+  CREATE INDEX IF NOT EXISTS taskroute_public_admission_scope_idx ON taskroute_public_admission(scope, counted_until);
+  CREATE TABLE IF NOT EXISTS taskroute_planner_calls (
+    id uuid PRIMARY KEY,
+    started_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    provider text NOT NULL,
+    model text NOT NULL,
+    reserved_nano_usd bigint NOT NULL CHECK (reserved_nano_usd>0),
+    usage_nano_usd bigint CHECK (usage_nano_usd>=0),
+    input_tokens integer CHECK (input_tokens>=0),
+    output_tokens integer CHECK (output_tokens>=0),
+    outcome text NOT NULL DEFAULT 'pending'
+  );
+  CREATE INDEX IF NOT EXISTS taskroute_planner_calls_started_idx ON taskroute_planner_calls(started_at);
+  CREATE TABLE IF NOT EXISTS taskroute_readiness_snapshots (
+    cache_key text PRIMARY KEY,
+    snapshot jsonb,
+    expires_at timestamptz NOT NULL,
+    refresh_token uuid,
+    refresh_until timestamptz NOT NULL
+  );
   CREATE INDEX IF NOT EXISTS taskroute_buyer_reconciliation_idx ON taskroute_orders(pay_to, payment_checked_at, updated_at)
     WHERE NOT settlement_verified AND status IN ('settling','needs_review') AND payment_tx IS NOT NULL;
 `;
@@ -198,12 +263,16 @@ let ready: Promise<void> | undefined;
 
 export function orderDatabasePool() {
   if (!process.env.DATABASE_URL) throw Error("Order database is unavailable.");
-  pool ??= new Pool({
-    connectionString: process.env.DATABASE_URL, max: 5, allowExitOnIdle: true,
-    connectionTimeoutMillis: orderDbConnectTimeoutMs,
-    statement_timeout: orderDbStatementTimeoutMs,
-    query_timeout: orderDbQueryTimeoutMs,
-  });
+  if (!pool) {
+    pool = new Pool({
+      connectionString: process.env.DATABASE_URL, max: 5, allowExitOnIdle: true,
+      connectionTimeoutMillis: orderDbConnectTimeoutMs,
+      statement_timeout: orderDbStatementTimeoutMs,
+      query_timeout: orderDbQueryTimeoutMs,
+    });
+    // pg has already discarded this idle connection. The next query can acquire a new one.
+    pool.on("error", error => reportReadinessError("order-database-idle-connection", error));
+  }
   return pool;
 }
 
@@ -237,6 +306,90 @@ export function checkoutConfigured() {
 
 export class QuoteCapacityReached extends Error {}
 
+export class CheckoutPaused extends Error {
+  constructor() {
+    super("Hedera testnet checkout is paused.");
+    this.name = "CheckoutPaused";
+  }
+}
+
+type CheckoutControlState = { paused: boolean; changedAt: string | null };
+type CheckoutControlRow = { paused: boolean; changedAt: Date | null };
+const checkoutSeller = /^0\.0\.[1-9]\d{0,18}$/;
+
+function requireCheckoutSeller(seller: string) {
+  if (!checkoutSeller.test(seller)) throw Error("Use a valid numeric Hedera testnet seller account.");
+}
+
+async function readIntakePaused(db: Pick<PoolClient, "query">, seller: string) {
+  requireCheckoutSeller(seller);
+  const { rows: [control] } = await db.query<{ paused: boolean }>(
+    "SELECT paused FROM taskroute_checkout_control WHERE network='hedera:testnet' AND seller=$1", [seller],
+  );
+  return control?.paused === true;
+}
+
+export async function checkoutIntakePaused(seller: string) {
+  return readIntakePaused(await database(), seller);
+}
+
+// These counts describe recorded work and may not include a transfer the buyer has yet to report.
+export async function readCheckoutControl(seller: string) {
+  requireCheckoutSeller(seller);
+  const { rows: [control] } = await (await database()).query<CheckoutControlRow & {
+    openQuotes: number; preparedPayments: number; settlingPayments: number; paidOrFulfilling: number;
+    inReview: number; refundsPending: number; unmatchedPayments: number;
+  }>(
+    `WITH counts AS (
+       SELECT COUNT(*) FILTER (WHERE status='quoted' AND treasury_method IS NULL AND payment_tx IS NULL
+         AND expires_at>statement_timestamp() AND deadline_at>statement_timestamp())::int AS "openQuotes",
+         COUNT(*) FILTER (WHERE status='quoted' AND payment_tx IS NULL AND deadline_at>statement_timestamp()
+           AND (treasury_method='evm' OR (treasury_method='native' AND expires_at>statement_timestamp())))::int AS "preparedPayments",
+         COUNT(*) FILTER (WHERE status='settling')::int AS "settlingPayments",
+         COUNT(*) FILTER (WHERE status IN ('paid','fulfilling','subcontract_paid','subcontract_fulfilling'))::int AS "paidOrFulfilling",
+         COUNT(*) FILTER (WHERE status IN ('needs_review','subcontract_review') AND refund_tx IS NULL AND
+           (settlement_verified OR (payment_tx IS NOT NULL AND buyer_payment_resolution IS DISTINCT FROM 'failed')))::int AS "inReview",
+         COUNT(*) FILTER (WHERE status='refund_pending' OR
+           (status='needs_review' AND refund_tx IS NOT NULL AND refund_amount=0))::int AS "refundsPending"
+       FROM taskroute_orders WHERE pay_to=$1 AND payment_network='hedera:testnet'
+         AND status IN ('quoted','settling','paid','fulfilling','subcontract_paid','subcontract_fulfilling',
+           'needs_review','subcontract_review','refund_pending')
+     )
+     SELECT COALESCE(control.paused,false) AS paused,control.changed_at AS "changedAt",counts.*,
+       (SELECT COUNT(*)::int FROM taskroute_evm_unmatched WHERE seller=$1 AND payment_network='hedera:testnet'
+         AND resolved_at IS NULL) AS "unmatchedPayments"
+     FROM counts LEFT JOIN taskroute_checkout_control control ON control.network='hedera:testnet' AND control.seller=$1`,
+    [seller],
+  );
+  return { ...control, changedAt: control.changedAt?.toISOString() ?? null };
+}
+
+export async function setCheckoutPaused(seller: string, paused: boolean): Promise<CheckoutControlState> {
+  requireCheckoutSeller(seller);
+  if (typeof paused !== "boolean") throw Error("Specify whether checkout intake should pause.");
+  const client = await (await database()).connect();
+  try {
+    await client.query("BEGIN");
+    // A state change owns both intake locks. Quote issuance and reservation each own only their respective lock.
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["taskroute-quote-issuance:" + seller]);
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["taskroute-treasury:" + seller]);
+    const { rows: [control] } = await client.query<CheckoutControlRow>(
+      "INSERT INTO taskroute_checkout_control (network,seller,paused,changed_at) " +
+        "VALUES ('hedera:testnet',$1,$2,clock_timestamp()) ON CONFLICT (network,seller) DO UPDATE " +
+        "SET paused=EXCLUDED.paused,changed_at=CASE WHEN taskroute_checkout_control.paused IS DISTINCT FROM EXCLUDED.paused " +
+        'THEN clock_timestamp() ELSE taskroute_checkout_control.changed_at END RETURNING paused,changed_at AS "changedAt"',
+      [seller, paused],
+    );
+    await client.query("COMMIT");
+    return { paused: control.paused, changedAt: control.changedAt?.toISOString() ?? null };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 export async function issueQuote(args: {
   task: string; pair: string; amount: string; supplierBudget: string; payTo: string;
   feePayer: string; deadlineAt: Date; expiresAt: Date;
@@ -244,17 +397,57 @@ export async function issueQuote(args: {
   supplierDecision?: SupplierDecision; supplierRequestHash?: string;
   operatingCost?: string; refundLoss?: string;
   subcontractBudgets?: readonly [string, string];
+  composedSteps?: readonly [ComposedPaidStep, ComposedPaidStep];
+  mixedLookups?: readonly MixedLookupStep[];
 }) {
+  const { composedSteps, mixedLookups } = args;
+  const scoutbookSteps = composedSteps?.filter(step => step.provider === "scoutbook") ?? [];
+  const [firstStep, secondStep] = composedSteps ?? [];
+  const dependentScoutbook = scoutbookSteps.length === 1 && firstStep?.provider === "scoutbook" &&
+    secondStep?.provider === "rhizo" && secondStep.inputSource === "prior_text" &&
+    readTextTransform(secondStep.input)?.kind === "summarize";
+  const independentScoutbook = scoutbookSteps.length === 1 && composedSteps?.every(step => step.inputSource === undefined) &&
+    composedSteps.some(step => step.provider === "oracle7" ? isMarketPair(step.input) :
+      step.provider === "rhizo" && !!step.input.trim() && step.input.length <= 1000 && step.requestHash === rhizoCommitment(step.input));
+  const scoutbookKind = dependentScoutbook ? "composed_scoutbook" :
+    independentScoutbook ? "composed_independent_scoutbook" : undefined;
+  if (scoutbookSteps.length && (!scoutbookKind || composedSteps?.length !== 2 || !firstStep ||
+      args.supplierProvider !== firstStep.provider || args.pair !== "COMPOSED" ||
+      scoutbookSteps[0].input !== scoutbookStepInput || scoutbookSteps[0].inputSource !== undefined ||
+      scoutbookSteps[0].requestHash !== null || mixedLookups || args.subcontractBudgets ||
+      args.marketPlan || args.supplierOfferAtomic || args.supplierRequestHash)) {
+    throw Error("Invalid Scoutbook composition.");
+  }
+  if (args.supplierProvider === "scoutbook" && !scoutbookKind &&
+      (args.pair !== "SCOUTBOOK" || composedSteps || args.subcontractBudgets ||
+      args.marketPlan || args.supplierOfferAtomic || args.supplierRequestHash)) {
+    throw Error("Invalid Scoutbook order scope.");
+  }
+  if (mixedLookups && (args.subcontractBudgets || composedSteps || args.marketPlan?.conditionalVerification ||
+      !readMixedLookups(mixedLookups))) throw Error("Invalid mixed-order lookup plan.");
+  if (composedSteps && (composedSteps.length !== 2 || args.subcontractBudgets || args.marketPlan ||
+      args.supplierOfferAtomic || args.supplierProvider === "vouch" || composedSteps.some((step, index) =>
+        !step.input.trim() || step.input.length > 1000 ||
+        !step.label.trim() || step.label.length > 160 || /[\x00-\x1f\x7f]/.test(step.label) ||
+        (step.inputSource !== undefined && (step.inputSource !== "prior_text" || index !== 1 ||
+          step.provider !== "rhizo" || (composedSteps[0].provider !== "rhizo" && !dependentScoutbook) ||
+          !readTextTransform(step.input) || step.requestHash !== dependentTextCommitment(step.input))) ||
+        (step.provider === "rhizo" ? !/^[0-9a-f]{64}$/.test(step.requestHash ?? "") :
+          (step.provider !== "oracle7" && !(scoutbookKind && step.provider === "scoutbook")) ||
+          step.requestHash !== null)))) {
+    throw Error("Invalid composed order steps.");
+  }
+  const [first, second] = composedSteps ? [composedSteps[0].budget, composedSteps[1].budget] : args.subcontractBudgets ?? [null, null];
+  if ((composedSteps || args.subcontractBudgets) && (!first || !second || BigInt(first) <= 0n || BigInt(second) <= 0n ||
+      BigInt(first) + BigInt(second) !== BigInt(args.supplierBudget))) throw Error("Invalid subcontract budgets.");
   const db = await database();
   const id = randomUUID();
-  const [first, second] = args.subcontractBudgets ?? [null, null];
-  if (first && second && (BigInt(first) <= 0n || BigInt(second) <= 0n ||
-      BigInt(first) + BigInt(second) !== BigInt(args.supplierBudget))) throw Error("Invalid subcontract budgets.");
   const client = await db.connect();
   try {
     await client.query("BEGIN");
     // Use a separate lock from checkout reservation. Anonymous quotes never reserve funds.
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["taskroute-quote-issuance:" + args.payTo]);
+    if (await readIntakePaused(client, args.payTo)) throw new CheckoutPaused();
     const { rowCount } = await client.query(
       "SELECT 1 FROM taskroute_orders WHERE pay_to=$1 AND status='quoted' AND treasury_method IS NULL " +
       "AND payment_tx IS NULL AND expires_at>statement_timestamp() LIMIT 60", [args.payTo],
@@ -262,20 +455,29 @@ export async function issueQuote(args: {
     if (rowCount === 60) throw new QuoteCapacityReached("Unpaid quote capacity reached.");
     const result = await client.query<StoredOrder>(
       `WITH created AS (
-         INSERT INTO taskroute_orders (id,task,pair,amount,supplier_budget,pay_to,fee_payer,deadline_at,expires_at,supplier_provider,supplier_offer_atomic,market_plan,supplier_decision,supplier_request_hash,quoted_operating_cost,quoted_refund_loss,subcontract_kind)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14,$15,$16,
-           CASE WHEN $17::bigint IS NOT NULL THEN 'market_brief' WHEN $12::jsonb ? 'conditionalVerification' THEN 'conditional_market' END) RETURNING *
+         INSERT INTO taskroute_orders (id,task,pair,amount,supplier_budget,pay_to,fee_payer,deadline_at,expires_at,supplier_provider,supplier_offer_atomic,market_plan,supplier_decision,supplier_request_hash,quoted_operating_cost,quoted_refund_loss,subcontract_kind,mixed_lookups,composed_requires_rhizo)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::text,$11,$12::jsonb,$13::jsonb,$14,$15,$16,
+           CASE WHEN $21::text IS NOT NULL THEN $21::text
+             WHEN $20::jsonb IS NOT NULL THEN 'mixed_work'
+             WHEN $10::text='scoutbook' THEN 'scoutbook_feed' WHEN $19::jsonb IS NOT NULL THEN 'composed_work'
+             WHEN $17::bigint IS NOT NULL THEN 'market_brief'
+             WHEN $12::jsonb ? 'conditionalVerification' THEN 'conditional_market' END,$20::jsonb,$22::boolean) RETURNING *
        ), steps AS (
-         INSERT INTO taskroute_subcontracts (order_id,position,budget_tinybars)
-         SELECT created.id, budgets.position, budgets.amount FROM created
-         CROSS JOIN (VALUES (1,$17::bigint),(2,$18::bigint)) AS budgets(position,amount)
-         WHERE created.subcontract_kind='market_brief'
+         INSERT INTO taskroute_subcontracts (order_id,position,budget_tinybars,provider,input,request_hash,label,input_source)
+         SELECT created.id, budgets.position, budgets.amount, step.value->>'provider', step.value->>'input',
+           step.value->>'requestHash', step.value->>'label', step.value->>'inputSource'
+         FROM created CROSS JOIN (VALUES (1,$17::bigint),(2,$18::bigint)) AS budgets(position,amount)
+         LEFT JOIN LATERAL jsonb_array_elements($19::jsonb) WITH ORDINALITY AS step(value,position)
+           ON step.position=budgets.position
+         WHERE created.subcontract_kind IN ('market_brief','composed_work','composed_scoutbook','composed_independent_scoutbook')
        )
        SELECT * FROM created`,
       [id, args.task, args.pair, args.amount, args.supplierBudget, args.payTo, args.feePayer, args.deadlineAt, args.expiresAt,
         args.supplierProvider ?? 'oracle7', args.supplierOfferAtomic ?? null, args.marketPlan ? JSON.stringify(args.marketPlan) : null,
         args.supplierDecision ? JSON.stringify(args.supplierDecision) : null, args.supplierRequestHash ?? null,
-        args.operatingCost ?? null, args.refundLoss ?? null, first, second],
+        args.operatingCost ?? null, args.refundLoss ?? null, first, second, composedSteps ? JSON.stringify(composedSteps) : null,
+        mixedLookups ? JSON.stringify(mixedLookups) : null, scoutbookKind ?? null,
+        independentScoutbook ? composedSteps!.some(step => step.provider === "rhizo") : null],
     );
     await client.query("COMMIT");
     return result.rows[0];
@@ -338,10 +540,13 @@ async function treasuryObservationTime(db: Pool) {
 }
 
 export async function treasuryCanQuote(seller: string, price: string, supplierBudget: string,
-  operatingCost = sellerJobCost(), refundLoss = 0n) {
+  operatingCost = sellerJobCost(), refundLoss = 0n, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   const db = await database();
+  signal?.throwIfAborted();
   const observedSince = await treasuryObservationTime(db);
-  const balance = await readSellerBalance(seller);
+  const balance = await readSellerBalance(seller, signal);
+  signal?.throwIfAborted();
   const committed = await committedTreasury(db, seller, null, observedSince);
   return committed !== null && canAffordOrder(balance, committed.hbar, price, supplierBudget, operatingCost, refundLoss);
 }
@@ -367,6 +572,7 @@ export async function reserveCheckout(order: StoredOrder, method: "native" | "ev
     );
     if (lease) return true;
   }
+  if (await readIntakePaused(db, order.pay_to)) throw new CheckoutPaused();
   const observedSince = await treasuryObservationTime(db);
   const [balance, tokenBalance] = await Promise.all([
     readSellerBalance(order.pay_to),
@@ -385,6 +591,9 @@ export async function reserveCheckout(order: StoredOrder, method: "native" | "ev
         await client.query("COMMIT");
         return true;
       }
+    }
+    if (await readIntakePaused(client, order.pay_to)) throw new CheckoutPaused();
+    if (intent) {
       const { rows: [limits] } = await client.query<{ recent: number; buyer_recent: number; buyer_active: number }>(
         `SELECT COUNT(*) FILTER (WHERE evm_prepared_at>now()-interval '1 minute')::int AS recent,
                 COUNT(*) FILTER (WHERE evm_buyer=$2)::int AS buyer_recent,
@@ -476,14 +685,17 @@ export async function acknowledgeNativeSubmission(order: StoredOrder) {
 
 export async function rejectUnsubmittedNative(order: StoredOrder, reason: string) {
   const { rowCount } = await (await database()).query(
-    "UPDATE taskroute_orders SET status='needs_review',buyer_payment_resolution='failed',failure=$4,updated_at=now(), " +
-    "task=CASE WHEN supplier_provider='rhizo' THEN '' ELSE task END, " +
+    "WITH rejected AS (UPDATE taskroute_orders SET status='needs_review',buyer_payment_resolution='failed',failure=$4,updated_at=now(), " +
+    "task=CASE WHEN supplier_provider='rhizo' OR subcontract_kind IN ('composed_work','composed_scoutbook','composed_independent_scoutbook','mixed_work') THEN '' ELSE task END, " +
+    "mixed_lookups=CASE WHEN subcontract_kind='mixed_work' THEN NULL ELSE mixed_lookups END, " +
     "supplier_request_hash=CASE WHEN supplier_provider='rhizo' THEN NULL ELSE supplier_request_hash END " +
     "WHERE id=$1 AND NOT settlement_verified AND treasury_method IS DISTINCT FROM 'evm' AND evm_prepared_at IS NULL " +
     "AND ((status='quoted' AND payment_tx IS NULL) OR " +
     "(status IN ('settling','needs_review') AND buyer_payment_resolution IS DISTINCT FROM 'failed' " +
     "AND payment_tx=$2 AND payment_fingerprint=$3 AND native_payment_submissions=0 " +
-    "AND (native_payment_valid_until<=clock_timestamp() OR deadline_at<=clock_timestamp())))",
+    "AND (native_payment_valid_until<=clock_timestamp() OR deadline_at<=clock_timestamp()))) RETURNING id), " +
+    "erased AS (UPDATE taskroute_subcontracts s SET input=NULL,request_hash=NULL,label=NULL,input_source=NULL FROM rejected " +
+    "WHERE s.order_id=rejected.id AND s.provider IS NOT NULL) SELECT id FROM rejected",
     [order.id, order.payment_tx, order.payment_fingerprint, reason],
   );
   return rowCount === 1;
@@ -563,14 +775,18 @@ export async function claimBuyerReconciliation(seller: string) {
 
 export async function claimPaidOrder(seller: string, supportsRhizo = false) {
   const result = await (await database()).query<StoredOrder>(
-    `UPDATE taskroute_orders SET status='fulfilling',updated_at=now()
-     WHERE id=(SELECT id FROM taskroute_orders WHERE status='paid' AND settlement_verified AND pay_to=$1 AND ($2::boolean OR supplier_provider<>'rhizo')
-               ORDER BY updated_at FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *`, [seller, supportsRhizo],
+    `UPDATE taskroute_orders SET
+       status=CASE WHEN subcontract_kind='mixed_work' THEN 'subcontract_fulfilling' ELSE 'fulfilling' END,
+       subcontract_claim=CASE WHEN subcontract_kind='mixed_work' THEN $3::uuid END,updated_at=now()
+     WHERE id=(SELECT id FROM taskroute_orders WHERE
+       ((subcontract_kind IS NULL AND status='paid') OR (subcontract_kind IN ('mixed_work','scoutbook_feed') AND status='subcontract_paid'))
+       AND settlement_verified AND pay_to=$1 AND ($2::boolean OR supplier_provider<>'rhizo')
+       ORDER BY updated_at FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *`, [seller, supportsRhizo, randomUUID()],
   );
   const order = result.rows[0];
   if (!order) return null;
   if (order.deadline_at <= new Date()) {
-    await holdSupplierAttempt(order.id, "The delivery deadline expired before the supplier call.");
+    await holdSupplierAttempt(order.id, "The delivery deadline expired before the supplier call.", order.subcontract_claim ?? undefined);
     return null;
   }
   return claimedSupplierOrder(order);
@@ -579,7 +795,9 @@ export async function claimPaidOrder(seller: string, supportsRhizo = false) {
 export function claimedSupplierOrder(order: StoredOrder) {
   return { id: order.id, task: order.task, requestHash: order.supplier_request_hash, marketPlan: order.market_plan ?? null, supplierChoice: order.pair, supplierBudget: order.supplier_budget,
     supplierProvider: order.supplier_provider, supplierOfferAtomic: order.supplier_offer_atomic,
-    supplierTransaction: order.supplier_tx ?? undefined, deadlineAt: order.deadline_at };
+    supplierTransaction: order.supplier_tx ?? undefined, deadlineAt: order.deadline_at,
+    mixed: order.subcontract_kind === "mixed_work"
+      ? { lookups: order.mixed_lookups ?? [], claim: order.subcontract_claim ?? undefined } : undefined };
 }
 
 export async function claimConditionalOrder(seller: string) {
@@ -621,44 +839,68 @@ export async function failConditionalOrder(id: string, claim: string, message: s
     "AND supplier_tx IS NULL AND refund_tx IS NULL", [id, claim, message]);
 }
 
-export async function beginSupplierAttempt(id: string, txId: string, amount: string, atomic?: string, conditionalClaim?: string) {
+export async function beginSupplierAttempt(id: string, txId: string, amount: string, atomic?: string, claim?: string,
+  lookupResults?: MixedLookupResult[]) {
   const result = await (await database()).query(
     `WITH claimed AS (
        UPDATE taskroute_orders SET supplier_tx=$2,supplier_intent=$3,supplier_spend_atomic=$4,
-         status='fulfilling',subcontract_claim=NULL,updated_at=now()
+         status='fulfilling',subcontract_claim=NULL,mixed_lookup_results=$7::jsonb,updated_at=now()
        WHERE id=$1 AND supplier_tx IS NULL AND refund_tx IS NULL AND deadline_at>clock_timestamp()+$6::integer*interval '1 millisecond'
-         AND ((subcontract_kind IS NULL AND status='fulfilling' AND $5::uuid IS NULL)
+         AND (((subcontract_kind IS NULL OR (subcontract_kind='scoutbook_feed' AND supplier_provider='scoutbook' AND pair='SCOUTBOOK'))
+             AND status='fulfilling' AND $5::uuid IS NULL AND $7::jsonb IS NULL)
+           OR (subcontract_kind='mixed_work' AND status='subcontract_fulfilling' AND subcontract_claim=$5::uuid
+             AND CASE WHEN jsonb_typeof(mixed_lookups)='array' AND jsonb_typeof($7::jsonb)='array' THEN
+               jsonb_array_length(mixed_lookups) BETWEEN 1 AND 3
+               AND jsonb_array_length(mixed_lookups)=jsonb_array_length($7::jsonb)
+               AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(mixed_lookups) WITH ORDINALITY AS planned(step, position)
+                 WHERE (step->>'kind') IS DISTINCT FROM ($7::jsonb->(planned.position::integer-1)->>'kind')
+                   OR ('hedera:testnet') IS DISTINCT FROM ($7::jsonb->(planned.position::integer-1)->>'network')
+                   OR (step->>'query') IS DISTINCT FROM ($7::jsonb->(planned.position::integer-1)->>'query')
+                   OR (step->>'kind'='exchange-rate' AND COALESCE(
+                     ($7::jsonb->(planned.position::integer-1)->>'expiresAt')::timestamptz>clock_timestamp(),false)=false))
+               ELSE false END)
            OR (subcontract_kind='conditional_market' AND status='subcontract_fulfilling'
-             AND subcontract_claim=$5::uuid AND conditional_decision->>'branch'='purchase' AND supplier_provider='oracle7'
+             AND subcontract_claim=$5::uuid AND $7::jsonb IS NULL AND conditional_decision->>'branch'='purchase' AND supplier_provider='oracle7'
              AND (conditional_decision->'primary'->>'observedAt')::timestamptz >= clock_timestamp()-interval '120 seconds'))
          AND $3::bigint>0 AND $3::bigint<=supplier_budget
          AND settlement_verified
-         AND ((supplier_provider IN ('oracle7','rhizo') AND $4::bigint IS NULL)
+         AND ((supplier_provider IN ('oracle7','rhizo','scoutbook') AND $4::bigint IS NULL)
            OR (supplier_provider='vouch' AND $4::bigint>0 AND $4::bigint<=supplier_offer_atomic))
        RETURNING id,supplier_provider
      )
      INSERT INTO taskroute_supplier_attempts (transaction_id,order_id,provider,budgeted_tinybars,token_atomic,status)
      SELECT $2,id,supplier_provider,$3,$4,'pending' FROM claimed`,
-    [id, txId, amount, atomic ?? null, conditionalClaim ?? null, supplierPurchaseTimeoutMs],
+    [id, txId, amount, atomic ?? null, claim ?? null, supplierPurchaseTimeoutMs,
+      lookupResults ? JSON.stringify(lookupResults) : null],
   );
   return result.rowCount === 1;
 }
 
 export async function saveSupplierResult(id: string, transaction: string, result: Delivery) {
   await (await database()).query(
-    `UPDATE taskroute_supplier_attempts AS attempt SET validated_result=$3::jsonb,updated_at=now()
+    `UPDATE taskroute_supplier_attempts AS attempt SET
+       validated_result=CASE WHEN orders.subcontract_kind = 'mixed_work' THEN
+         ($3::jsonb-'lookupResults') || jsonb_build_object('lookupResults', orders.mixed_lookup_results)
+       ELSE $3::jsonb END,updated_at=now()
      FROM taskroute_orders AS orders
      WHERE attempt.order_id=$1 AND attempt.transaction_id=$2 AND attempt.status IN ('pending','operator_review')
        AND attempt.validated_result IS NULL AND orders.id=attempt.order_id AND orders.supplier_tx=attempt.transaction_id
-       AND orders.status IN ('fulfilling','needs_review') AND orders.settlement_verified AND orders.refund_tx IS NULL`,
+       AND orders.status IN ('fulfilling','needs_review') AND orders.settlement_verified AND orders.refund_tx IS NULL
+       AND (orders.subcontract_kind IS DISTINCT FROM 'mixed_work' OR
+         (orders.mixed_lookup_results IS NOT NULL AND $3::jsonb->>'kind'='text'
+           AND (orders.supplier_provider<>'scoutbook' OR (orders.pair='SCOUTBOOK'
+             AND jsonb_typeof($3::jsonb->'content')='string' AND btrim($3::jsonb->>'content')<>''
+             AND $3::jsonb->'content'=$3::jsonb->'scoutbookSourceText'))))`,
     [id, transaction, JSON.stringify(result)],
   );
 }
 
-export async function holdSupplierAttempt(id: string, reason: string) {
+export async function holdSupplierAttempt(id: string, reason: string, mixedClaim?: string) {
   await (await database()).query(
-    "UPDATE taskroute_orders SET status='needs_review',failure=$2,updated_at=now() WHERE id=$1 AND status='fulfilling'",
-    [id, reason],
+    `UPDATE taskroute_orders SET status='needs_review',failure=$2,subcontract_claim=NULL,updated_at=now()
+     WHERE id=$1 AND (status='fulfilling' OR (status='subcontract_fulfilling' AND subcontract_kind='mixed_work'
+       AND subcontract_claim=$3::uuid))`,
+    [id, reason, mixedClaim ?? null],
   );
 }
 
@@ -690,20 +932,48 @@ function conditionalOrderReceipt(order: StoredOrder): ConditionalReceipt | undef
 }
 
 export function buyerOrderView(order: StoredOrder) {
-  const result = order.settlement_verified && order.status === "delivered" ? order.result ?? undefined : undefined;
-  const snapshot = result?.kind === "text" && order.supplier_provider !== "rhizo"
+  const delivery = order.settlement_verified && order.status === "delivered" ? order.result ?? undefined : undefined;
+  const invalidMixedDelivery = order.subcontract_kind === "mixed_work" && order.status === "delivered" &&
+    (delivery?.kind !== "text" || !delivery.content.trim() || !order.supplier_tx || BigInt(order.supplier_cost) <= 0n ||
+      !mixedLookupsMatch(order.mixed_lookups, delivery.lookupResults) ||
+      !isDeepStrictEqual(delivery.lookupResults, order.mixed_lookup_results));
+  const mixedScoutbook = order.subcontract_kind === "mixed_work" &&
+    (order.supplier_provider === "scoutbook" || order.pair === "SCOUTBOOK");
+  const invalidScoutbookDelivery = (order.subcontract_kind === "scoutbook_feed" || mixedScoutbook) &&
+    order.status === "delivered" &&
+    (order.pair !== "SCOUTBOOK" || order.supplier_provider !== "scoutbook" || delivery?.kind !== "text" ||
+      !delivery.content.trim() || !order.supplier_tx || BigInt(order.supplier_cost) <= 0n ||
+      (mixedScoutbook && delivery.scoutbookSourceText !== delivery.content) ||
+      BigInt(order.supplier_cost) !== BigInt(order.supplier_intent) || BigInt(order.supplier_cost) > BigInt(order.supplier_budget));
+  const independentScoutbook = order.subcontract_kind === "composed_independent_scoutbook";
+  const scoutbookComposition = independentScoutbook || order.subcontract_kind === "composed_scoutbook";
+  const invalidScoutbookComposition = scoutbookComposition && order.status === "delivered" &&
+    (order.pair !== "COMPOSED" || (independentScoutbook ? order.supplier_provider === "vouch" : order.supplier_provider !== "scoutbook") ||
+      delivery?.kind !== "text" || typeof delivery.content !== "string" || typeof delivery.scoutbookSourceText !== "string" ||
+      !delivery.scoutbookSourceText.trim() || !(delivery.content.includes("\n" + delivery.scoutbookSourceText + "\n\n") ||
+        (independentScoutbook && delivery.content.endsWith("\n" + delivery.scoutbookSourceText))) ||
+      BigInt(order.supplier_cost) <= 0n || BigInt(order.supplier_cost) > BigInt(order.supplier_budget));
+  const invalidDelivery = invalidMixedDelivery || invalidScoutbookDelivery || invalidScoutbookComposition;
+  const result = invalidDelivery ? undefined : delivery;
+  const snapshot = result?.kind === "text" && (order.supplier_provider === "oracle7" || order.supplier_provider === "vouch") &&
+    order.subcontract_kind !== "composed_work" && !scoutbookComposition
     ? marketSnapshotData(result.content) : undefined;
   return {
     id: order.id,
-    status: publicOrderStatus(order.status),
+    status: publicOrderStatus(invalidDelivery ? "needs_review" : order.status),
     capabilityId: order.subcontract_kind === "conditional_market" ? conditionalMarketId
       : order.subcontract_kind === "market_brief" ? "market-brief"
+      : (order.subcontract_kind === "composed_work" || scoutbookComposition) ? composedWorkId
+      : order.subcontract_kind === "mixed_work" ? mixedWorkId
+      : order.subcontract_kind === "scoutbook_feed" ? scoutbookFeed.id
       : order.supplier_provider === "rhizo" ? "rhizo-chat" : "market-snapshot",
     ...buyerReceiptDetails(order),
     result,
     marketSnapshot: order.subcontract_kind === "conditional_market" ? undefined : snapshot,
+    conditionalPolicy: order.subcontract_kind === "conditional_market" ? order.market_plan?.conditionalVerification : undefined,
     conditionalReceipt: conditionalOrderReceipt(order),
-    failure: order.failure ?? undefined,
+    failure: invalidMixedDelivery ? "The saved mixed-order delivery could not be verified."
+      : (invalidScoutbookDelivery || invalidScoutbookComposition) ? "The saved opportunities shortlist could not be verified." : order.failure ?? undefined,
     buyerPaymentResolution: order.buyer_payment_resolution ?? undefined,
     transaction: order.settlement_verified ? order.payment_tx : undefined,
     supplierTransaction: BigInt(order.supplier_cost) > 0n ? order.supplier_tx : undefined,
@@ -714,16 +984,17 @@ export function buyerOrderView(order: StoredOrder) {
 }
 
 export function orderView(order: StoredOrder) {
-  const income = order.settlement_verified && order.status === "delivered" ? BigInt(order.amount) : 0n;
+  const buyerView = buyerOrderView(order);
+  const income = order.settlement_verified && buyerView.status === "delivered" ? BigInt(order.amount) : 0n;
   const cost = BigInt(order.supplier_cost) + BigInt(order.refund_fee) + BigInt(order.refund_failure_fees ?? "0");
   return {
-    ...buyerOrderView(order),
+    ...buyerView,
     ledger: {
       unit: "tinybars",
       income: income.toString(),
       cost: cost.toString(),
       contribution: (income - cost).toString(),
-      pendingBuyerPayment: order.settlement_verified && order.status !== "delivered" && order.status !== "refunded" ? order.amount : "0",
+      pendingBuyerPayment: order.settlement_verified && buyerView.status !== "delivered" && buyerView.status !== "refunded" ? order.amount : "0",
       refunded: order.refund_amount,
       refundFee: (BigInt(order.refund_fee) + BigInt(order.refund_failure_fees ?? "0")).toString(),
     },
@@ -734,12 +1005,18 @@ export function orderView(order: StoredOrder) {
 export async function redactExpiredChatQuotes(seller: string) {
   const { rowCount } = await (await database()).query(
     `WITH unused AS (
-       SELECT id FROM taskroute_orders WHERE pay_to=$1 AND supplier_provider='rhizo'
+       SELECT id FROM taskroute_orders WHERE pay_to=$1 AND (supplier_provider='rhizo' OR subcontract_kind IN ('composed_work','composed_scoutbook','composed_independent_scoutbook','mixed_work'))
          AND status='quoted' AND payment_tx IS NULL AND task<>''
          AND expires_at<=statement_timestamp() AND (treasury_method IS DISTINCT FROM 'evm' OR deadline_at<=statement_timestamp())
        ORDER BY expires_at,id LIMIT 200 FOR UPDATE SKIP LOCKED
+     ), redacted AS (
+       UPDATE taskroute_orders o SET task='',supplier_request_hash=NULL,mixed_lookups=NULL
+       FROM unused WHERE o.id=unused.id RETURNING o.id
+     ), erased AS (
+       UPDATE taskroute_subcontracts s SET input=NULL, request_hash=NULL,label=NULL,input_source=NULL
+       FROM redacted WHERE s.order_id=redacted.id AND s.provider IS NOT NULL
      )
-     UPDATE taskroute_orders o SET task='',supplier_request_hash=NULL FROM unused WHERE o.id=unused.id`,
+     SELECT id FROM redacted`,
     [seller],
   );
   return rowCount ?? 0;
@@ -765,11 +1042,14 @@ export async function pruneUnusedQuotes(seller: string) {
 
 export async function recoverStaleFulfillment(seller: string) {
   await (await database()).query(
-    `UPDATE taskroute_orders SET status='needs_review',failure=
-       'Fulfillment stopped before delivery. Recorded supplier payments require reconciliation.',
-       updated_at=now()
-     WHERE pay_to=$1 AND status='fulfilling' AND settlement_verified
-       AND updated_at<now()-interval '2 minutes'`, [seller],
+    `UPDATE taskroute_orders SET status='needs_review',failure=CASE WHEN status='subcontract_paid' THEN
+         'The mixed order expired before fulfillment could start. The order will be reviewed for a refund.'
+       ELSE 'Fulfillment stopped before delivery. Recorded supplier payments require reconciliation.' END,
+       updated_at=now(),subcontract_claim=NULL
+     WHERE pay_to=$1 AND settlement_verified
+       AND (((status='fulfilling' OR (status='subcontract_fulfilling' AND subcontract_kind='mixed_work'))
+         AND updated_at<now()-interval '2 minutes')
+        OR (status='subcontract_paid' AND subcontract_kind IN ('mixed_work','scoutbook_feed') AND deadline_at<=now()))`, [seller],
   );
 }
 
@@ -788,6 +1068,8 @@ export async function claimRefundOrder(seller: string) {
          AND buyer_account ~ '^0[.]0[.][1-9][0-9]*$' AND buyer_account<>pay_to
          AND buyer_account<>fee_payer AND refund_tx IS NULL AND refund_amount=0
          AND (supplier_tx IS NULL OR supplier_failed OR (supplier_intent>0 AND supplier_cost=supplier_intent))
+         AND NOT EXISTS (SELECT 1 FROM taskroute_supplier_attempts a WHERE a.order_id=taskroute_orders.id
+           AND a.subcontract_position IS NOT NULL AND a.status IN ('pending','operator_review'))
          AND ((status='needs_review' AND updated_at<now()-interval '3 seconds')
               OR (status='refund_pending' AND updated_at<now()-interval '2 minutes'))
        ORDER BY updated_at FOR UPDATE SKIP LOCKED LIMIT 1)
@@ -802,7 +1084,9 @@ export async function beginRefundAttempt(id: string, seller: string, buyer: stri
     `UPDATE taskroute_orders SET refund_tx=$5,updated_at=now()
      WHERE id=$1 AND pay_to=$2 AND buyer_account=$3 AND amount=$4::bigint
        AND status='refund_pending' AND settlement_verified AND refund_tx IS NULL
-       AND (supplier_tx IS NULL OR supplier_failed OR (supplier_intent>0 AND supplier_cost=supplier_intent))`,
+       AND (supplier_tx IS NULL OR supplier_failed OR (supplier_intent>0 AND supplier_cost=supplier_intent))
+       AND NOT EXISTS (SELECT 1 FROM taskroute_supplier_attempts a WHERE a.order_id=taskroute_orders.id
+         AND a.subcontract_position IS NOT NULL AND a.status IN ('pending','operator_review'))`,
     [id, seller, buyer, amount, transaction],
   );
   return result.rowCount === 1;
@@ -897,7 +1181,14 @@ async function reconcileSupplierAttempt(id: string, seller: string, transaction:
   await (await database()).query(
     `WITH saved AS (
        SELECT (
-         SELECT validated_result FROM taskroute_supplier_attempts WHERE order_id=$1 AND transaction_id=$3
+         SELECT a.validated_result FROM taskroute_supplier_attempts a
+         JOIN taskroute_orders o ON o.id=a.order_id
+         WHERE a.order_id=$1 AND a.transaction_id=$3 AND (o.subcontract_kind IS DISTINCT FROM 'mixed_work'
+           OR (o.mixed_lookup_results IS NOT NULL AND a.validated_result->'lookupResults'=o.mixed_lookup_results
+             AND (o.supplier_provider<>'scoutbook' OR (a.provider='scoutbook' AND o.pair='SCOUTBOOK'
+               AND a.validated_result->>'kind'='text'
+               AND jsonb_typeof(a.validated_result->'content')='string' AND btrim(a.validated_result->>'content')<>''
+               AND a.validated_result->'content'=a.validated_result->'scoutbookSourceText'))))
        ) AS result
      ), reconciled AS (
        UPDATE taskroute_orders

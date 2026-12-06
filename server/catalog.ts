@@ -1,5 +1,7 @@
+import { scoutbookFeed } from "../lib/scoutbook-task";
+import { scoutbookEndpoint, scoutbookPayTo, scoutbookSpendCap } from "./scoutbook";
 import { isIP } from "node:net";
-import { marketPairs, paymentNetwork, type CapabilityNetwork } from "../lib/capabilities";
+import { marketPairs, paymentNetwork, scoutbookCheckoutEnabled, type CapabilityNetwork } from "../lib/capabilities";
 import { catalogSources, type SourceOffer } from "./catalog-sources";
 import type { CatalogListing, CatalogOrder, SourceReference } from "../lib/catalog-listing";
 import { database } from "./orders";
@@ -99,8 +101,9 @@ function matches(listing: CatalogListing, query: string) {
 
 const evidenceRank = { directory: 0, "operator-manifest": 1, "live-challenge": 2 } as const;
 
-async function collectCatalog(network: CapabilityNetwork) {
-  const sourceData = await Promise.all(catalogSources(network).map(async ({ read, ...source }) => {
+async function collectCatalog(network: CapabilityNetwork, includeLiveChecks = true) {
+  const sourcesToRead = catalogSources(network).filter(source => includeLiveChecks || source.evidence !== "live-challenge");
+  const sourceData = await Promise.all(sourcesToRead.map(async ({ read, ...source }) => {
     try {
       const { offers, complete } = await read();
       const listings = offers.map(offer => listingFor(offer, network, source)).filter(row => row !== null);
@@ -136,6 +139,7 @@ async function collectCatalog(network: CapabilityNetwork) {
 
 type Snapshot = Awaited<ReturnType<typeof collectCatalog>>;
 const inFlightRefreshes = new Map<CapabilityNetwork, Promise<Snapshot>>();
+const inFlightIndexRefreshes = new Map<CapabilityNetwork, Promise<Snapshot>>();
 const hostedSnapshots = new Map<CapabilityNetwork, Snapshot>();
 const lastAvailable = new Map<CapabilityNetwork, { observedAt: string; partial: boolean }>();
 
@@ -197,6 +201,10 @@ export function catalogOrder(listing: CatalogListing): CatalogOrder | undefined 
       listing.endpoint === "https://api.rhizo.reza.dev/v1/chat/completions" &&
       listing.payTo === rhizoPayTo && listing.maxTimeoutSeconds === 300 && listing.asset === supplierAsset && amount <= rhizoSpendCap) return { capability: "rhizo-chat" };
   if (listing.method !== "GET") return;
+  if (scoutbookCheckoutEnabled() && listing.endpoint === scoutbookEndpoint && listing.payTo === scoutbookPayTo &&
+      listing.asset === supplierAsset && listing.maxTimeoutSeconds === 300 && amount <= scoutbookSpendCap) {
+    return { capability: scoutbookFeed.id };
+  }
   if (listing.payTo === supplierPayTo && listing.maxTimeoutSeconds <= 120 && listing.asset === supplierAsset && amount <= BigInt(supplierPriceCap)) {
     const pair = marketPairs.find(pair => listing.endpoint === "https://oracle7-production.up.railway.app/quote/" + pair);
     if (pair) return { capability: "market-snapshot", pair };
@@ -205,8 +213,17 @@ export function catalogOrder(listing: CatalogListing): CatalogOrder | undefined 
       listing.payTo === vouchRecipient && listing.asset === vouchAsset && amount <= 4_000n) return { capability: "market-snapshot", pair: "BTC-USD" };
 }
 
-export async function searchCatalog(network: CapabilityNetwork, query: string | readonly string[] = "") {
-  const result = await recentCatalog(network) ?? await refreshCatalog(network);
+function refreshCatalogIndex(network: CapabilityNetwork) {
+  const pending = inFlightRefreshes.get(network) ?? inFlightIndexRefreshes.get(network);
+  if (pending) return pending;
+  const refresh = collectCatalog(network, false).finally(() => inFlightIndexRefreshes.delete(network));
+  inFlightIndexRefreshes.set(network, refresh);
+  return refresh;
+}
+
+export async function searchCatalog(network: CapabilityNetwork, query: string | readonly string[] = "",
+  sources: "all" | "index" = "all") {
+  const result = await recentCatalog(network) ?? await (sources === "index" ? refreshCatalogIndex(network) : refreshCatalog(network));
   const queries = typeof query === "string" ? [query] : query;
   const ranked = result.listings.flatMap(listing => {
     const rank = queries.findIndex(term => matches(listing, term));

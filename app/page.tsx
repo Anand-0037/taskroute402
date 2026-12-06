@@ -1,9 +1,11 @@
 import Image from "next/image";
 import Link from "next/link";
+import { ConditionalExample } from "./components/conditional-example";
 import { conditionalMarketId } from "@/lib/conditional-market";
 import { HomeCheckout, HomeRequest, HomeWallet, PaidAvailability } from "./components/home-checkout";
-import { capabilities, isCapabilityNetwork, marketPairs, marketSnapshot, needsRhizoWorker, paymentNetwork } from "@/lib/capabilities";
+import { capabilities, conditionalMarket, isCapabilityNetwork, marketPairs, marketSnapshot, needsRhizoWorker, paymentNetwork } from "@/lib/capabilities";
 
+import { scoutbookFeed } from "@/lib/scoutbook-task";
 import { homeDescription, pageMetadata, publicOrigin, siteName } from "@/lib/site";
 
 export const dynamic = "force-dynamic";
@@ -49,7 +51,10 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ c
           <div className="hero-copy">
             <h1 id="headline">{selected?.label ?? "Hire an agent to get work done."}</h1>
             <p>{selected?.description ?? "Describe the result you need. TaskRoute checks which jobs it can fulfill, quotes a fixed price, and pays the suppliers needed to deliver it."}</p>
-            <Link className="workspace-link" href="/capabilities">Browse capabilities <span aria-hidden="true">↗</span></Link>
+            {selected?.id === conditionalMarketId ? <ConditionalExample /> : <>
+              <Link className="workspace-link" href="/capabilities">Browse capabilities</Link>
+              <Link className="workspace-link workspace-example-link" href={conditionalMarket.page}>See a sample purchase decision</Link>
+            </>}
           </div>
         } />
         <section id="capabilities" className="section shell" aria-labelledby="capabilities-title">
@@ -64,7 +69,8 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ c
             {featuredCapabilities.map((service) => {
               return (
                 <article className="capability" key={service.id}>
-                  {service.requiresPayment ? <PaidAvailability requiresRhizo={needsRhizoWorker(service.id)} conditional={service.id === conditionalMarketId} />
+                  {service.requiresPayment ? <PaidAvailability requiresRhizo={needsRhizoWorker(service.id)} conditional={service.id === conditionalMarketId}
+                    scoutbook={service.id === scoutbookFeed.id} />
                     : <span className="format" data-free>Free · {service.format}</span>}
                   <h3><Link className="text-link" href={service.page}>{service.label} <span aria-hidden="true">↗</span></Link></h3>
                   <p>{service.description}</p>

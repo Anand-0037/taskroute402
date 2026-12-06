@@ -11,7 +11,8 @@ test("imports legacy receipts and CLI receipts issued for this origin only", () 
   assert.deepEqual(parseOrderReceipt(JSON.stringify(legacy), origin), access);
   assert.deepEqual(parseOrderReceipt(JSON.stringify({ ...legacy, origin }), origin), access);
   assert.deepEqual(parseOrderReceipt(JSON.stringify({ ...legacy, origin,
-    conditionalPolicy: { direction: "below", thresholdUsd: "45000" } }), origin), access);
+    conditionalPolicy: { direction: "below", thresholdUsd: "45000" } }), origin),
+  { ...access, conditionalPolicy: { direction: "below", thresholdUsd: "45000" } });
   assert.equal(parseOrderReceipt(JSON.stringify({ ...legacy, origin,
     conditionalPolicy: { direction: "below", thresholdUsd: "0" } }), origin), null);
   assert.equal(parseOrderReceipt(JSON.stringify({ ...legacy, origin }), "https://other.example"), null);
@@ -19,8 +20,8 @@ test("imports legacy receipts and CLI receipts issued for this origin only", () 
 });
 
 test("a corrupted receipt or native attempt does not hide an interrupted MetaMask payment", () => {
-  const evm = { path: "/api/checkout/" + orderId + "/evm", body: "{}", header: "" };
-  const native = { path: "/api/checkout/" + orderId, body: "{}", header: "signed" };
+  const evm = { path: "/api/checkout/" + orderId + "/evm", body: JSON.stringify({ secret: "a".repeat(64) }), header: "" };
+  const native = { path: "/api/checkout/" + orderId, body: JSON.stringify({ accountId: "0.0.1234" }), header: "signed" };
   const data = new Map([[orderAccessKey, "{"], [pendingNativeKey, "{"], [evmAttemptKey, JSON.stringify(evm)]]);
   const storage = { getItem: (key: string) => data.get(key) ?? null };
 
@@ -31,6 +32,24 @@ test("a corrupted receipt or native attempt does not hide an interrupted MetaMas
   assert.deepEqual(restoreCheckout(storage), { access, attempt: native });
   data.set(pendingNativeKey, JSON.stringify({ ...native, path: "//example.com/api/checkout/" + orderId }));
   assert.deepEqual(restoreCheckout(storage), { access, attempt: evm });
+});
+
+
+test("invalid saved payment bodies cannot lock checkout recovery", () => {
+  const path = "/api/checkout/" + orderId;
+  const evm = { path: path + "/evm", body: JSON.stringify({ secret: "a".repeat(64) }), header: "" };
+  const native = { path, body: JSON.stringify({ accountId: "0.0.1234" }), header: "signed" };
+  const tab = storageForTabs();
+  for (const body of ["[]", "{}", '{"secret":"too-short"}', JSON.stringify({ secret: "a".repeat(64), hash: 5 })]) {
+    tab.setItem(evmAttemptKey, JSON.stringify({ ...evm, body }));
+    assert.equal(restoreCheckout(tab).attempt, null);
+  }
+  tab.setItem(pendingNativeKey, JSON.stringify({ ...native, body: '{"accountId":"0.0.0"}' }));
+  tab.setItem(evmAttemptKey, JSON.stringify(evm));
+  assert.deepEqual(restoreCheckout(tab).attempt, evm);
+  const device = storageForTabs();
+  backupCheckout(device, orderId, { access: null, attempt: { ...evm, body: "{}" } }, 10);
+  assert.equal(restoreBackup(device, 11), null);
 });
 
 function storageForTabs(): Storage {
@@ -79,4 +98,15 @@ test("timers decline an expired quote and back off when the receipt is unreachab
   assert.ok(receiptPollDelay(2, false) > receiptPollDelay(1, false));
   assert.equal(receiptPollDelay(0, true), 30_000);
   assert.equal(receiptPollDelay(20, true), 60_000);
+});
+
+test("a conditional policy survives tab and device payment recovery", () => {
+  const device = storageForTabs();
+  const tab = storageForTabs();
+  const attempt = { path: "/api/checkout/" + orderId, body: '{"accountId":"0.0.1234"}', header: "fixture",
+    conditionalPolicy: { direction: "below" as const, thresholdUsd: "50000" } };
+  tab.setItem(pendingNativeKey, JSON.stringify(attempt));
+  assert.deepEqual(restoreCheckout(tab).attempt, attempt);
+  backupCheckout(device, orderId, { access: null, attempt }, 10);
+  assert.deepEqual(restoreBackup(device, 11)?.attempt, attempt);
 });

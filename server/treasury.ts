@@ -25,10 +25,12 @@ export function canAffordOrder(balance: bigint, committed: bigint, price: string
     balance >= committed + orderReserve(price, supplierBudget, operatingCost);
 }
 
-export async function readSellerBalance(seller: string) {
+export async function readSellerBalance(seller: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   if (!/^0\.0\.[1-9]\d*$/.test(seller)) throw Error("Invalid testnet seller account");
+  const timeout = AbortSignal.timeout(3500);
   const response = await fetch("https://testnet.mirrornode.hedera.com/api/v1/accounts/" + seller, {
-    cache: "no-store", redirect: "error", signal: AbortSignal.timeout(3500),
+    cache: "no-store", redirect: "error", signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   if (!response.ok) throw Error("Cannot verify the testnet treasury balance");
   const account = await response.json();

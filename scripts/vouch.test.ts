@@ -63,7 +63,7 @@ test("separates proven token spend from HBAR and rejects wrong, absent, or ambig
   const from = new Date(1796450000_000);
   const to = new Date(1796450010_000);
   const order: LedgerOrder = {
-    id: "vouch-order", pair: "BTC-USD", status: "needs_review", amount: "14000000",
+    id: "vouch-order", pair: "BTC-USD", status: "needs_review", amount: "14000000", has_delivery_result: false,
     pay_to: seller, buyer_account: "0.0.4321", payment_tx: null, settlement_verified: true,
     supplier_tx: tx, supplier_intent: "9857735", supplier_cost: "9857735", supplier_provider: "vouch",
     supplier_spend_atomic: "4000", refund_tx: null, refund_amount: "0", refund_fee: "0", updated_at: from,

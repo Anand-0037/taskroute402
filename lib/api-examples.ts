@@ -45,6 +45,20 @@ export const exampleDeliveredOrder = {
   transaction: buyerTransaction, supplierTransaction, amountPaid: "2000000",
 };
 
+export const publicTaskRouteUrl = "https://taskroute402.0xpay.fun";
+export const previewInput = { task: "Get a current BTC/USD market snapshot", network: paymentNetwork };
+export const previewCommand = `curl -sS --json '${JSON.stringify(previewInput)}' ${publicTaskRouteUrl}/api/quote`;
+export const examplePreview = {
+  kind: "matched", capabilityId: marketSnapshot.id, network: paymentNetwork,
+  estimatedTotal: "0.015", message: "Price estimate only. Testnet checkout is unavailable here.",
+};
+export const exampleCapabilities = {
+  ...capabilityResponse,
+  capabilities: capabilityResponse.capabilities.map(entry => ({
+    ...entry, availability: entry.requiresPayment ? "preview_only" : "free_lookup",
+  })),
+};
+
 const post = (path: string, payload: object) =>
   `curl -si --json '${JSON.stringify(payload)}' "$TASKROUTE_URL${path}"`;
 const sample = (status: string, value: object) => status + "\n" + JSON.stringify(value, null, 2);
@@ -52,7 +66,7 @@ const sample = (status: string, value: object) => status + "\n" + JSON.stringify
 export const apiExamples = {
   capabilities: {
     request: 'curl -si "$TASKROUTE_URL/api/capabilities"',
-    response: sample("200 OK", capabilityResponse),
+    response: sample("200 OK", exampleCapabilities),
     error: "If the site cannot be reached, check your TASKROUTE_URL before requesting a quote.",
   },
   quote: {

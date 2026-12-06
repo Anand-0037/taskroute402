@@ -1,5 +1,8 @@
+import { isScoutbookTask } from "./scoutbook-task";
 import { marketAssets, type CapabilityNetwork } from "./capabilities";
 import { isTextDraft, passageTask } from "./text-task";
+
+export const excludesPaidWork = /\b(?:free only|for free|free of charge|(?:no|without) (?:any )?(?:fees?|charges?|payment|paid (?:steps?|sources?|services?|inputs?))|(?:do not|don['’]t|never) (?:pay|charge|spend|buy|purchase))\b/i;
 
 export type RequestKind = "catalog" | "exchange-rate" | "web-search" | "order";
 
@@ -36,12 +39,41 @@ export function domainLookupClarification(task: string) {
 const exchangeRate = /\b(?:hedera|hbar)\b/i;
 const feeQuery = /\b(?:network (?:exchange|conversion) rate|fee (?:conversion|exchange) rate|fee conversion)\b/i;
 
+const networkPrefix = /^(?:on|using|for) (?:hedera )?(mainnet|testnet),\s*/i;
+const networkSuffix = /\s+(?:on|using|for) (?:hedera )?(mainnet|testnet)(?=[.!?]?$)/i;
+
 export function requestNetworkHint(task: string): CapabilityNetwork | "both" | undefined {
+  const lookups = splitTaskCommands(task);
+  if (lookups) {
+    const named = new Set(lookups.map(step => requestNetworkHint(step.command)).filter(Boolean));
+    return named.has("both") || named.size > 1 ? "both"
+      : named.has("hedera:mainnet") ? "hedera:mainnet" : named.has("hedera:testnet") ? "hedera:testnet" : undefined;
+  }
   if (isRhizoRequest(task) || isTextDraft(task) || !!passageTask(task)) return;
-  const words = task.replace(/(?:https?:\/\/|site:)?\b(?:[\w-]+\.)+[a-z]{2,}(?:\/\S*)?/gi, " ");
+  const explanation = explanationPrompt(task);
+  // A network can be the subject of an explanation. Only a separate network qualifier selects the payment network.
+  const trimmed = task.trim();
+  const subject = explanation ? [networkPrefix.exec(trimmed)?.[1], networkSuffix.exec(trimmed)?.[1]].join(" ") : task;
+  const words = subject.replace(/(?:https?:\/\/|site:)?\b(?:[\w-]+\.)+[a-z]{2,}(?:\/\S*)?/gi, " ");
   const testnet = /\btestnet\b/i.test(words);
   const mainnet = /\bmainnet\b/i.test(words);
   return testnet && mainnet ? "both" : testnet ? "hedera:testnet" : mainnet ? "hedera:mainnet" : undefined;
+}
+
+export function withoutRequestNetwork(task: string) {
+  return task.trim().replace(networkPrefix, "").replace(networkSuffix, "");
+}
+
+export function explanationPrompt(task: string) {
+  const question = withoutRequestNetwork(task);
+  if (question.length > 1000 || !/^(?:(?:please|can you|could you)\s+)?(?:explain|describe|define|how (?:do|does)|why (?:do|does)|what(?:'s| is| are))\s+[\p{L}\p{N}]/iu.test(question)) return null;
+  if (/[/@:;]|\b(?:today|current|now|live|latest|news|price|worth|availability|available|indexed|listed|fee conversion|(?:exchange|conversion) rate|search|research|sources?|citations?|website|account|wallet balance|my |then|send|pay|trade|buy|sell|forecast|alert|notify|deploy|build|attach(?:ed|ment)?)\b/i.test(question) ||
+      /\b[\w-]+\.[a-z]{2,}\b|\b(?:and|also)\s+(?:compare|create|generate|write|find|look up|check|list|translate|show)\b/i.test(question)) return null;
+  return question;
+}
+
+export function usesTextSupplier(task: string) {
+  return isRhizoRequest(task) || isTextDraft(task) || Boolean(passageTask(task) || explanationPrompt(task));
 }
 
 export function isRhizoRequest(task: string) {
@@ -49,7 +81,7 @@ export function isRhizoRequest(task: string) {
 }
 
 export function requestKind(task: string): RequestKind {
-  if (isRhizoRequest(task) || isTextDraft(task) || !!passageTask(task)) return "order";
+  if (isRhizoRequest(task) || isTextDraft(task) || passageTask(task)) return "order";
   const domain = catalogDomain(task);
   const words = domain ? task.replace(domain[0], " ") : task;
   const asking = discoveryQuestion.test(words.trim());
@@ -67,21 +99,35 @@ export function requestKind(task: string): RequestKind {
 }
 
 export function mayNeedOrderBudget(task: string) {
-  return requestKind(task) === "order" && (isRhizoRequest(task) || isTextDraft(task) || passageTask(task)?.hasSource === true ||
+  return requestKind(task) === "order" && (isScoutbookTask(task) || isRhizoRequest(task) || isTextDraft(task) || passageTask(task)?.hasSource === true || explanationPrompt(task) !== null ||
     marketAssets.some(({ matches }) => matches.test(task)) &&
     (/(?:\/|-)\s*usd\b/i.test(task) || /\b(?:prices?|pricing|quote|market|snapshot|volatility|cost|worth|trading at|how much|above|below|over|under|higher than|lower than)\b/i.test(task)));
 }
 
-export function hasCombinedLookup(task: string) {
-  if (isRhizoRequest(task) || isTextDraft(task) || !!passageTask(task)) return false;
-  const parts = task.split(/\s+(?:and(?: then)?|then|also|plus)\s+|;\s*/i);
-  const lookupKinds = parts.map(requestKind).filter((kind) => kind === "catalog" || kind === "exchange-rate");
-  return new Set(lookupKinds).size > 1 || parts.length > 1 && parts.some((part) => {
-    const kind = requestKind(part);
-    return kind === "catalog" || kind === "exchange-rate";
-  }) && parts.some((part) => {
-    const kind = requestKind(part);
-    return kind === "web-search" ||
-      (kind === "order" && /^(?:please\s+)?(?:ask|buy|compare|create|export|find|get|look|order|search|show|summari[sz]e|write)\b/i.test(part.trim()));
+export function isFreeLookup(kind: RequestKind) {
+  return kind === "catalog" || kind === "exchange-rate";
+}
+
+// Coordinate complete requests or known free deliverables. Keep supplier prompts and source passages intact.
+const omittedLookup = /^(?:the\s+)?(?:hedera\s+)?(?:x\s*(?:402|four\s*zero\s*two)\s+(?:catalog|directory|listings?|(?:supplier|provider)\s+(?:catalog|directory))|(?:network\s+)?fee\s+(?:conversion|exchange)\s+rate)\b/i;
+const lookupSeparator = /,?\s+(?:and(?:\s+(?:then|also))?|then|also|plus)\s+(?=(?:(?:please\s+)?(?:ask|browse|buy|check|compare|compress|condense|convert|create|define|deploy|describe|discover|explain|export|extract|fetch|filter|find|format|generate|get|give|list|look|make|merge|normalize|optimize|order|parse|produce|publish|remove|render|resize|review|rewrite|search|send|show|split|summari[sz]e|tell|transform|translate|upload|validate|write)\b|(?:the\s+)?(?:hedera\s+)?x\s*(?:402|four\s*zero\s*two)\s+(?:catalog|directory|listings?|(?:supplier|provider)\s+(?:catalog|directory))\b))|;\s*/i;
+
+export function splitTaskCommands(task: string) {
+  if (isRhizoRequest(task) || passageTask(task)) return null;
+  const parts = task.trim().split(lookupSeparator).map(part => part.trim());
+  if (parts.length < 2 || !parts.every(part => part.length >= 2)) return null;
+  const steps = parts.map((text, index) => {
+    const command = index > 0 && omittedLookup.test(text) ? "Show " + text : text;
+    return {
+      task: text, command, kind: requestKind(command),
+      dependent: /^(?:if|when|once|unless|after|before|depending)\b/i.test(text) || index > 0 &&
+        /\b(?:(?:this|these|that|those|previous|first|prior|earlier|above)\s+(?:sources?|results?|data|rates?|outputs?|readings?)|(?:based on|using|with|from|explain|summari[sz]e|read)\s+(?:it|them|the (?:result|output|reading)|what you found))\b/i.test(text),
+    };
   });
+  return steps;
+}
+
+export function splitLookupRequest(task: string) {
+  const steps = splitTaskCommands(task);
+  return steps?.some(step => isFreeLookup(step.kind)) ? steps : null;
 }

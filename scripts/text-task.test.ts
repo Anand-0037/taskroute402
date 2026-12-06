@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { isTextDraft, passageTask } from "../lib/text-task";
-import { mayNeedOrderBudget, requestNetworkHint } from "../lib/request-kind";
+import { explanationPrompt, mayNeedOrderBudget, requestKind, requestNetworkHint } from "../lib/request-kind";
 import { quoteRequest } from "../server/quotes";
 import { rhizoCommitment, rhizoFeePayer, rhizoPayTo, rhizoProbe, rhizoPrompt } from "../server/rhizo";
 import { marketBriefPair } from "../server/market-brief";
@@ -46,13 +46,13 @@ test("before checkout the quote for a natural text request shares only the publi
     assert.equal(missing.kind, "clarify");
     assert.match(missing.message, /paste/i);
     const question = "How does escrow work in a marketplace?";
-    const confirm = await (await quoteRequest({ task: question, maxPrice: "5", deadline: "hour" })).json();
-    assert.equal(confirm.kind, "clarify");
-    assert.equal(confirm.quote, undefined);
-    assert.equal(confirm.alternatives[0].task, "Ask Rhizo: " + question);
+    const mainnet = await (await quoteRequest({ task: question + " on Mainnet", maxPrice: "5", deadline: "hour" })).json();
+    assert.equal(mainnet.kind, "unavailable");
+    assert.equal(mainnet.requiresTestnetConfirmation, true);
+    assert.match(mainnet.work.deliverable, /without web research/i);
     assert.equal(calls.mock.callCount(), 0);
 
-    for (const task of ["Write a two-sentence welcome for our meetup.", "Summarize this: Meet at our booth on Saturday."]) {
+    for (const task of [question, "Write a two-sentence welcome for our meetup.", "Summarize this: Meet at our booth on Saturday."]) {
       const preview = await (await quoteRequest({task})).json();
       assert.equal(preview.kind, "matched");
       assert.equal(preview.capabilityId, "rhizo-chat");
@@ -63,9 +63,24 @@ test("before checkout the quote for a natural text request shares only the publi
     const closed = await (await quoteRequest({task: "Draft a note for our meetup."})).json();
     assert.equal(closed.kind, "unavailable");
     assert.match(closed.message, /disabled/);
-    assert.equal(calls.mock.callCount(), 2);
+    assert.equal(calls.mock.callCount(), 3);
   } finally {
     if (previous === undefined) delete process.env.TASKROUTE_RHIZO_TESTNET;
     else process.env.TASKROUTE_RHIZO_TESTNET = previous;
   }
+});
+
+test("a text explanation keeps its subject separate from the selected Hedera network", () => {
+  const prompt = "Explain the difference between testnet and mainnet.";
+  assert.equal(explanationPrompt(prompt), prompt);
+  assert.equal(requestNetworkHint(prompt), undefined);
+  assert.equal(requestNetworkHint("On Hedera Mainnet, " + prompt), "hedera:mainnet");
+  assert.equal(requestNetworkHint("Explain the difference between testnet and mainnet on Hedera Mainnet?"), "hedera:mainnet");
+  assert.equal(mayNeedOrderBudget(prompt), true);
+  assert.equal(explanationPrompt("Explain the current Bitcoin price"), null);
+  assert.equal(explanationPrompt("Explain what is in the attached file"), null);
+  assert.equal(explanationPrompt("Explain market makers and find recent examples"), null);
+  assert.equal(explanationPrompt("What x402 services are available on Mainnet?"), null);
+  assert.equal(requestKind("What x402 services are available on Mainnet?"), "catalog");
+  assert.equal(requestKind("What is Hedera's network fee conversion on Mainnet?"), "exchange-rate");
 });

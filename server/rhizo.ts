@@ -1,8 +1,8 @@
+import { readQualifiedChallenge } from "./execution/qualified-route";
 import { isTextDraft, passageTask } from "../lib/text-task";
 import { createHash } from "node:crypto";
-import type { PaymentRequired } from "@x402/core/types";
-import { decodeX402Header, supplierAsset, supplierNetwork } from "./worker-supplier";
-import { rhizoQuoteTimeoutMs } from "./worker-timing";
+import { supplierAsset, supplierNetwork } from "./worker-supplier";
+import { postUnsignedQuoteMetadata } from "./upstream-quote";
 
 const endpoint = "https://api.rhizo.reza.dev/v1/chat/completions";
 const model = "nvidia/nemotron-3-super-120b";
@@ -29,24 +29,14 @@ export function rhizoCommitment(prompt: string) {
 export async function readRhizoQuote(prompt: string, cap = rhizoSpendCap) {
   const request = { method: "POST" as const, body: rhizoRequest(prompt) };
   const beforeRequest = Date.now();
-  const reply = await fetch(endpoint, { ...request, headers: { Accept: "application/json", "Content-Type": "application/json" },
-    signal: AbortSignal.timeout(rhizoQuoteTimeoutMs), redirect: "error", cache: "no-store" });
+  const reply = await postUnsignedQuoteMetadata(endpoint, request.body);
   const header = reply.headers.get("payment-required");
   await reply.body?.cancel();
-  if (reply.status !== 402 || !header) throw Error("Rhizo did not return an unsigned x402 challenge.");
-  const challenge = decodeX402Header(header) as PaymentRequired;
-  if (challenge?.x402Version !== 2 || challenge.resource?.url !== endpoint ||
-      challenge.resource.mimeType !== "application/json" || !Array.isArray(challenge.accepts)) {
-    throw Error("Rhizo did not quote the approved resource.");
-  }
-  const eligible = challenge.accepts.filter(term => term?.scheme === "exact" && term.network === supplierNetwork &&
-    term.asset === supplierAsset && term.payTo === rhizoPayTo && term.extra?.feePayer === rhizoFeePayer &&
-    (term.extra.assetTransferMethod === undefined || term.extra.assetTransferMethod === "cryptoTransfer") &&
-    typeof term.amount === "string" && /^[1-9]\d{0,7}$/.test(term.amount) && BigInt(term.amount) <= cap &&
-    BigInt(term.amount) <= rhizoSpendCap && term.maxTimeoutSeconds === 300);
-  if (eligible.length !== 1) throw Error("Rhizo terms do not match the approved testnet payment policy.");
-  const [requirement] = eligible;
-  const paymentRequired: PaymentRequired = { x402Version: 2, resource: challenge.resource, accepts: [requirement] };
+  if (reply.status !== 402 || !header) throw Error("Rhizo did not return an unsigned x402 challenge (HTTP " + reply.status + ").");
+  const { paymentRequired, requirement } = readQualifiedChallenge(header, {
+    endpoint, network: supplierNetwork, asset: supplierAsset, payTo: rhizoPayTo, feePayer: rhizoFeePayer,
+    maxAmount: cap < rhizoSpendCap ? cap : rhizoSpendCap, minTimeoutSeconds: 300, maxTimeoutSeconds: 300,
+  });
   return { provider: "rhizo" as const, endpoint, request, requirement, paymentRequired,
     amount: requirement.amount, costTinybars: requirement.amount, asset: requirement.asset, network: supplierNetwork,
     payTo: requirement.payTo, deadlineMs: beforeRequest + 300_000 } as const;

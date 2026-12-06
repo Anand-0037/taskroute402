@@ -1,5 +1,6 @@
 import { evaluateConditionalDelivery, type ConditionalDecision, type ConditionalPolicy, type ConditionalReceipt, type MarketReading } from "../lib/conditional-market";
-import { rhizoPayTo } from "./rhizo";
+import { rhizoFeePayer, rhizoPayTo } from "./rhizo";
+import { scoutbookFeePayer, scoutbookTransferMatches } from "./scoutbook";
 import type { StoredOrder } from "./orders";
 import { mirrorAccountNet, mirrorTransferAmount, supplierPayTo, supplierTransactionKey } from "./worker-supplier";
 import { refundReceipt } from "./refunds";
@@ -8,7 +9,10 @@ import { vouchAsset, vouchTransferMatches } from "./vouch";
 export type LedgerOrder = Pick<StoredOrder,
   "id" | "pair" | "status" | "amount" | "pay_to" | "buyer_account" | "payment_tx" | "settlement_verified" |
   "supplier_tx" | "supplier_intent" | "supplier_cost" | "refund_tx" | "refund_amount" | "refund_fee" | "updated_at"> &
-  Partial<Pick<StoredOrder, "supplier_provider" | "supplier_spend_atomic" | "delivered_at">> & {
+  Partial<Pick<StoredOrder, "supplier_provider" | "supplier_spend_atomic" | "delivered_at" | "deadline_at">> & {
+    has_delivery_result: boolean;
+    has_mixed_lookup_results?: boolean;
+    has_mixed_scoutbook_result?: boolean;
     subcontract_kind?: string | null;
     conditional_policy?: ConditionalPolicy | null;
     conditional_decision?: ConditionalDecision | null;
@@ -24,6 +28,8 @@ export type LedgerSubcontract = {
   budget_tinybars: string;
   transaction_id: string | null;
   provider: string | null;
+  planned_provider?: string | null;
+  input_source?: string | null;
   attempted_tinybars: string | null;
   status: "pending" | "confirmed" | "failed" | "operator_review" | null;
   has_validated_result: boolean;
@@ -41,14 +47,33 @@ type TransactionRole = "buyer" | "supplier" | "refund";
 
 type Evidence = {
   transactionId: string; consensusTimestamp: string; result: string;
-  name: string; transfers: unknown[]; chargedFee: bigint | null; payload: unknown;
+  name: string; transfers: unknown[]; hbarOnly: boolean; chargedFee: bigint | null; payload: unknown;
   duplicateFees: { consensusTimestamp: string; fee: bigint | null }[];
 };
+
+type ScoutbookComposition = "composed_scoutbook" | "composed_independent_scoutbook";
+
+function isSingleScoutbook(order: LedgerOrder) {
+  return order.supplier_provider === "scoutbook" && order.pair === "SCOUTBOOK" &&
+    (order.subcontract_kind === "scoutbook_feed" || order.subcontract_kind === "mixed_work");
+}
+
+function hasScoutbookSteps(kind: string | null | undefined): kind is ScoutbookComposition {
+  return kind === "composed_scoutbook" || kind === "composed_independent_scoutbook";
+}
+
+function hasComposedSteps(kind: string | null | undefined): kind is "composed_work" | ScoutbookComposition {
+  return kind === "composed_work" || hasScoutbookSteps(kind);
+}
+
+export function hasSubcontractSteps(kind: string | null | undefined): kind is "market_brief" | "composed_work" | ScoutbookComposition {
+  return kind === "market_brief" || hasComposedSteps(kind);
+}
 
 function orderReferences(order: LedgerOrder): {
   role: TransactionRole; reference: string | null; subcontract?: LedgerSubcontract; failedRefund?: LedgerFailedRefund;
 }[] {
-  const suppliers = order.subcontract_kind === "market_brief" ? (order.subcontracts ?? []).map(subcontract => ({
+  const suppliers = hasSubcontractSteps(order.subcontract_kind) ? (order.subcontracts ?? []).map(subcontract => ({
     role: "supplier" as const, reference: subcontract.transaction_id, subcontract,
   })) : [{ role: "supplier" as const, reference: order.supplier_tx }];
   const archived = (order.failedRefunds ?? []).map(failedRefund => ({
@@ -90,6 +115,7 @@ export function readEvidence(reference: string, payload: unknown): Evidence | nu
   return {
     transactionId, consensusTimestamp: row.consensus_timestamp, result: row.result,
     name: row.name, transfers: Array.isArray(row.transfers) ? row.transfers : [],
+    hbarOnly: [row.token_transfers, row.nft_transfers].every(value => value == null || (Array.isArray(value) && value.length === 0)),
     chargedFee: chargedFee(row.charged_tx_fee), payload,
     duplicateFees: primary.filter(row => row.result === "DUPLICATE_TRANSACTION").map(row => ({
       consensusTimestamp: row.consensus_timestamp, fee: chargedFee(row.charged_tx_fee),
@@ -149,12 +175,30 @@ function principal(order: LedgerOrder, role: TransactionRole, record: Evidence, 
   }
   if (role === "supplier") {
     if (!subcontract && order.supplier_provider === "vouch") {
-      return order.supplier_spend_atomic && vouchTransferMatches(record.payload,
-        record.transactionId, order.pay_to, order.supplier_spend_atomic) ? 0n : null;
+      const sellerFee = record.transactionId.startsWith(order.pay_to + "-") ? record.chargedFee : 0n;
+      return sellerFee !== null && sellerNet === -sellerFee && order.supplier_spend_atomic &&
+        /^[1-9]\d*$/.test(order.supplier_spend_atomic) && vouchTransferMatches(record.payload,
+          record.transactionId, order.pay_to, order.supplier_spend_atomic) ? 0n : null;
     }
+    if (subcontract && hasComposedSteps(order.subcontract_kind) && !record.hbarOnly) return null;
     const provider = subcontract ? subcontract.provider : order.supplier_provider ?? "oracle7";
-    if (provider !== "oracle7" && provider !== "rhizo") return null;
     const amount = BigInt(subcontract ? subcontract.attempted_tinybars ?? "0" : order.supplier_intent);
+    if (provider === "scoutbook") {
+      const authorized = subcontract ? hasScoutbookSteps(order.subcontract_kind) &&
+        (order.subcontract_kind === "composed_independent_scoutbook" || subcontract.position === 1) &&
+        subcontract.planned_provider === "scoutbook" :
+        isSingleScoutbook(order);
+      return authorized && record.hbarOnly &&
+        record.transactionId.startsWith(scoutbookFeePayer + "-") &&
+        scoutbookTransferMatches(record.payload, record.transactionId, order.pay_to, amount.toString()) ? amount : null;
+    }
+    if (provider !== "oracle7" && provider !== "rhizo") return null;
+    if (order.subcontract_kind === "composed_scoutbook" &&
+        (provider !== "rhizo" || subcontract?.position !== 2 || subcontract.planned_provider !== "rhizo" ||
+          !record.transactionId.startsWith(rhizoFeePayer + "-"))) return null;
+    if (order.subcontract_kind === "composed_independent_scoutbook" && (!subcontract ||
+        subcontract.planned_provider !== provider ||
+        (provider === "rhizo" && !record.transactionId.startsWith(rhizoFeePayer + "-")))) return null;
     return amount > 0n && record.name === "CRYPTOTRANSFER" && sellerNet === -amount &&
       mirrorAccountNet(record.transfers, provider === "rhizo" ? rhizoPayTo : supplierPayTo) === amount ? amount : null;
   }
@@ -172,24 +216,57 @@ function verifiedSubcontracts(
   referenceCounts: Map<string, number>,
 ) {
   const steps = [...(order.subcontracts ?? [])].sort((first, second) => first.position - second.position);
-  if (order.subcontract_kind !== "market_brief" || steps.length !== 2 || order.refund_tx ||
+  if (!hasSubcontractSteps(order.subcontract_kind) || steps.length !== 2 || order.refund_tx ||
       referenceCounts.get(buyer.transactionId) !== 1) return false;
+  const composed = hasComposedSteps(order.subcontract_kind);
+  const dependentScoutbook = order.subcontract_kind === "composed_scoutbook";
+  const independentScoutbook = order.subcontract_kind === "composed_independent_scoutbook";
+  if (composed && order.supplier_tx) return false;
+  if (hasScoutbookSteps(order.subcontract_kind) && (order.pair !== "COMPOSED" ||
+      order.supplier_provider !== steps[0].planned_provider || !order.deadline_at ||
+      !Number.isFinite(order.deadline_at.getTime()) || deliveredAt >= order.deadline_at)) return false;
+  if (dependentScoutbook && (steps[0].input_source != null || steps[1].input_source !== "prior_text")) return false;
+  if (independentScoutbook && (steps.some(step => step.input_source != null) ||
+      steps.filter(step => step.planned_provider === "scoutbook").length !== 1)) return false;
   let previous = consensusNanos(buyer);
   let total = 0n;
+  let totalBudget = 0n;
   for (const [index, step] of steps.entries()) {
     const record = step.transaction_id ? evidence.get(step.transaction_id) : null;
-    const expectedProvider = index === 0 ? "oracle7" : "rhizo";
-    if (step.order_id !== order.id || step.position !== index + 1 || step.provider !== expectedProvider ||
+    const expectedProvider = dependentScoutbook ? index === 0 ? "scoutbook" : "rhizo" :
+      composed ? step.planned_provider : index === 0 ? "oracle7" : "rhizo";
+    if ((expectedProvider !== "oracle7" && expectedProvider !== "rhizo" && expectedProvider !== "scoutbook") ||
+        (composed && step.planned_provider !== expectedProvider) || step.order_id !== order.id || step.position !== index + 1 || step.provider !== expectedProvider ||
         step.status !== "confirmed" || !step.has_validated_result || record?.result !== "SUCCESS" ||
         referenceCounts.get(record.transactionId) !== 1) return false;
     const time = consensusNanos(record);
     const amount = principal(order, "supplier", record, step);
-    if (amount === null || amount <= 0n || amount > BigInt(step.budget_tinybars) ||
+    const budget = BigInt(step.budget_tinybars);
+    if (amount === null || amount <= 0n || amount > budget ||
         time <= previous || time > toNanos(deliveredAt)) return false;
     previous = time;
     total += amount;
+    totalBudget += budget;
   }
-  return total === BigInt(order.supplier_cost);
+  return total === BigInt(order.supplier_cost) && (!composed || totalBudget === BigInt(order.supplier_budget ?? "0"));
+}
+
+function verifiedSingleSupplierDelivery(
+  order: LedgerOrder, evidence: Map<string, Evidence | null>, buyer: Evidence, deliveredAt: Date,
+  referenceCounts: Map<string, number>,
+) {
+  if (!order.supplier_tx || order.refund_tx || !order.supplier_budget) return false;
+  const purchase = evidence.get(order.supplier_tx);
+  if (purchase?.result !== "SUCCESS" || purchase.transactionId === buyer.transactionId ||
+      referenceCounts.get(purchase.transactionId) !== 1 ||
+      consensusNanos(purchase) <= consensusNanos(buyer) || consensusNanos(purchase) > toNanos(deliveredAt)) {
+    return false;
+  }
+  const cost = BigInt(order.supplier_cost);
+  if (cost <= 0n || cost !== BigInt(order.supplier_intent) || cost > BigInt(order.supplier_budget)) return false;
+  const debit = principal(order, "supplier", purchase);
+  // Vouch principal is test USDC. Its saved HBAR equivalent constrains the budget but is not an HBAR transfer.
+  return order.supplier_provider === "vouch" ? debit === 0n : purchase.hbarOnly && debit === cost;
 }
 
 function verifiedConditionalDelivery(order: LedgerOrder, evidence: Map<string, Evidence | null>, buyer: Evidence,
@@ -223,21 +300,39 @@ type OrderEntry = {
 function finalOrderEconomics(order: LedgerOrder, earned: bigint, entries: OrderEntry[], complete: boolean) {
   if (order.status !== "delivered" && order.status !== "refunded") return { status: "order-open" } as const;
   if (!complete) return { status: "incomplete-evidence" } as const;
-  if (entries.some(entry => BigInt(entry.tokenAtomicAmount ?? "0") > 0n)) return { status: "mixed-assets" } as const;
-
   const principal = { buyer: 0n, supplier: 0n, refund: 0n };
   let sellerFees = 0n;
+  let supplierTestUsdc = 0n;
   for (const entry of entries) {
     principal[entry.role] += BigInt(entry.principalTinybars ?? "0");
+    supplierTestUsdc += BigInt(entry.tokenAtomicAmount ?? "0");
     if (entry.feePayer === "seller") sellerFees += BigInt(entry.networkFeeTinybars ?? "0");
   }
   const charge = BigInt(order.amount);
+  const supplierPaid = principal.supplier > 0n || supplierTestUsdc > 0n;
   const matchedOutcome = order.status === "delivered"
-    ? earned === charge && principal.refund === 0n && (principal.supplier > 0n ||
+    ? earned === charge && principal.refund === 0n && (supplierPaid ||
       (order.subcontract_kind === "conditional_market" && order.conditional_decision?.branch === "skip"))
     : earned === 0n && principal.refund === charge;
-  if (!order.settlement_verified || !matchedOutcome || principal.buyer !== charge ||
-      principal.supplier !== BigInt(order.supplier_cost)) return { status: "incomplete-evidence" } as const;
+  const matchedSupplier = supplierTestUsdc > 0n
+    ? order.supplier_provider === "vouch" && principal.supplier === 0n &&
+      order.supplier_spend_atomic === supplierTestUsdc.toString() &&
+      order.supplier_cost === order.supplier_intent && BigInt(order.supplier_cost) > 0n
+    : principal.supplier === BigInt(order.supplier_cost);
+  if (!order.settlement_verified || !matchedOutcome || principal.buyer !== charge || !matchedSupplier) {
+    return { status: "incomplete-evidence" } as const;
+  }
+
+  if (supplierTestUsdc > 0n) return {
+    status: "mixed-assets",
+    earnedTinybars: earned.toString(),
+    refundPrincipalTinybars: principal.refund.toString(),
+    sellerFeesTinybars: sellerFees.toString(),
+    hbarNetMovementTinybars: (principal.buyer - principal.refund - sellerFees).toString(),
+    supplierTestUsdcAtomic: supplierTestUsdc.toString(),
+    supplierAsset: vouchAsset,
+    contributionBeforeOperatingCostsTinybars: null,
+  } as const;
 
   return {
     status: "reconciled",
@@ -275,8 +370,10 @@ export function summarizeDemoLedger(
   const observedDuplicateFees = new Set<string>();
   const unmatchedDeposits = new Set(unmatched.map(transfer => supplierTransactionKey(transfer.transaction_id)));
   const ordersWithUnmatchedTransfers = new Set(unmatched.map(transfer => transfer.order_id));
+  const ordersWithReconciledEconomics = new Set<string>();
   let reconciledHbarOrders = 0;
   let reconciledHbarContribution = 0n;
+  const mixedAssetCashFlows = { reconciledOrders: 0, netTinybars: 0n, supplierTestUsdcAtomic: 0n };
 
   const referenceCounts = new Map<string, number>();
   for (const reference of [
@@ -303,10 +400,24 @@ export function summarizeDemoLedger(
           consensusNanos(buyerRecord) > toNanos(deliveredAt) ||
           principal(order, "buyer", buyerRecord) !== BigInt(order.amount)) {
         unresolved.push({ orderId: order.id, role: "delivery", reason: "Delivery has no matching indexed buyer settlement." });
+      } else if (!order.has_delivery_result) {
+        unresolved.push({ orderId: order.id, role: "delivery", reason: "Delivery has no saved result." });
+      } else if (order.subcontract_kind === "mixed_work" && order.has_mixed_lookup_results !== true) {
+        unresolved.push({ orderId: order.id, role: "delivery", reason: "Delivery has no matching saved read-only lookup results." });
+      } else if (order.subcontract_kind === "mixed_work" && (order.supplier_provider === "scoutbook" || order.pair === "SCOUTBOOK") &&
+          order.has_mixed_scoutbook_result !== true) {
+        unresolved.push({ orderId: order.id, role: "delivery", reason: "Delivery has no matching saved Scoutbook result." });
+      } else if ((order.pair === "SCOUTBOOK" || order.subcontract_kind === "scoutbook_feed" ||
+          (order.supplier_provider === "scoutbook" && !hasScoutbookSteps(order.subcontract_kind))) &&
+          (!isSingleScoutbook(order) || !verifiedSingleSupplierDelivery(order, evidence, buyerRecord, deliveredAt, referenceCounts))) {
+        unresolved.push({ orderId: order.id, role: "delivery", reason: "Delivery has no matching indexed Scoutbook purchase within the saved budget." });
+      } else if (order.subcontract_kind === "mixed_work" &&
+          !verifiedSingleSupplierDelivery(order, evidence, buyerRecord, deliveredAt, referenceCounts)) {
+        unresolved.push({ orderId: order.id, role: "delivery", reason: "Delivery has no matching indexed supplier purchase within the saved budget." });
       } else if (order.subcontract_kind === "conditional_market" &&
           !verifiedConditionalDelivery(order, evidence, buyerRecord, deliveredAt, referenceCounts)) {
         unresolved.push({ orderId: order.id, role: "delivery", reason: "The saved branch, delivery and indexed supplier spend do not reconcile." });
-      } else if (order.subcontract_kind === "market_brief" && !verifiedSubcontracts(order, evidence, buyerRecord, deliveredAt, referenceCounts)) {
+      } else if (hasSubcontractSteps(order.subcontract_kind) && !verifiedSubcontracts(order, evidence, buyerRecord, deliveredAt, referenceCounts)) {
         unresolved.push({ orderId: order.id, role: "delivery", reason: "Delivery does not have two distinct reconciled subcontract purchases and results." });
       } else {
         recognized = BigInt(order.amount);
@@ -383,6 +494,11 @@ export function summarizeDemoLedger(
         unresolved.push({ orderId: order.id, role, transactionId: record.transactionId,
           reason: amount === null ? "Indexed transfers do not match the order." : "Network fee is unavailable." });
       }
+      if (hasComposedSteps(order.subcontract_kind) && subcontract && amount !== null && amount > 0n &&
+          (subcontract.provider !== subcontract.planned_provider || amount > BigInt(subcontract.budget_tinybars))) {
+        unresolved.push({ orderId: order.id, role, transactionId: record.transactionId,
+          reason: "The supplier debit differs from the approved provider or spend cap." });
+      }
       const fee = record.chargedFee ?? 0n;
       if (sellerPaysFee) totals.sellerNetworkFees += fee;
       else totals.externallyPaidNetworkFees += fee;
@@ -435,11 +551,22 @@ export function summarizeDemoLedger(
           return time >= fromNanos && time < toNanosBound;
         });
       });
-      const economics = finalOrderEconomics(order, recognized, entries,
-        allTransfersIncluded && issueCount === unresolved.length && !ordersWithUnmatchedTransfers.has(order.id));
+      const matchedEconomics = finalOrderEconomics(order, recognized, entries,
+        allTransfersIncluded && issueCount === unresolved.length);
+      if (matchedEconomics.status === "reconciled" || matchedEconomics.status === "mixed-assets") {
+        ordersWithReconciledEconomics.add(order.id);
+      }
+      // The qualifying sale and a separately tracked excess deposit are distinct. Withhold the
+      // combined order economics when an excess payment exists, while retaining proof of the sale.
+      const economics = matchedEconomics.status !== "order-open" && ordersWithUnmatchedTransfers.has(order.id)
+        ? { status: "incomplete-evidence" } as const : matchedEconomics;
       if (economics.status === "reconciled") {
         reconciledHbarOrders++;
         reconciledHbarContribution += BigInt(economics.contributionBeforeOperatingCostsTinybars);
+      } else if (economics.status === "mixed-assets") {
+        mixedAssetCashFlows.reconciledOrders++;
+        mixedAssetCashFlows.netTinybars += BigInt(economics.hbarNetMovementTinybars);
+        mixedAssetCashFlows.supplierTestUsdcAtomic += BigInt(economics.supplierTestUsdcAtomic);
       }
       rows.push({ orderId: order.id, pair: order.pair, statusAsOfExport: order.status, counterparty: classification,
         deliveredAt: deliveredAt?.toISOString() ?? null, recognizedTestnetReceiptsTinybars: recognized.toString(), economics,
@@ -450,9 +577,13 @@ export function summarizeDemoLedger(
           unusedSupplierTinybars: economics.status === "reconciled" && order.supplier_budget
             ? (BigInt(order.supplier_budget) - BigInt(economics.supplierSpendTinybars)).toString() : null,
         }),
-        ...(order.subcontract_kind === "market_brief" && { subcontractKind: order.subcontract_kind,
+        ...((order.subcontract_kind === "mixed_work" || order.subcontract_kind === "scoutbook_feed") &&
+          { subcontractKind: order.subcontract_kind }),
+        ...(hasSubcontractSteps(order.subcontract_kind) && { subcontractKind: order.subcontract_kind,
           subcontracts: (order.subcontracts ?? []).map(step => ({
             position: step.position, provider: step.provider, maximumInputTinybars: step.budget_tinybars,
+            ...(hasComposedSteps(order.subcontract_kind) && { plannedProvider: step.planned_provider ?? null }),
+            ...(order.subcontract_kind === "composed_scoutbook" && { usesPriorResult: step.input_source === "prior_text" }),
             attemptStatus: step.status ?? "not_started", validatedResult: step.has_validated_result,
             transactionId: step.transaction_id ? supplierTransactionKey(step.transaction_id) : null,
           })),
@@ -540,6 +671,7 @@ export function summarizeDemoLedger(
     totals.refundPrincipal - totals.unmatchedEvmRefundPrincipal - totals.sellerNetworkFees;
   const independentOrders = rows.filter(order => {
     if (order.counterparty !== "independent-attested" || order.statusAsOfExport !== "delivered" ||
+        !ordersWithReconciledEconomics.has(order.orderId) ||
         BigInt(order.recognizedTestnetReceiptsTinybars) <= 0n ||
         unresolved.some(issue => issue.orderId === order.orderId)) return false;
     const buyer = order.entries.find(entry => entry.role === "buyer" && entry.status === "SUCCESS" &&
@@ -547,7 +679,7 @@ export function summarizeDemoLedger(
     const suppliers = order.entries.filter(entry => entry.role === "supplier" && entry.status === "SUCCESS" &&
       (BigInt(entry.principalTinybars ?? "0") > 0n ||
         ("tokenAtomicAmount" in entry && BigInt(entry.tokenAtomicAmount ?? "0") > 0n)));
-    const expectedInputs = order.subcontractKind === "market_brief" ? 2 : 1;
+    const expectedInputs = hasSubcontractSteps(order.subcontractKind) ? 2 : 1;
     return Boolean(buyer && suppliers.length === expectedInputs &&
       new Set([buyer.transactionId, ...suppliers.map(entry => entry.transactionId)]).size === expectedInputs + 1 &&
       !order.entries.some(entry => entry.role === "refund" && BigInt(entry.principalTinybars ?? "0") > 0n));
@@ -563,6 +695,13 @@ export function summarizeDemoLedger(
       otherReportedOrders: rows.length - reconciledHbarOrders,
       beforeOperatingCostsTinybars: reconciledHbarOrders ? reconciledHbarContribution.toString() : null,
       note: "Covers reconciled closed HBAR orders across buyer classifications. Excludes operating expenses and mixed-asset orders. Testnet amounts are not real profit.",
+    },
+    mixedAssetCashFlows: {
+      reconciledOrders: mixedAssetCashFlows.reconciledOrders,
+      hbarNetMovementTinybars: mixedAssetCashFlows.netTinybars.toString(),
+      supplierTestUsdcAtomic: mixedAssetCashFlows.supplierTestUsdcAtomic.toString(),
+      supplierAsset: vouchAsset,
+      note: "Confirmed HBAR movement and test USDC supplier spend in their original units. No combined contribution.",
     },
     independentTestnetWork: { reconciledOrderIds: independentOrders,
       note: "Buyer independence is operator-attested. Testnet activity is not real revenue." },

@@ -1,6 +1,6 @@
 import type { CapabilityNetwork } from "../lib/capabilities";
 
-type WebLead = { url: string; title: string; description: string };
+type WebLead = { url: string; title: string; description: string; networkHint?: string };
 type DiscoveryWeb = { state: "unconfigured" | "available" | "unavailable"; provider?: "firecrawl" | "github"; leads: WebLead[] };
 
 const firecrawlEndpoint = "https://api.firecrawl.dev/v2/search";
@@ -8,6 +8,22 @@ const githubEndpoint = "https://api.github.com/search/repositories";
 const maxResults = 5;
 const maxResponseBytes = 64 * 1024;
 const requestTimeout = 6_000;
+
+function relevantLead(topic: string, url: string, title: string, description: string) {
+  const visible = `${title} ${description} ${new URL(url).pathname}`.toLowerCase();
+  if (/\b(?:awesome|curated|resource list|link list|collection of|examples list)\b/i.test(visible)) return false;
+  const words = topic.toLowerCase().replace(/site:\S+/g, " ").match(/[a-z][a-z0-9-]{2,}/g) ?? [];
+  const ignored = new Set(["and", "api", "apis", "creation", "endpoint", "endpoints", "find", "for", "hedera", "mainnet", "service", "services", "supplier", "suppliers", "testnet", "the", "with", "x402"]);
+  const relevant = words.filter(word => !ignored.has(word));
+  if (relevant.includes("ugc")) relevant.push("video");
+  return relevant.length > 0 && relevant.some(word => visible.includes(word));
+}
+
+function networkHint(title: string, description: string) {
+  const evidence = `${title} ${description}`;
+  return /\bbase(?: mainnet)?\b/i.test(evidence) && !/\bhedera\b/i.test(evidence)
+    ? "Base (separate network; page claim unverified)" : undefined;
+}
 
 function asObject(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -83,9 +99,11 @@ async function searchFirecrawl(key: string, topic: string, chain: string): Promi
     const page = asObject(result);
     const url = leadUrl(page?.url);
     if (!url || seen.has(url)) continue;
+    const title = cleanText(page?.title, 180) || new URL(url).hostname;
+    const description = cleanText(page?.description, 360);
+    if (!relevantLead(topic, url, title, description)) continue;
     seen.add(url);
-    leads.push({ url, title: cleanText(page?.title, 180) || new URL(url).hostname,
-      description: cleanText(page?.description, 360) });
+    leads.push({ url, title, description, ...(networkHint(title, description) ? { networkHint: networkHint(title, description) } : {}) });
     if (leads.length === maxResults) break;
   }
   return leads;
@@ -116,8 +134,12 @@ async function searchGitHub(topic: string, chain: string): Promise<WebLead[]> {
     const name = cleanText(repo?.full_name, 180);
     if (!/^[\w.-]+\/[\w.-]+$/.test(name) || name.split("/").some(part => part === "." || part === "..") ||
         repo?.private === true || repo?.archived === true || seen.has(name.toLowerCase())) continue;
+    const description = cleanText(repo?.description, 360);
+    const repoUrl = "https://github.com/" + name;
+    if (!relevantLead(topic, repoUrl, name, description) || !/\bx402\b/i.test(`${name} ${description}`)) continue;
     seen.add(name.toLowerCase());
-    leads.push({ url: "https://github.com/" + name, title: name, description: cleanText(repo?.description, 360) });
+    leads.push({ url: repoUrl, title: name, description,
+      ...(networkHint(name, description) ? { networkHint: networkHint(name, description) } : {}) });
     if (leads.length === maxResults) break;
   }
   return leads;

@@ -18,7 +18,8 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
   }
   const observed = await reconcileNativePayment(order);
   const base = buyerOrderView(observed);
-  if (observed.subcontract_kind !== "market_brief") return Response.json(base, options);
+  if (observed.subcontract_kind !== "market_brief" && observed.subcontract_kind !== "composed_work" &&
+      observed.subcontract_kind !== "composed_scoutbook" && observed.subcontract_kind !== "composed_independent_scoutbook") return Response.json(base, options);
   const subcontractSteps = await readBriefSteps(observed.id);
   return Response.json({ ...base, subcontractSteps }, options);
 }

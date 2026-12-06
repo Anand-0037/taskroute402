@@ -1,5 +1,6 @@
 "use client";
 
+import type { ConditionalPolicy } from "./conditional-market";
 import { requestTestnetSignature, testnet } from "./wallet-session";
 
 export type FixedQuote = {
@@ -10,6 +11,7 @@ export type FixedQuote = {
   deliveryDeadline: string;
   network: typeof testnet;
   checkoutPath: string;
+  conditionalPolicy?: ConditionalPolicy;
 };
 
 type PaymentRequirement = {
@@ -129,5 +131,6 @@ export async function signCheckout(quote: FixedQuote, accountId: string) {
     payload: { transaction: encode(proto.TransactionList.encode(list).finish()) },
   };
 
-  return { path: endpoint.pathname + endpoint.search, body, header: encode(new TextEncoder().encode(JSON.stringify(payload))) };
+  return { path: endpoint.pathname + endpoint.search, body, header: encode(new TextEncoder().encode(JSON.stringify(payload))),
+    conditionalPolicy: quote.conditionalPolicy };
 }

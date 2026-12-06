@@ -5,7 +5,7 @@ import type { StoredOrder } from "./orders";
 import { releaseCommit, reportReadinessError } from "./readiness-observations";
 import { orderDbConnectTimeoutMs, orderDbQueryTimeoutMs, orderDbStatementTimeoutMs, workerQueueProgressSeconds } from "./worker-timing";
 
-export const workerProtocolVersion = 6;
+export const workerProtocolVersion = 13;
 export const workerHeartbeatSeconds = 60;
 const network = "hedera:testnet";
 const sellerId = /^0\.0\.[1-9]\d*$/;
@@ -27,23 +27,27 @@ export type WorkerHealth = {
   queueProgressAt: Date | null;
   heartbeatAt: Date | null;
   liveProtocols: number[];
+  liveBuilds: (string | null)[];
   acceptingBuilds: (string | null)[];
   observed: boolean;
 };
 const offline: WorkerHealth = {
   live: false, accepting: false, rhizoReady: false, queueProgressAt: null, heartbeatAt: null,
-  liveProtocols: [], acceptingBuilds: [], observed: false,
+  liveProtocols: [], liveBuilds: [], acceptingBuilds: [], observed: false,
 };
 
 function database() {
   if (!process.env.DATABASE_URL) throw Error("Worker heartbeat database is unavailable.");
-  pool ??= new Pool({
-    connectionString: process.env.DATABASE_URL,
-    connectionTimeoutMillis: orderDbConnectTimeoutMs,
-    statement_timeout: orderDbStatementTimeoutMs,
-    query_timeout: orderDbQueryTimeoutMs,
-    max: 2,
-  });
+  if (!pool) {
+    pool = new Pool({
+      connectionString: process.env.DATABASE_URL,
+      connectionTimeoutMillis: orderDbConnectTimeoutMs,
+      statement_timeout: orderDbStatementTimeoutMs,
+      query_timeout: orderDbQueryTimeoutMs,
+      max: 2,
+    });
+    pool.on("error", error => reportReadinessError("worker-heartbeat-idle-connection", error));
+  }
   return pool;
 }
 
@@ -116,6 +120,7 @@ export async function workerHealth(seller: string): Promise<WorkerHealth> {
         max(queue_progress_at) FILTER (WHERE compatible) AS "queueProgressAt",
         max(observed_at) AS "heartbeatAt",
         ARRAY(SELECT DISTINCT protocol_version FROM workers WHERE fresh ORDER BY protocol_version) AS "liveProtocols",
+        ARRAY(SELECT DISTINCT CASE WHEN sha ~ '^[0-9a-f]{40}$' THEN sha END FROM workers WHERE compatible) AS "liveBuilds",
         ARRAY(SELECT DISTINCT CASE WHEN sha ~ '^[0-9a-f]{40}$' THEN sha END FROM workers WHERE ready) AS "acceptingBuilds"
       FROM workers`,
       [seller, network, workerProtocolVersion, workerHeartbeatSeconds, workerQueueProgressSeconds],
@@ -143,9 +148,45 @@ export async function conditionalWorkerReady(seller: string) {
   return conditionalWorkerAccepting(await workerHealth(seller));
 }
 
-export async function orderWorkerReady(order: Pick<StoredOrder, "pay_to" | "supplier_provider" | "subcontract_kind">) {
-  return order.subcontract_kind === "conditional_market" ? conditionalWorkerReady(order.pay_to)
-    : workerReady(order.pay_to, order.supplier_provider === "rhizo" || order.subcontract_kind === "market_brief");
+export function mixedWorkerAccepting(health: WorkerHealth, requiresRhizo = false) {
+  const expectedBuild = releaseCommit();
+  return (!requiresRhizo || (process.env.TASKROUTE_RHIZO_TESTNET === "true" && health.rhizoReady)) &&
+    expectedBuild !== null && conditionalWorkerAccepting(health) &&
+    health.liveBuilds.length > 0 && health.liveBuilds.every(build => build === expectedBuild);
+}
+
+export async function mixedWorkerReady(seller: string, requiresRhizo = false) {
+  return mixedWorkerAccepting(await workerHealth(seller), requiresRhizo);
+}
+
+export function composedWorkerAccepting(health: WorkerHealth) {
+  return mixedWorkerAccepting(health, true);
+}
+
+export async function composedWorkerReady(seller: string) {
+  return composedWorkerAccepting(await workerHealth(seller));
+}
+
+export async function scoutbookComposedWorkerReady(seller: string, requiresRhizo: boolean) {
+  return process.env.TASKROUTE_SCOUTBOOK_TESTNET === "true" && mixedWorkerReady(seller, requiresRhizo);
+}
+
+export async function orderWorkerReady(order: Pick<StoredOrder, "pay_to" | "supplier_provider" | "subcontract_kind" | "composed_requires_rhizo">) {
+  if (order.subcontract_kind === "mixed_work") {
+    return order.supplier_provider === "scoutbook" ? scoutbookComposedWorkerReady(order.pay_to, false)
+      : mixedWorkerReady(order.pay_to, order.supplier_provider === "rhizo");
+  }
+  if (order.subcontract_kind === "scoutbook_feed") {
+    return process.env.TASKROUTE_SCOUTBOOK_TESTNET === "true" && mixedWorkerReady(order.pay_to);
+  }
+  if (order.subcontract_kind === "composed_scoutbook") return scoutbookComposedWorkerReady(order.pay_to, true);
+  if (order.subcontract_kind === "composed_independent_scoutbook") {
+    return typeof order.composed_requires_rhizo === "boolean" &&
+      scoutbookComposedWorkerReady(order.pay_to, order.composed_requires_rhizo);
+  }
+  if (order.subcontract_kind === "composed_work") return composedWorkerReady(order.pay_to);
+  if (order.subcontract_kind === "conditional_market") return conditionalWorkerReady(order.pay_to);
+  return workerReady(order.pay_to, order.supplier_provider === "rhizo" || order.subcontract_kind === "market_brief");
 }
 
 export async function retireWorkerHeartbeat(seller: string) {
@@ -156,13 +197,13 @@ export async function retireWorkerHeartbeat(seller: string) {
 }
 
 export async function runWorkerHeartbeat(
-  publish: () => Promise<void>, signal: AbortSignal, intervalMs: number, reportError: () => void,
+  publish: () => Promise<void>, signal: AbortSignal, intervalMs: number, reportError: (error: unknown) => void,
 ) {
   while (!signal.aborted) {
     try {
       await publish();
-    } catch {
-      reportError();
+    } catch (error) {
+      reportError(error);
     }
     if (!signal.aborted) await delay(intervalMs, undefined, { signal }).catch(() => undefined);
   }

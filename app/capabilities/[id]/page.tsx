@@ -1,7 +1,9 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { ConditionalExample } from "@/app/components/conditional-example";
 import { conditionalMarketId } from "@/lib/conditional-market";
 import { capabilityGuides, isCapabilityNetwork, needsRhizoWorker, paymentNetwork } from "@/lib/capabilities";
+import { scoutbookFeed } from "@/lib/scoutbook-task";
 import { searchCatalog } from "@/server/catalog";
 import { pageMetadata } from "@/lib/site";
 import { CatalogFilter, CatalogListings, CatalogResultActions } from "@/app/components/catalog-results";
@@ -29,22 +31,26 @@ export async function generateMetadata({ params }: RouteProps) {
 export default async function CapabilityPage({ params, searchParams }: RouteProps) {
   const { capability, title, inputs, output } = await getGuide(params);
   const directory = capability.id === "x402-directory";
-  const checkoutReady = capability.requiresPayment && await publicCheckoutBlocker(needsRhizoWorker(capability.id), capability.id === conditionalMarketId) === null;
-  const exampleBudget = needsRhizoWorker(capability.id) ? "0.2" : "0.05";
+  const conditional = capability.id === conditionalMarketId;
+  const scoutbook = capability.id === scoutbookFeed.id;
+  const checkoutReady = capability.requiresPayment &&
+    await publicCheckoutBlocker(needsRhizoWorker(capability.id), conditional, false, scoutbook ? "scoutbook" : false) === null;
+  const exampleBudget = scoutbook ? "0.09" : needsRhizoWorker(capability.id) ? "0.2" : "0.05";
   const requestHref = "/?" + new URLSearchParams({ capability: capability.id, network: paymentNetwork }) + "#request";
   const filters = directory ? await searchParams : {};
   const network = isCapabilityNetwork(filters.network) ? filters.network : paymentNetwork;
   const query = typeof filters.q === "string" ? filters.q.trim().slice(0, 120) : "";
-  const searched = directory && (filters.network !== undefined || filters.q !== undefined);
+  const searched = directory && filters.q !== undefined;
   const result = searched ? await searchCatalog(network, query).catch(() => null) : null;
   return (
     <main className="section shell docs-content">
       <Link className="text-link" href="/capabilities">← All capabilities</Link>
       <h1>{title}</h1>
       <p>{capability.description}</p>
+      {conditional && <ConditionalExample />}
       {directory ? <Link className="primary-button" href="#catalog-search-title">Search listings</Link>
         : <Link className="primary-button" href={requestHref}>
-          {capability.requiresPayment ? checkoutReady ? "Check quote" : "Preview price" : "Look up network rate"}
+          {capability.requiresPayment ? checkoutReady ? "Check quote" : conditional ? "Try live price preview" : "Preview price" : "Look up network rate"}
         </Link>}
       {capability.requiresPayment && !checkoutReady &&
         <p className="checkout-notice"><strong>Quote preview</strong> · Hedera testnet checkout is unavailable.</p>}

@@ -44,8 +44,9 @@ test("rejects stale, future and malformed observation times and labels missing o
 });
 
 test("a combined market and sentiment request never opens checkout for only the snapshot", async (context) => {
-  const upstream = context.mock.method(globalThis, "fetch", async () => {
-    throw new Error("An unsupported order must not check a supplier");
+  const upstream = context.mock.method(globalThis, "fetch", async (url: string | URL, options?: RequestInit) => {
+    assert.equal(new Headers(options?.headers).has("payment-signature"), false);
+    return new Response(null, { status: 503 });
   });
   for (const [task, expected] of [
     ["Get current BTC/USD price and summarize recent Bitcoin news sentiment", "unavailable"],
@@ -60,7 +61,8 @@ test("a combined market and sentiment request never opens checkout for only the 
     assert.equal(result.kind, expected);
     assert.equal(result.quote, undefined);
   }
-  assert.equal(upstream.mock.callCount(), 0);
+  const hosts = upstream.mock.calls.map(call => new URL(String(call.arguments[0])).hostname);
+  assert.deepEqual(hosts.sort(), ["api.testnet.blocky402.com", "facilitator.amnt.io", "spread-agent.vercel.app"]);
   assert.equal(pickMarketPair("Get the current ETH/USD price and tell me the source and time you retrieved it"), "ETH-USD");
 });
 

@@ -1,4 +1,7 @@
+import { maxMixedLookups, mixedWorkId } from "./mixed-work";
+import { composedWorkId } from "./composed-work";
 import { conditionalMarketExample, conditionalMarketId } from "./conditional-market";
+import { scoutbookFeed } from "./scoutbook-task";
 
 export const paymentNetwork = "hedera:testnet";
 export const capabilityNetworks = [paymentNetwork, "hedera:mainnet"] as const;
@@ -28,7 +31,7 @@ export const marketSnapshot = {
   id: "market-snapshot",
   label: "Market price snapshots",
   page: "/capabilities/market-snapshot",
-  description: `A recent ${marketAssetNames} price in USD, with the supplier and the time TaskRoute retrieved it.`,
+  description: `A reported ${marketAssetNames} price in USD, with the supplier and retrieval time. Market observation time may be unavailable.`,
   pairs: marketPairs,
   format: "Text",
   networks: [paymentNetwork],
@@ -59,10 +62,10 @@ export const networkExchangeRate = {
 } as const;
 
 export const rhizoChat = {
-  id: "rhizo-chat", label: "Rhizo chat", page: "/capabilities/rhizo-chat",
-  description: "Order a short generated text answer from Rhizo on Hedera testnet.",
+  id: "rhizo-chat", label: "Short text work", page: "/capabilities/rhizo-chat",
+  description: "Order a short explanation, draft, summary, or translation from Rhizo on Hedera testnet.",
   format: "Text", networks: [paymentNetwork], requiresPayment: true,
-  exampleTask: "Ask Rhizo: Write a two-sentence welcome for a community meetup.",
+  exampleTask: "Explain how a Merkle tree works in simple terms.",
 } as const;
 
 export const marketBrief = {
@@ -82,14 +85,36 @@ export function needsRhizoWorker(capability: string | undefined) {
   return capability === rhizoChat.id || capability === marketBrief.id;
 }
 
+export function scoutbookCheckoutEnabled() {
+  return process.env.TASKROUTE_SCOUTBOOK_TESTNET === "true";
+}
+
 const rhizoEnabled = process.env.TASKROUTE_RHIZO_TESTNET === "true";
-export const capabilities = [marketSnapshot, conditionalMarket, directoryExport, networkExchangeRate, ...(rhizoEnabled ? [rhizoChat, marketBrief] : [])] as const;
+export const capabilities = [marketSnapshot, conditionalMarket, scoutbookFeed, directoryExport, networkExchangeRate, ...(rhizoEnabled ? [rhizoChat, marketBrief] : [])] as const;
+export const lookupComposition = {
+  id: "combined-lookups", networks: capabilityNetworks, requiresPayment: false, maximumSteps: 4,
+} as const;
+
+export const paidComposition = {
+  id: composedWorkId, networks: [paymentNetwork], requiresPayment: true, maximumSteps: 2,
+  dependentTextOperations: ["translate", "summarize"],
+  dependentScoutbookOperation: "summarize",
+} as const;
+
+export const mixedComposition = {
+  id: mixedWorkId, networks: [paymentNetwork], requiresPayment: true, maximumLookups: maxMixedLookups,
+} as const;
+
 export const capabilityResponse = {
   network: paymentNetwork,
   currency: paymentCurrency,
   networks: capabilityNetworks,
   quoteEndpoint: "/api/quote",
+  planEndpoint: "/api/plan",
   discoveryEndpoint: "/api/discovery",
+  lookupComposition,
+  paidComposition,
+  mixedComposition,
   capabilities,
 } as const;
 
@@ -105,8 +130,15 @@ export const capabilityGuides = [{
   title: conditionalMarket.label,
   searchTitle: "Conditional BTC/USD verification | TaskRoute 402",
   searchDescription: conditionalMarket.description,
-  inputs: conditionalMarketExample + " Enter a USD threshold, then choose a deadline and order limit.",
+  inputs: "Enter a BTC/USD threshold, then choose a deadline and order limit.",
   output: "A timestamped Kraken reading and the condition result. Oracle7 is purchased only if the condition passes. The receipt explains what was purchased. It flags disagreement or missing, stale or more than 30 seconds apart observation times for review.",
+}, {
+  capability: scoutbookFeed,
+  title: scoutbookFeed.label,
+  searchTitle: "Open crypto contests and bounties | TaskRoute 402",
+  searchDescription: "Order a short list of sourced crypto contests and bounties with deadlines on Hedera testnet.",
+  inputs: "Ask for open crypto, web3 or blockchain opportunities. This route covers one general list without regional, prize or eligibility filters.",
+  output: "Up to five ranked opportunities with source links, supplier-reported upcoming deadlines, the supplier name, and retrieval time. Check the original listing for eligibility and whether it still accepts entries.",
 }, {
   capability: directoryExport,
   title: directoryExport.label,
@@ -126,7 +158,7 @@ export const capabilityGuides = [{
   title: rhizoChat.label,
   searchTitle: "Rhizo chat on Hedera testnet | TaskRoute 402",
   searchDescription: rhizoChat.description,
-  inputs: "Describe a short writing job, paste a passage of up to 450 characters for a summary or translation, or start with Ask Rhizo: for another text prompt. Use up to 1,000 characters of non-sensitive text. TaskRoute shares your prompt with Rhizo after payment.",
+  inputs: "Ask for a short explanation or draft, paste a passage of up to 450 characters for a summary or translation, or start with Ask Rhizo: for another text prompt. Use up to 1,000 characters of non-sensitive text. TaskRoute shares your prompt with Rhizo after payment.",
   output: "A short text answer and the buyer and supplier transaction references. One response with up to 128 output tokens.",
 }, {
   capability: marketBrief,

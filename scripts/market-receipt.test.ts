@@ -68,6 +68,55 @@ test("receipt distinguishes the initial quote from the recorded supplier and nat
 
 
 
+test("a Scoutbook receipt shows its own deliverable and confirmed native debit", () => {
+  const fixture = {
+    pair: "SCOUTBOOK", supplier_provider: "scoutbook", subcontract_kind: "scoutbook_feed",
+    supplier_cost: "1000000", supplier_spend_atomic: null, supplier_tx: "0.0.7162784-1796450000-123456789",
+    settlement_verified: true,
+  } as const;
+  const details = buyerReceiptDetails(fixture);
+  assert.equal(details.promisedWork, "A source-linked shortlist of open crypto contests and bounties");
+  assert.equal(details.route?.provider, "scoutbook");
+  assert.match(details.route?.reason ?? "", /supplies the listings and their source links/);
+  assert.deepEqual(details.supplierDebit, { amountAtomic: "1000000", asset: "0.0.0" });
+  assert.equal(buyerReceiptDetails({ ...fixture, supplier_cost: "0" }).supplierDebit, undefined);
+  assert.equal(buyerReceiptDetails({ ...fixture, settlement_verified: false }).supplierDebit, undefined);
+});
+
+test("a mixed Scoutbook receipt promises the shortlist and tracks the read-only lookups", () => {
+  const details = buyerReceiptDetails({
+    pair: "SCOUTBOOK", supplier_provider: "scoutbook", subcontract_kind: "mixed_work",
+    supplier_cost: "1000000", supplier_spend_atomic: null, supplier_tx: "0.0.7162784-1796450000-123456789",
+    settlement_verified: true, mixed_lookups: [{ kind: "exchange-rate" }],
+  });
+  assert.match(details.promisedWork ?? "", /Scoutbook shortlist and the requested lookup results/);
+  assert.equal(details.route?.provider, "scoutbook");
+  assert.equal(details.expectedLookupCount, 1);
+  assert.deepEqual(details.supplierDebit, { amountAtomic: "1000000", asset: "0.0.0" });
+});
+
+test("Scoutbook and Rhizo quote terms describe two steps without an aggregate supplier payment", () => {
+  const details = buyerReceiptDetails({
+    pair: "COMPOSED", subcontract_kind: "composed_scoutbook", supplier_provider: "scoutbook",
+    supplier_cost: "1400000", supplier_spend_atomic: null, supplier_tx: null, settlement_verified: true,
+  });
+  assert.equal(details.scoutbookComposition, true);
+  assert.match(details.promisedWork ?? "", /Scoutbook shortlist and a Rhizo briefing/);
+  assert.equal(details.supplierDebit, undefined);
+  assert.equal(details.route, undefined);
+});
+
+test("an independent shortlist receipt promises the two results without a handoff claim", () => {
+  const details = buyerReceiptDetails({
+    pair: "COMPOSED", subcontract_kind: "composed_independent_scoutbook", supplier_provider: "oracle7",
+    supplier_cost: "1400000", supplier_spend_atomic: null, supplier_tx: null, settlement_verified: true,
+  });
+  assert.equal(details.scoutbookComposition, true);
+  assert.equal(details.scoutbookCompositionIndependent, true);
+  assert.equal(details.promisedWork, "Two requested outputs, including a source-linked Scoutbook shortlist");
+  assert.equal(details.supplierDebit, undefined);
+});
+
 test("exports decimal USD and keeps missing or invalid source times distinct", () => {
   const snapshot = marketSnapshotData([
     "BTC-USD market snapshot", "Reported price: $60,002.015", "Supplier: Oracle7",

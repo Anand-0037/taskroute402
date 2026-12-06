@@ -3,12 +3,13 @@ import { catalogTaskQuery } from "./catalog";
 
 const common = /\b(?:a|an|any|api|apis|app|apps|can|could|does|find|for|get|give|has|i|in|is|it|its|look|me|my|of|on|please|provider|search|service|services|someone|something|that|the|to|tool|up|want|which|who|with|would|you|need|hedera|testnet|mainnet|x402)\b/gi;
 const capabilities = [
-  { intent: /\b(?:transcrib\w*|transcript\w*|speech[\s-]+to[\s-]+text|stt)\b|\b(?:audio|recording)\b.{0,35}\b(?:text|captions)\b/i, terms: ["transcription", "speech to text"] },
+  { intent: /\b(?:transcrib\w*|transcript\w*|speech[\s-]+to[\s-]+text|stt)\b|\b(?:audio|recording)\b.{0,35}\b(?:text|captions|words)\b/i, terms: ["transcription", "speech to text"] },
   { intent: /\b(?:read aloud|narrat\w*|voiceovers?|text[\s-]+to[\s-]+speech|tts)\b/i, terms: ["text to speech", "voiceover"] },
   { intent: /\b(?:what.{0,20}worth|price|prices|snapshot|trading at|market data)\b/i, terms: ["price", "market data"] },
   { intent: /\b(?:chat|llm|language model|inference|completions?)\b/i, terms: ["chat completion", "inference"] },
   { intent: /\b(?:search the web|web search|public sources|search online|search api)\b/i, terms: ["web search", "search"] },
   { intent: /\b(?:image generation|draw|illustrat\w*|logos?|vector graphics?|svg)\b/i, terms: ["image", "svg"] },
+  { intent: /\b(?:ugc|video generation|product video|text[\s-]+to[\s-]+video|video creation)\b/i, terms: ["video generation", "product video"] },
   { intent: /\b(?:ocr|extract text|scan.{0,15}document|read.{0,15}pdf)\b/i, terms: ["ocr", "document extraction"] },
 ];
 

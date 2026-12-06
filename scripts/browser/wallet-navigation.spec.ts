@@ -33,3 +33,13 @@ test("checkout guide explains recovery after closing a tab", async ({ page }) =>
   await page.getByText("Recover a payment", { exact: true }).click();
   await expect(page.getByText(/same TaskRoute web address in the same browser profile on the same device within 24 hours/)).toBeVisible();
 });
+
+test("docs lead with a public unsigned quickstart on a narrow screen", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 850 });
+  await page.goto("/docs");
+  const quickstart = page.getByRole("region", { name: "Try TaskRoute without a wallet" });
+  await expect(quickstart.getByText(/curl -sS/)).toContainText("https://taskroute402.0xpay.fun/api/quote");
+  await expect(quickstart.getByText(/stop before checkout/)).toBeVisible();
+  await expect(page.getByRole("link", { name: "Open supplier search" })).toHaveAttribute("href", "/capabilities/x402-directory#catalog-search-title");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});

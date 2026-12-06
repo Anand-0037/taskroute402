@@ -1,12 +1,17 @@
+import { isScoutbookTask, scoutbookFeed } from "../lib/scoutbook-task";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { AccountId, Hbar, PrivateKey, TransactionId, TransferTransaction } from "@hiero-ledger/sdk";
 import { x402Client, x402HTTPClient } from "@x402/core/client";
-import { isCapabilityNetwork, marketBrief, marketSnapshot, rhizoChat } from "../lib/capabilities";
+import { isCapabilityNetwork, lookupComposition, marketBrief, marketSnapshot, rhizoChat, type CapabilityNetwork } from "../lib/capabilities";
 import { conditionalMarketId, evaluateConditionalDelivery, matchesConditionalPolicy, parseConditionalPolicy,
   readConditionalPolicy, type ConditionalPolicy } from "../lib/conditional-market";
+import { mixedLookupsMatch, mixedWorkId } from "../lib/mixed-work";
+import { composedWorkId } from "../lib/composed-work";
+import { catalogHttpsUrl } from "../lib/catalog-listing";
+import { isFreeLookup, mayNeedOrderBudget, requestKind, requestNetworkHint, splitLookupRequest, splitTaskCommands, usesTextSupplier } from "../lib/request-kind";
 import { saveOrderReceipt } from "./order-receipt";
 
 const network = "hedera:testnet";
@@ -53,9 +58,138 @@ async function result(response: Response, action: string) {
   return response.json();
 }
 
+async function discoverCapabilities(origin: URL) {
+  const guide = await request(new URL("/llms.txt", origin));
+  if (!guide.ok) throw Error("Could not read /llms.txt.");
+  const listedApi = /^\s*-\s+\[Capabilities API\]\(([^()\s]+)\)/m.exec(await guide.text())?.[1];
+  if (!listedApi) throw Error("The assistant guide does not list a capability API.");
+  const catalog = await result(await request(ownUrl(listedApi, origin)), "Capability discovery");
+  if (catalog.network !== network || catalog.currency !== "HBAR" || !Array.isArray(catalog.capabilities)) {
+    throw Error("Expected a Hedera testnet capability catalog.");
+  }
+  return catalog;
+}
+
+function listedCapability(catalog: { capabilities: { id: string; availability?: string; requiresPayment: boolean; networks?: string[] }[];
+  lookupComposition?: { id: string; requiresPayment: boolean; networks?: string[] };
+  paidComposition?: { id: string; requiresPayment: boolean; networks?: string[]; availability?: string };
+  mixedComposition?: { id: string; requiresPayment: boolean; networks?: string[]; availability?: string } }, id: string) {
+  return catalog.capabilities.find(entry => entry?.id === id) ??
+    (id === lookupComposition.id && catalog.lookupComposition?.id === id
+      ? { ...catalog.lookupComposition, availability: "free_lookup" }
+      : id === composedWorkId && catalog.paidComposition?.id === id ? catalog.paidComposition :
+        id === mixedWorkId && catalog.mixedComposition?.id === id ? catalog.mixedComposition : undefined);
+}
+
+async function proposePlan(origin: URL, requestedNetwork: CapabilityNetwork, task: string, allowExternal: boolean) {
+  const catalog = await discoverCapabilities(origin);
+  if (typeof catalog.planEndpoint !== "string") throw Error("This TaskRoute deployment has no assisted planner.");
+  const response = await post(ownUrl(catalog.planEndpoint, origin), { task, network: requestedNetwork, allowExternal });
+  const reply = await response.json();
+  if (reply?.kind === "proposed") {
+    const plan = reply.plan;
+    const capability = listedCapability(catalog, plan?.capabilityId);
+    if (!response.ok || !capability || plan.version !== 1 || plan.network !== requestedNetwork ||
+        capability.requiresPayment !== plan.paid || typeof plan.task !== "string" || !plan.task.trim() ||
+        !Array.isArray(capability.networks) || !capability.networks.includes(requestedNetwork)) {
+      throw Error("The planner returned a workload outside the selected network or catalog.");
+    }
+  } else if (!["clarify", "unsupported", "unavailable"].includes(reply?.kind) || typeof reply.message !== "string") {
+    throw Error("The planning API returned an invalid response.");
+  }
+  console.log(JSON.stringify(reply, null, 2));
+  if (!response.ok) process.exitCode = 1;
+}
+
+async function readQuote(response: Response) {
+  if (response.ok) return response.json();
+  if (response.status === 429 || response.status === 503) {
+    const body = await response.json().catch(() => null);
+    if (body?.kind === "unavailable" && typeof body.message === "string") throw Error(body.message.replace(/[\x00-\x1f\x7f]/g, " "));
+  }
+  throw Error("Quote failed (HTTP " + response.status + ").");
+}
+
 function checkoutUrl(origin: URL, id: string) {
   if (typeof id !== "string" || !uuid.test(id)) throw Error("Invalid quote or order ID.");
   return new URL("/api/checkout/" + id, origin);
+}
+
+function quotedCapability(quoted: { capabilityId?: string; capability?: string }) {
+  // Older deployments included a title in place of the stable capability ID.
+  return quoted.capabilityId ??
+    (typeof quoted.capability === "string" && /^[A-Z0-9]+-USD market snapshot$/.test(quoted.capability) ? marketSnapshot.id
+      : quoted.capability === "Rhizo chat" ? rhizoChat.id : undefined);
+}
+
+function checkedQuote(origin: URL, quote: { id: string; amount: string; network: string; currency: string;
+  expiresAt: string; checkoutPath: string }, cap: bigint) {
+  const checkout = checkoutUrl(origin, quote.id);
+  const amount = tinybars(quote.amount);
+  if (quote.network !== network || quote.currency !== "HBAR" || amount > cap ||
+      !(Date.parse(quote.expiresAt) > Date.now()) || ownUrl(quote.checkoutPath, origin).href !== checkout.href) {
+    throw Error("Quote is expired, outside the payment cap, or incompatible with testnet checkout.");
+  }
+  return { checkout, amount };
+}
+
+function readSupplierDiscovery(value: unknown, requestedNetwork: CapabilityNetwork) {
+  const invalid = () => Error("The supplier shortlist did not match the selected network or its response contract.");
+  if (!value || typeof value !== "object") throw invalid();
+  const { network, state, partial, steps } = value as Record<string, unknown>;
+  if (network !== requestedNetwork || (state !== "available" && state !== "unavailable") ||
+      typeof partial !== "boolean" || !Array.isArray(steps) || steps.length > 4) throw invalid();
+  const checked = steps.map(step => {
+    const { query, offers, listings } = step ?? {};
+    if (typeof query !== "string" || !Number.isSafeInteger(offers) || offers < 0 ||
+        !Array.isArray(listings) || listings.length > Math.min(offers, 3)) throw invalid();
+    return { query, offers, listings: listings.map(listing => {
+      const { name, description, price, endpoint, source } = listing ?? {};
+      if (typeof name !== "string" || typeof description !== "string" || typeof price !== "string" ||
+          typeof endpoint !== "string" || !catalogHttpsUrl(endpoint) || typeof source !== "string") throw invalid();
+      return { name, description, endpoint, price, source };
+    }) };
+  });
+  return { network, state, partial, steps: checked };
+}
+
+async function checkFreeFormOutcome(origin: URL, selected: CapabilityNetwork, task: string, maxHbar?: string) {
+  const cap = maxHbar === undefined ? undefined : tinybars(maxHbar);
+  const catalog = await discoverCapabilities(origin);
+  const quoted = await readQuote(await post(ownUrl(catalog.quoteEndpoint, origin), {
+    task, network: selected, ...(maxHbar !== undefined && { maxPrice: maxHbar, deadline: "hour" }),
+  }));
+  const message = typeof quoted.message === "string" ? quoted.message : "No payable quote was returned.";
+  if ((quoted.network !== undefined && quoted.network !== selected) || (quoted.quote !== undefined && quoted.kind !== "matched")) {
+    throw Error("The result did not match the selected network or its response contract.");
+  }
+  if (quoted.kind === "clarify" || quoted.kind === "unavailable") {
+    const supplierDiscovery = quoted.supplierDiscovery === undefined
+      ? undefined : readSupplierDiscovery(quoted.supplierDiscovery, selected);
+    console.log(JSON.stringify({ kind: quoted.kind, network: selected, checkoutAvailable: false, message,
+      alternatives: quoted.alternatives, work: quoted.work, supplierDiscovery,
+      requiresTestnetConfirmation: quoted.requiresTestnetConfirmation === true || undefined }, null, 2));
+    return;
+  }
+  const capability = quotedCapability(quoted);
+  const supported = capability ? listedCapability(catalog, capability) : undefined;
+  const expected = parseConditionalPolicy(task);
+  if (!supported?.requiresPayment || !supported.networks?.includes(selected) ||
+      (quoted.kind !== "matched" && quoted.kind !== "budget") ||
+      ((capability === conditionalMarketId || expected || quoted.conditionalPolicy) &&
+        (!expected || capability !== conditionalMarketId || !matchesConditionalPolicy(expected, quoted.conditionalPolicy)))) {
+    throw Error("The API did not return a supported quote for this request.");
+  }
+  if (quoted.quote) {
+    if (selected !== network || cap === undefined) throw Error("A payable quote requires a testnet request with a payment cap.");
+    checkedQuote(origin, quoted.quote, cap);
+    console.log(JSON.stringify({ capability, quote: quoted.quote, freshnessNote: quoted.freshnessNote,
+      conditionalPolicy: quoted.conditionalPolicy }, null, 2));
+  } else {
+    console.log(JSON.stringify({ capability, kind: quoted.kind, checkoutAvailable: false, estimatedTotal: quoted.estimatedTotal,
+      supplierPrice: quoted.supplierPrice, buyerCap: quoted.buyerCap, conditionalPolicy: quoted.conditionalPolicy,
+      freshnessNote: quoted.freshnessNote, work: quoted.work, alternatives: quoted.alternatives, message }, null, 2));
+  }
 }
 
 async function readPrivateFile(path: string) {
@@ -67,12 +201,15 @@ async function readPrivateFile(path: string) {
   }
 }
 
-type SubcontractStep = { position: number; status?: string; amount?: string; budget?: string; transaction?: string };
+type SubcontractStep = { position: number; status?: string; amount?: string; budget?: string; transaction?: string; provider?: string; label?: string; inputSource?: "prior_text" };
 
 function readSubcontractSteps(input: unknown): SubcontractStep[] | undefined {
   if (!Array.isArray(input)) return undefined;
   return input.filter(step => step?.position === 1 || step?.position === 2).map(step => ({
     position: step.position,
+    provider: step.provider === "oracle7" || step.provider === "rhizo" || step.provider === "scoutbook" ? step.provider : undefined,
+    label: typeof step.label === "string" && step.label.length <= 160 ? step.label : undefined,
+    inputSource: step.inputSource === "prior_text" ? step.inputSource : undefined,
     status: typeof step.status === "string" ? step.status : undefined,
     amount: typeof step.amount === "string" && positiveAtomic.test(step.amount) ? step.amount : undefined,
     budget: typeof step.budget === "string" && positiveAtomic.test(step.budget) ? step.budget : undefined,
@@ -92,13 +229,30 @@ async function poll(origin: URL, id: string, token: string, expectedCapability?:
     if (expectedCapability && order.capabilityId && order.capabilityId !== expectedCapability) {
       throw Error("The order receipt does not match the requested capability.");
     }
+    if (order.status === "delivered" && (order.capabilityId === mixedWorkId || expectedCapability === mixedWorkId)) {
+      const lookups = order.result?.lookupResults;
+      const plan = Array.isArray(lookups) ? lookups.map(item => item?.kind === "exchange-rate" ? { kind: item.kind }
+        : { kind: item?.kind, query: item?.query }) : null;
+      if (!mixedLookupsMatch(plan, lookups) || typeof order.supplierTransaction !== "string" || !debitReference.test(order.supplierTransaction)) {
+        throw Error("The receipt is missing a supported lookup result or the confirmed supplier transaction.");
+      }
+    }
     const subcontractSteps = readSubcontractSteps(order.subcontractSteps);
-    if (order.status === "delivered" && (order.capabilityId === marketBrief.id || expectedCapability === marketBrief.id || subcontractSteps)) {
+    const composed = order.capabilityId === composedWorkId || expectedCapability === composedWorkId;
+    if (order.status === "delivered" && (composed || order.capabilityId === marketBrief.id || expectedCapability === marketBrief.id || subcontractSteps)) {
       const complete = subcontractSteps?.filter(step => step.status === "confirmed" && step.transaction &&
         step.amount && step.budget && BigInt(step.amount) <= BigInt(step.budget));
-      if (complete?.length !== 2 || subcontractSteps?.length !== 2 ||
-          new Set(complete.map(step => step.position)).size !== 2 || new Set(complete.map(step => step.transaction)).size !== 2) {
-        throw Error("The delivered market brief is missing distinct confirmed supplier payments.");
+      const first = complete?.find(step => step.position === 1);
+      const second = complete?.find(step => step.position === 2);
+      const foundScoutbook = first?.provider === "scoutbook" || second?.provider === "scoutbook";
+      if (complete?.length !== 2 || subcontractSteps?.length !== 2 || !first || !second ||
+          first.transaction === second.transaction ||
+          (foundScoutbook && (!composed || (first.provider === "scoutbook" && second.provider === "scoutbook") ||
+            (second.inputSource === "prior_text" && (first.provider !== "scoutbook" || second.provider !== "rhizo")))) ||
+          (composed && (!first.provider || !second.provider || !first.label || !second.label || first.inputSource !== undefined ||
+            (second.inputSource === "prior_text" && (second.provider !== "rhizo" ||
+              (first.provider !== "rhizo" && first.provider !== "scoutbook")))))) {
+        throw Error("The delivered work is missing distinct confirmed supplier payments.");
       }
     }
     if (order.status === "delivered" && (order.capabilityId === conditionalMarketId || expectedCapability === conditionalMarketId)) {
@@ -158,8 +312,9 @@ async function submit(origin: URL, attempt: PaymentAttempt, paymentFile: string,
 
 async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
-    url: { type: "string" }, capability: { type: "string", default: "market-snapshot" }, network: { type: "string" },
+    url: { type: "string" }, capability: { type: "string" }, network: { type: "string" },
     "max-hbar": { type: "string" }, challenge: { type: "boolean" }, pay: { type: "boolean" },
+    plan: { type: "boolean" }, "allow-external-planning": { type: "boolean" },
     "payment-file": { type: "string" }, receipt: { type: "string" }, "expected-condition": { type: "string" },
   } });
   const origin = new URL(values.url ?? "http://127.0.0.1:3000");
@@ -167,8 +322,19 @@ async function main() {
       (origin.protocol !== "https:" && !(origin.protocol === "http:" && ["127.0.0.1", "localhost"].includes(origin.hostname)))) {
     throw Error("Use an HTTPS origin or an HTTP loopback origin.");
   }
-  const requestedNetwork = values.network ?? network;
-  if (!isCapabilityNetwork(requestedNetwork)) throw Error("Choose hedera:testnet or hedera:mainnet.");
+  const selectedNetwork = values.network ?? network;
+  if (!isCapabilityNetwork(selectedNetwork)) throw Error("Choose hedera:testnet or hedera:mainnet.");
+  let requestedNetwork: CapabilityNetwork = selectedNetwork;
+  if (values["allow-external-planning"] && !values.plan) throw Error("Use --allow-external-planning only with --plan.");
+  if (values.plan) {
+    if (values.pay || values.challenge || values.receipt || values["payment-file"] ||
+        values["expected-condition"] || values["max-hbar"]) {
+      throw Error("Review the plan before running a separate quote or checkout command.");
+    }
+    const task = positionals.join(" ").trim();
+    if (!task) throw Error("Provide the task to plan.");
+    return proposePlan(origin, requestedNetwork, task, values["allow-external-planning"] === true);
+  }
   if (values.receipt) {
     if (requestedNetwork !== network) throw Error("Order receipts use Hedera testnet.");
     if (values.pay || values.challenge || positionals.length) throw Error("Use --receipt by itself to resume read-only polling.");
@@ -193,9 +359,32 @@ async function main() {
   }
   if (values["expected-condition"] !== undefined) throw Error("Use --expected-condition with --receipt.");
   const task = positionals.join(" ");
-  const capability = values.capability;
-  const free = capability === "x402-directory" || capability === "network-exchange-rate";
-  if (!task) throw Error("Provide a quoted task string.");
+  const lookups = splitLookupRequest(task);
+  const independent = splitTaskCommands(task);
+  const composed = independent?.length === 2 && independent.every(step => step.kind === "order") &&
+    independent.some(step => mayNeedOrderBudget(step.command));
+  const mixed = lookups?.filter(step => !isFreeLookup(step.kind));
+  const composition = lookups?.every(step => isFreeLookup(step.kind)) ? lookupComposition.id
+    : mixed?.length === 1 && mayNeedOrderBudget(mixed[0].command) ? mixedWorkId : composed ? composedWorkId : undefined;
+  if (!task.trim()) throw Error("Provide a quoted task string.");
+  const inferredReadOnly = values.capability === undefined && !values.pay && !values.challenge && !values["payment-file"];
+  const inferredKind = inferredReadOnly && !composition ? requestKind(task) : undefined;
+  const freeCapability = inferredKind === "catalog" ? "x402-directory" : inferredKind === "exchange-rate" ? "network-exchange-rate" : undefined;
+  if (inferredReadOnly && values.network === undefined) {
+    const namedNetwork = requestNetworkHint(task);
+    if (namedNetwork === "both") throw Error("Choose one Hedera network per request.");
+    requestedNetwork = namedNetwork ?? network;
+  }
+  if (inferredReadOnly && composition && composition !== lookupComposition.id && values["max-hbar"] === undefined) {
+    return checkFreeFormOutcome(origin, requestedNetwork, task);
+  }
+  const scoutbookCapability = isScoutbookTask(task) ? scoutbookFeed.id : undefined;
+  if (inferredReadOnly && !composition && !freeCapability && (!values["max-hbar"] || requestedNetwork !== network ||
+      !mayNeedOrderBudget(task) || usesTextSupplier(task) || parseConditionalPolicy(task))) {
+    return checkFreeFormOutcome(origin, requestedNetwork, task, values["max-hbar"]);
+  }
+  const capability = values.capability ?? composition ?? freeCapability ?? scoutbookCapability ?? marketSnapshot.id;
+  const free = capability === "x402-directory" || capability === "network-exchange-rate" || capability === lookupComposition.id;
   const expectedPolicy = capability === conditionalMarketId ? parseConditionalPolicy(task) : null;
   if (free && (values.pay || values.challenge || values["payment-file"])) {
     throw Error("Free discovery does not use --pay, --challenge, or --payment-file.");
@@ -229,26 +418,44 @@ async function main() {
     }
   }
 
-  const guide = await request(new URL("/llms.txt", origin));
-  if (!guide.ok) throw Error("Could not read /llms.txt.");
-  const listedApi = /^\s*-\s+\[Capabilities API\]\(([^()\s]+)\)/m.exec(await guide.text())?.[1];
-  if (!listedApi) throw Error("The assistant guide does not list a capability API.");
-  const catalog = await result(await request(ownUrl(listedApi, origin)), "Capability discovery");
-  if (catalog.network !== network || catalog.currency !== "HBAR" || !Array.isArray(catalog.capabilities)) {
-    throw Error("Expected a Hedera testnet capability catalog.");
-  }
-  const supported = catalog.capabilities.find((entry: { id?: string } | null) => entry?.id === capability);
+  const catalog = await discoverCapabilities(origin);
+  const supported = listedCapability(catalog, capability);
   if (!supported || (Array.isArray(supported.networks) && !supported.networks.includes(requestedNetwork))) {
     throw Error("Requested capability is unavailable on the selected network.");
   }
-  const quoted = await result(await post(ownUrl(catalog.quoteEndpoint, origin), free
+  const scoutbookMixed = capability === mixedWorkId && mixed?.length === 1 && isScoutbookTask(mixed[0].command);
+  const scoutbookWithMarket = capability === composedWorkId && independent?.length === 2 &&
+    independent.some(step => isScoutbookTask(step.command)) && independent.every(step =>
+      isScoutbookTask(step.command) || (!step.dependent && mayNeedOrderBudget(step.command) && !usesTextSupplier(step.command) &&
+        !/^(?:summari[sz]e|translate)\b/i.test(step.command)));
+  const specializedReady = scoutbookWithMarket && catalog.paidComposition?.scoutbookMarketAvailability === "checkout_ready";
+  const isPreviewOnly = scoutbookMixed ? catalog.mixedComposition?.scoutbookAvailability !== "checkout_ready"
+    : supported.availability === "preview_only" && !specializedReady;
+  if (isPreviewOnly && (values.pay || values.challenge)) {
+    throw Error("This capability is preview only. Request an estimate without --pay or --challenge.");
+  }
+  const quoted = await readQuote(await post(ownUrl(catalog.quoteEndpoint, origin), free
     ? { task, network: requestedNetwork }
-    : { task, network: requestedNetwork, maxPrice: values["max-hbar"], deadline: "hour" }), "Quote");
+    : { task, network: requestedNetwork, maxPrice: values["max-hbar"], deadline: "hour" }));
   if (quoted.kind === "clarify" && !values.pay && !values.challenge) {
     console.log(JSON.stringify({ kind: "clarify", message: quoted.message, alternatives: quoted.alternatives ?? [] }, null, 2));
     return;
   }
   if (free) {
+    if (capability === lookupComposition.id) {
+      if (quoted.kind !== "combined" || quoted.network !== requestedNetwork || quoted.quote !== undefined ||
+          typeof quoted.complete !== "boolean" || !Array.isArray(quoted.results) || !lookups ||
+          quoted.results.length !== lookups.length || !quoted.results.every(({ task, result }: {
+            task: string; result: { kind: string; network?: string; quote?: unknown };
+          }, index: number) => task === lookups[index].task && result && result.quote === undefined &&
+            (result.kind === "unavailable" ? !quoted.complete : result.network === requestedNetwork &&
+              (lookups[index].kind === "catalog" ? ["catalog", "catalog-search"].includes(result.kind) : result.kind === lookups[index].kind)))) {
+        throw Error("The API did not return the requested combined results.");
+      }
+      console.log(JSON.stringify({ ...quoted, capability }, null, 2));
+      if (!quoted.complete) process.exitCode = 1;
+      return;
+    }
     const valid = capability === "network-exchange-rate"
       ? quoted.kind === "exchange-rate" && typeof quoted.usdPerHbar === "string" &&
         typeof quoted.source === "string" && Date.parse(quoted.expiresAt) > Date.now()
@@ -263,11 +470,7 @@ async function main() {
   const quote = quoted.quote;
   const message = typeof quoted.message === "string" ? quoted.message : "No payable quote was returned.";
   if (quoted.kind !== "matched" && quoted.kind !== "budget") throw Error(message);
-  // Older deployments used these titles before the quote contract carried a stable capability ID.
-  const returnedCapability = quoted.capabilityId ??
-    (typeof quoted.capability === "string" && /^[A-Z0-9]+-USD market snapshot$/.test(quoted.capability) ? marketSnapshot.id
-      : quoted.capability === "Rhizo chat" ? rhizoChat.id : undefined);
-  if (returnedCapability !== capability) throw Error("The quote does not match the requested capability.");
+  if (quotedCapability(quoted) !== capability) throw Error("The quote does not match the requested capability.");
   if (capability === conditionalMarketId && (!expectedPolicy || !matchesConditionalPolicy(expectedPolicy, quoted.conditionalPolicy))) {
     throw Error("The quote does not match the buyer's original threshold.");
   }
@@ -277,12 +480,7 @@ async function main() {
       supplierPrice: quoted.supplierPrice, buyerCap: quoted.buyerCap, freshnessNote: quoted.freshnessNote, conditionalPolicy: quoted.conditionalPolicy, work: quoted.work, alternatives: quoted.alternatives, message }, null, 2));
     return;
   }
-  const checkout = checkoutUrl(origin, quote.id);
-  const amount = tinybars(quote.amount);
-  if (quote.network !== network || quote.currency !== "HBAR" || amount > cap ||
-      !(Date.parse(quote.expiresAt) > Date.now()) || ownUrl(quote.checkoutPath, origin).href !== checkout.href) {
-    throw Error("Quote is expired, outside the payment cap, or incompatible with testnet checkout.");
-  }
+  const { checkout, amount } = checkedQuote(origin, quote, cap);
   console.log(JSON.stringify({ capability, quote, freshnessNote: quoted.freshnessNote, conditionalPolicy: quoted.conditionalPolicy }, null, 2));
   if (!values.pay && !values.challenge) return;
   if (!accountPattern.test(buyer)) throw Error("Set HEDERA_BUYER_ACCOUNT_ID to request a testnet challenge.");

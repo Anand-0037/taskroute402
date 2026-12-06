@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { verifyMessage } from "ethers";
-import { evmAddress, evmChain, evmHash, evmIntentMessage, evmPaymentData } from "@/lib/evm-checkout";
-import { accessToken, findEvmIntent, findOrder, publicOrderStatus, recordEvmPayment, reserveCheckout } from "./orders";
+import { evmAddress, evmChain, evmHash, evmIntentMessage, evmPaymentData } from "../lib/evm-checkout";
+import { accessToken, checkoutIntakePaused, CheckoutPaused,
+  findEvmIntent, findOrder, publicOrderStatus, recordEvmPayment, reserveCheckout } from "./orders";
 import { krakenAvailable } from "./kraken";
 import { readBoundedJson } from "./request-json";
 import { orderWorkerReady } from "./worker-readiness";
@@ -20,6 +21,10 @@ async function mirrorGet(path: string) {
 
 function reply(body: object, status = 200) {
   return Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
+}
+
+export function evmCheckoutPaused() {
+  return reply({ message: "New checkout is paused. Existing MetaMask payments can still be recovered." }, 503);
 }
 
 function receipt(order: NonNullable<Awaited<ReturnType<typeof findOrder>>>) {
@@ -51,6 +56,7 @@ export async function evmPaymentTerms(id: string) {
   if (order.status !== "quoted" || order.expires_at.getTime() <= Date.now()) {
     return reply({ message: "Find services again for a fresh quote." }, 410);
   }
+  if (await checkoutIntakePaused(order.pay_to)) return evmCheckoutPaused();
   if (!await orderWorkerReady(order)) {
     return reply({ message: "Fulfillment is offline. No payment was requested." }, 503);
   }
@@ -71,6 +77,7 @@ export async function evmCheckout(request: Request, id: string) {
     if (order.status !== "quoted" || order.expires_at.getTime() <= Date.now()) {
       return reply({ message: "Find services again for a fresh quote." }, 410);
     }
+    if (await checkoutIntakePaused(order.pay_to)) return evmCheckoutPaused();
     const intent = validEvmPreparation(id, order.amount, body);
     if (!intent) return reply({ message: "Confirm the checkout preparation signature in the paying wallet." }, 400);
     if (!await orderWorkerReady(order)) {
@@ -93,8 +100,13 @@ export async function evmCheckout(request: Request, id: string) {
     if (order.subcontract_kind === "conditional_market" && !await krakenAvailable()) {
       return reply({ message: "Kraken is temporarily unavailable. No payment was requested." }, 503);
     }
-    if (!await reserveCheckout(order, "evm", intent)) {
-      return reply({ message: "No checkout was reserved. Finish any pending payment or try a fresh quote in a few minutes." }, 409);
+    try {
+      if (!await reserveCheckout(order, "evm", intent)) {
+        return reply({ message: "No checkout was reserved. Finish any pending payment or try a fresh quote in a few minutes." }, 409);
+      }
+    } catch (error) {
+      if (error instanceof CheckoutPaused) return evmCheckoutPaused();
+      throw error;
     }
     const reserved = await findEvmIntent(id);
     if (!reserved?.treasury_hold_until || reserved.treasury_hold_until.getTime() <= Date.now()) {
@@ -121,7 +133,9 @@ export async function evmCheckout(request: Request, id: string) {
   }
   const payment = await mirrorGet("/contracts/results/" + hash);
   const recorded = await recordIndexedDeposit(order, payment, hash, proof, intent.evm_buyer);
-  if ("error" in recorded) return reply({ message: recorded.error }, recorded.status);
+  if ("error" in recorded) return reply({ message: recorded.error,
+    ...("paymentState" in recorded && { paymentState: recorded.paymentState }),
+  }, recorded.status);
   const paid = recorded.paid;
   if (paid.kind === "unmatched") {
     return reply({
@@ -136,7 +150,9 @@ export async function evmCheckout(request: Request, id: string) {
 async function recordIndexedDeposit(order: NonNullable<Awaited<ReturnType<typeof findOrder>>>, payment: Awaited<ReturnType<typeof mirrorGet>>,
   hash: string, proof: string, preparedAddress: string | null, expectedTransaction?: string) {
   if (!payment) return { error: "Hedera is indexing the payment.", status: 425 } as const;
-  if (typeof payment.hash !== "string" || payment.hash.toLowerCase() !== hash || payment.result !== "SUCCESS" || payment.status !== "0x1" ||
+  const reverted = payment.result === "CONTRACT_REVERT_EXECUTED" && payment.status === "0x0";
+  const succeeded = payment.result === "SUCCESS" && payment.status === "0x1";
+  if (typeof payment.hash !== "string" || payment.hash.toLowerCase() !== hash || (!succeeded && !reverted) ||
       payment.child !== false || payment.chain_id !== evmChain || String(payment.amount) !== order.amount ||
       payment.function_parameters !== evmPaymentData(order.id, proof) ||
       typeof payment.from !== "string" || !evmAddress.test(payment.from) || !evmAddress.test(payment.to ?? "") ||
@@ -160,16 +176,30 @@ async function recordIndexedDeposit(order: NonNullable<Awaited<ReturnType<typeof
     return { error: "Hedera is indexing the payment.", status: 425 } as const;
   }
   const matches = records.transactions.filter((item: { name?: string; result?: string; nonce?: number; consensus_timestamp?: string }) =>
-    item.name === "ETHEREUMTRANSACTION" && item.result === "SUCCESS" && item.nonce === 0 &&
+    item.name === "ETHEREUMTRANSACTION" && item.result === payment.result && item.nonce === 0 &&
     item.consensus_timestamp === payment.timestamp);
   const [tx] = matches;
   if (matches.length !== 1 || (expectedTransaction && tx?.transaction_id !== expectedTransaction)) {
     return { error: "Hedera did not confirm the exact indexed transaction.", status: 422 } as const;
   }
   if (!/^0[.]0[.][1-9][0-9]*$/.test(buyer.account) || buyer.account === order.pay_to || buyer.account === order.fee_payer ||
-      seller.evm_address?.toLowerCase() !== payment.to.toLowerCase() ||
-      !/^0[.]0[.]\d+-\d+-\d+$/.test(tx?.transaction_id ?? "") || !Array.isArray(tx.transfers) ||
-      !tx.transfers.some((transfer: { account: string; amount: number }) =>
+      seller.account !== order.pay_to || seller.evm_address?.toLowerCase() !== payment.to.toLowerCase() ||
+      !/^0[.]0[.]\d+-\d+-\d+$/.test(tx?.transaction_id ?? "") || !Array.isArray(tx.transfers)) {
+    return { error: "Hedera did not confirm the buyer and seller transfer.", status: 422 } as const;
+  }
+  if (reverted) {
+    // Keep the original lease to reconcile any distinct deposit. Only this identified hash failed.
+    const noSellerCredit = tx.transfers.every((transfer: { account?: unknown; amount?: unknown } | null) =>
+      typeof transfer?.account === "string" &&
+      (transfer.account !== order.pay_to || (typeof transfer.amount === "number" &&
+        Number.isSafeInteger(transfer.amount) && transfer.amount <= 0)));
+    if (preparedAddress && noSellerCredit) {
+      return { error: "Hedera rejected this transfer before paying TaskRoute. Network fees may apply.",
+        status: 422, paymentState: "failed-no-transfer" } as const;
+    }
+    return { error: "Hedera could not establish whether this checkout received payment.", status: 422 } as const;
+  }
+  if (!tx.transfers.some((transfer: { account: string; amount: number }) =>
         transfer.account === order.pay_to && String(transfer.amount) === order.amount) ||
       !tx.transfers.some((transfer: { account: string; amount: number }) =>
         transfer.account === buyer.account && Number.isSafeInteger(transfer.amount) &&

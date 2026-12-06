@@ -1,3 +1,4 @@
+import { scoutbookPayTo, scoutbookTransferMatches } from "./scoutbook";
 import { maximumRefundFee } from "./treasury";
 import { refundRequestTimeoutMs, refundMirrorTimeoutMs, refundRetryBackoffMs } from "./worker-timing";
 import { storeFailedRefund, type FailedRefundEvidence } from "./refund-failures";
@@ -247,10 +248,12 @@ export async function runRefundWorkerOnce(wallet: Wallet, progress = () => {}): 
 export async function reconcileSupplierReview(seller: string, unresolved: UnreconciledSupplier) {
   const record = await readTestnetRecord(unresolved.supplier_tx);
   const isVouch = unresolved.supplier_provider === "vouch";
-  const recipient = unresolved.supplier_provider === "rhizo" ? rhizoPayTo : oracleRecipient;
+  const recipient = unresolved.supplier_provider === "rhizo" ? rhizoPayTo
+    : unresolved.supplier_provider === "scoutbook" ? scoutbookPayTo : oracleRecipient;
   const matched = isVouch ? !!unresolved.supplier_spend_atomic &&
     vouchTransferMatches(record, unresolved.supplier_tx, seller, unresolved.supplier_spend_atomic) :
-    mirrorContainsSupplierTransfer(record, unresolved.supplier_tx, seller, recipient, unresolved.supplier_intent);
+    unresolved.supplier_provider === "scoutbook" ? scoutbookTransferMatches(record, unresolved.supplier_tx, seller, unresolved.supplier_intent)
+      : mirrorContainsSupplierTransfer(record, unresolved.supplier_tx, seller, recipient, unresolved.supplier_intent);
   if (matched) {
     await recordReconciledSupplierDebit(unresolved.id, seller, unresolved.supplier_tx);
     return "confirmed-debit";

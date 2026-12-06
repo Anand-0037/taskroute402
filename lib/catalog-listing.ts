@@ -1,10 +1,11 @@
+import type { scoutbookFeed } from "./scoutbook-task";
 import type { CapabilityNetwork, marketPairs } from "./capabilities";
 
 export type CatalogEvidence = "directory" | "operator-manifest" | "live-challenge";
 export type SourceReference = { name: string; url: string; evidence: CatalogEvidence };
 export type CatalogRequestExample = { method: "GET" } | { method: "POST"; body: string };
 
-export type CatalogOrder = { capability: "market-snapshot"; pair: (typeof marketPairs)[number] } | { capability: "rhizo-chat" };
+export type CatalogOrder = { capability: "market-snapshot"; pair: (typeof marketPairs)[number] } | { capability: "rhizo-chat" | typeof scoutbookFeed.id };
 
 export function catalogResultLinks(network: CapabilityNetwork, query: string) {
   const params = new URLSearchParams({ network, q: query });
@@ -44,11 +45,19 @@ export function catalogPrice(listing: Pick<CatalogListing, "asset" | "network" |
 
 const shellArg = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
 
+export function catalogHttpsUrl(endpoint: string) {
+  try {
+    const url = new URL(endpoint);
+    return url.protocol === "https:" && !url.username && !url.password ? url : null;
+  } catch {
+    return null;
+  }
+}
+
 export function catalogUnsignedCommand(listing: Pick<CatalogListing, "endpoint" | "method" | "requestExample">) {
   const { endpoint, method, requestExample } = listing;
-  const url = URL.parse(endpoint);
-  if (!requestExample || requestExample.method !== method || !url || url.protocol !== "https:" ||
-      url.username || url.password) return null;
+  const url = catalogHttpsUrl(endpoint);
+  if (!requestExample || requestExample.method !== method || !url) return null;
 
   const args = ["curl", "--disable", "--globoff", "--proto '=https'", "--include", "--max-time 15"];
   if (requestExample.method === "POST") {

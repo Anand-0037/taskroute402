@@ -102,6 +102,59 @@ h1, h2, h3, p { margin: 0; }
   text-decoration: underline;
   text-underline-offset: .22em;
 }
+.workspace-example-link { display: flex; width: fit-content; margin-top: 0; }
+.conditional-example {
+  max-width: 43rem;
+  margin-block: 1rem;
+  padding: 1rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.conditional-example h2 { margin: 0; font-size: 1.05rem; line-height: 1.35; }
+.conditional-example p { max-width: none; margin: .45rem 0; font-size: .95rem; }
+.conditional-example-prices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; margin-block: .75rem; }
+.conditional-example-prices button {
+  min-height: 44px;
+  border: 1px solid var(--control-line);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--purple);
+  font-weight: 750;
+}
+.conditional-example-prices button[aria-pressed="true"] { background: var(--green); border-color: var(--control-line); }
+.conditional-example-scale { display: grid; gap: .25rem; text-align: center; font-size: .8rem; color: var(--muted); }
+.conditional-example-track { position: relative; block-size: .875rem; background: var(--lavender); border-radius: 8px; }
+.conditional-example-track::before { content: ""; position: absolute; inset: 0 auto 0 50%; border-left: 1px solid var(--control-line); }
+.conditional-example-track > span {
+  position: absolute;
+  top: 50%;
+  left: 75%;
+  width: .625rem;
+  height: .625rem;
+  background: var(--purple);
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+}
+.conditional-example-scale[data-triggered="true"] .conditional-example-track > span { left: 25%; }
+.conditional-example-outcome {
+  display: grid;
+  min-block-size: 3.7rem;
+  align-content: center;
+  margin-block: .6rem;
+  padding: .45rem .7rem;
+  border-radius: 7px;
+  background: var(--lavender);
+  font-size: .92rem;
+}
+.conditional-example-outcome span { color: var(--muted); font-size: .84rem; }
+.quote-status { min-block-size: 2rem; padding-block-start: .35rem; color: var(--muted); font-size: .88rem; font-weight: 750; }
+@media (prefers-reduced-motion: no-preference) {
+  .conditional-example-track > span { transition: left 260ms ease-out; }
+  .request-result { animation: show-request-result 160ms ease-out; }
+}
+@keyframes show-request-result { from { opacity: 0; } to { opacity: 1; } }
+.conditional-example .conditional-example-note { margin-bottom: 0; color: var(--muted); font-size: .86rem; }
 .primary-button, .outline-button {
   display: inline-flex;
   align-items: center;
@@ -205,6 +258,9 @@ textarea::placeholder, .price-field input::placeholder { color: #725e83; opacity
 }
 .result strong { display: block; margin-bottom: 4px; }
 .result p strong { display: inline; }
+.combined-lookup-results { padding-inline-start: 1.3rem; overflow-wrap: anywhere; }
+.combined-lookup-results > li { padding-block: .75rem; border-bottom: 1px solid var(--line); }
+.combined-lookup-results > li:last-child { border-bottom: 0; }
 .quote-alternatives { display: flex; flex-wrap: wrap; gap: .5rem; margin-block: .75rem; }
 .quote-alternatives .outline-button { min-height: 38px; padding-inline: .75rem; }
 

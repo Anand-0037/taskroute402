@@ -141,7 +141,7 @@ export async function payWithMetaMask(quote: FixedQuote, account: string, persis
   }
   if (await provider.request({ method: "eth_chainId" }) !== evmChain) throw Error("Switch MetaMask to Hedera Testnet.");
   if (expiresAt <= Date.now() + 5000) throw Error("The checkout hold is too close to expiry. Request a new quote.");
-  const pending = { path, body: JSON.stringify({ secret }), header: "" };
+  const pending = { path, body: JSON.stringify({ secret }), header: "", conditionalPolicy: quote.conditionalPolicy };
   // Save the recovery commitment before MetaMask can broadcast, including if its response is lost.
   persist?.(pending);
   try { sessionStorage.setItem(evmAttemptKey, JSON.stringify(pending)); } catch {

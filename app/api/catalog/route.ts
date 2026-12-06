@@ -1,3 +1,4 @@
+import { admitPublicRequest, admissionResponse } from "@/server/public-admission";
 import { isCapabilityNetwork, paymentNetwork } from "@/lib/capabilities";
 import { catalogCsv, searchCatalog } from "@/server/catalog";
 
@@ -11,6 +12,8 @@ export async function GET(request: Request) {
     return Response.json({ message: "Choose a Hedera network and use up to 120 search characters." }, { status: 400, headers });
   }
   if (format !== "json" && format !== "csv") return Response.json({ message: "Choose JSON or CSV." }, { status: 400, headers });
+  const admission = await admitPublicRequest("discovery", request);
+  if (admission.kind !== "allowed") return admissionResponse(admission);
   try {
     if (format === "csv") {
       const result = await catalogCsv(network, query);

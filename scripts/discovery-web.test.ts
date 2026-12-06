@@ -78,3 +78,15 @@ test("distinguishes malformed or oversized provider responses from an empty sear
     state: "unavailable", provider: "github", leads: [],
   });
 });
+
+test("excludes generic lists and labels an explicit Base lead separately", async context => {
+  context.mock.method(globalThis, "fetch", async () => Response.json({ items: [
+    { full_name: "example/awesome-vibe-coded-apps", description: "A list of tools for UGC and x402" },
+    { full_name: "example/ugc-video-api", description: "x402 UGC video generation API on Base mainnet" },
+    { full_name: "example/unrelated", description: "x402 tools for Hedera" },
+  ] }));
+  const result = await searchDiscoveryWeb("ugc creation x402 endpoints", "hedera:testnet");
+  assert.deepEqual(result.leads, [{ url: "https://github.com/example/ugc-video-api", title: "example/ugc-video-api",
+    description: "x402 UGC video generation API on Base mainnet",
+    networkHint: "Base (separate network; page claim unverified)" }]);
+});

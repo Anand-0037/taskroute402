@@ -3,6 +3,7 @@ import { Pool } from "pg";
 import { runSupplierWorkerOnce, workerWallet } from "../server/worker";
 import { pruneUnusedQuotes, recoverStaleFulfillment, redactExpiredChatQuotes } from "../server/orders";
 import { runRefundWorkerOnce } from "../server/refunds";
+import { reportReadinessError } from "../server/readiness-observations";
 import { publishWorkerHeartbeat, retireWorkerHeartbeat, runWorkerHeartbeat } from "../server/worker-readiness";
 import { heartbeatIntervalMs, identityMirrorTimeoutMs, orderDbConnectTimeoutMs, orderDbQueryTimeoutMs,
   orderDbStatementTimeoutMs, workerIdleMs } from "../server/worker-timing";
@@ -42,7 +43,11 @@ async function verifyWorkerIdentity(wallet: ReturnType<typeof workerWallet>) {
     cache: "no-store",
     redirect: "error",
     signal: AbortSignal.timeout(identityMirrorTimeoutMs),
-  }).catch(() => null);
+  }).catch((error: unknown) => {
+    reportReadinessError("worker-identity-mirror", error);
+    return null;
+  });
+  if (response && !response.ok) reportReadinessError("worker-identity-mirror", { code: "HTTP_" + response.status });
   if (!response?.ok) throw new Error("Hedera testnet Mirror Node could not verify the seller account.");
   const account: { account?: unknown; deleted?: unknown; key?: { key?: unknown } } | null =
     await response.json().catch(() => null);
@@ -120,17 +125,17 @@ async function main() {
         if (!once && !heartbeat && !stop.signal.aborted) {
           queueHealthy = true;
           heartbeat = runWorkerHeartbeat(pulse, stop.signal, heartbeatIntervalMs,
-            () => console.error("Could not publish the worker heartbeat."));
+            error => reportReadinessError("worker-heartbeat", error));
         }
         if (!stop.signal.aborted && await runSupplierWorkerOnce(wallet, noteQueueProgress)) console.info("Processed one confirmed testnet order.");
         noteQueueProgress();
         if (!stop.signal.aborted && await runRefundWorkerOnce(wallet, noteQueueProgress)) console.info("Processed one testnet refund or reconciliation.");
         noteQueueProgress();
         queueHealthy = true;
-      } catch {
+      } catch (error) {
         if (once) throw new Error("Could not process the testnet order. Check local order storage.");
         queueHealthy = false;
-        console.error("Order storage could not complete the worker pass. Waiting before checking the queue again.");
+        reportReadinessError("worker-queue", error);
         await pause(4000);
       }
       if (!once && !stop.signal.aborted) await pause(workerIdleMs);

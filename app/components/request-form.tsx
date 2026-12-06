@@ -1,31 +1,38 @@
 "use client";
 
-import { acceptsConditionalTask, type ConditionalPolicy } from "@/lib/conditional-market";
+import { acceptsConditionalTask, conditionalMarketId, matchesConditionalPolicy, parseConditionalPolicy, readConditionalPolicy, type ConditionalPolicy } from "@/lib/conditional-market";
 
 import Link from "next/link";
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
 import { OrderReceipt, type OrderStatus } from "./order-receipt";
 import { CatalogFilter, CatalogListings, CatalogResultActions } from "./catalog-results";
+import { InlineSupplierShortlist, type SupplierDiscoveryResult } from "./inline-supplier-shortlist";
+import type { TaskPlan, TaskPlanResult } from "@/lib/task-plan";
 import type { CatalogListing } from "@/lib/catalog-listing";
 import { openWallet, useWallet } from "@/lib/wallet-session";
 import { estimateMetaMaskTotal, MetaMaskPaymentDeclined, payWithMetaMask } from "@/lib/metamask";
 import { evmHash } from "@/lib/evm-checkout";
 import { signCheckout, type FixedQuote } from "@/lib/wallet-payment";
-import { backupCheckout, forgetCheckout, receiptPollDelay, remainingQuoteSeconds, restoreBackup, evmAttemptKey, maxReceiptBytes, orderAccess, orderAccessKey, parseOrderReceipt, pendingNativeKey, restoreCheckout, type OrderAccess } from "@/lib/wallet-receipt";
+import { backupCheckout, forgetCheckout, receiptPollDelay, remainingQuoteSeconds, restoreBackup, evmAttemptKey, maxReceiptBytes, orderAccess, orderAccessKey, parseOrderReceipt, pendingNativeKey, restoreCheckout, type OrderAccess, type PaymentAttempt } from "@/lib/wallet-receipt";
 
-import { isCapabilityNetwork, marketPairs, paymentNetwork, type CapabilityNetwork } from "@/lib/capabilities";
+import { conditionalMarket, isCapabilityNetwork, lookupComposition, marketPairs, paymentNetwork, type CapabilityNetwork } from "@/lib/capabilities";
 import { marketBriefPair } from "@/lib/market-brief";
-import { isTextDraft, passageTask } from "@/lib/text-task";
-import { isRhizoRequest, mayNeedOrderBudget, requestKind, requestNetworkHint } from "@/lib/request-kind";
+import { isFreeLookup as isLookupKind, mayNeedOrderBudget, requestKind, requestNetworkHint, splitLookupRequest, splitTaskCommands, usesTextSupplier, withoutRequestNetwork } from "@/lib/request-kind";
+
+import { requestsVideo } from "@/lib/video-task";
+import { isScoutbookTask } from "@/lib/scoutbook-task";
 
 type Result = {
+  requiresTestnetConfirmation?: true;
   network?: CapabilityNetwork;
+  retryable?: boolean;
   usdPerHbar?: string;
   expiresAt?: string;
   source?: string;
   supplier?: string;
   supplierPrice?: string;
   supplierPricingNote?: string;
+  supplierDiscovery?: SupplierDiscoveryResult;
   inputSharing?: string;
   freshnessNote?: string;
   conditionalPolicy?: ConditionalPolicy;
@@ -37,7 +44,9 @@ type Result = {
     provider: "oracle7" | "vouch"; status: string; costTinybars?: string;
   }> };
   estimate?: { operatingCost: string; operatingCostConfigured?: boolean; refundLoss: string; contribution: string };
-  kind: "matched" | "clarify" | "unavailable" | "invalid" | "budget" | "catalog" | "catalog-search" | "exchange-rate";
+  kind: "matched" | "clarify" | "unavailable" | "invalid" | "budget" | "catalog" | "catalog-search" | "exchange-rate" | "combined";
+  results?: Array<{ task: string; result: Result }>;
+  complete?: boolean;
   csv?: string;
   query?: string;
   listings?: CatalogListing[];
@@ -51,6 +60,23 @@ type Result = {
 
 function snapshotTask(pair: string) {
   return "Get a current " + pair.replace("-", "/") + " market snapshot";
+}
+
+function downloadLookup(csv: string, network: CapabilityNetwork) {
+  const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = network.replace(":", "-") + "-x402-catalog.csv";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function FeeRate({ result }: { result: Result }) {
+  if (!result.expiresAt || !result.source || !result.usdPerHbar) return null;
+  return <>
+    <strong>{result.usdPerHbar} USD per HBAR</strong>
+    <p>Expires <time dateTime={result.expiresAt}>{readableTime(result.expiresAt)}</time> · <a className="text-link" href={result.source}>Hedera Mirror Node</a></p>
+  </>;
 }
 
 function readableTime(value: string) {
@@ -68,11 +94,23 @@ function fetchOrder(handle: OrderAccess, signal: AbortSignal) {
 
 type OpenedReceipt = { access: OrderAccess; order: OrderStatus };
 
-export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalReady, refreshCheckout, checkoutChecking = false,
-  checkoutCheckFailed, checkoutCheckedAt, checkoutBlocker, marketBriefEnabled, initialTask, initialNetwork = paymentNetwork }: {
+function returnsApprovedPolicy(handle: OrderAccess, order: OrderStatus) {
+  const expected = handle.conditionalPolicy;
+  if (!expected) return true;
+  if (order.capabilityId && order.capabilityId !== conditionalMarketId) return false;
+  if (order.status === "delivered" && !matchesConditionalPolicy(expected, order.conditionalReceipt?.policy)) return false;
+  // Older workers expose the policy only after they evaluate the trade.
+  return [order.conditionalPolicy, order.conditionalReceipt?.policy]
+    .every(policy => policy === undefined || matchesConditionalPolicy(expected, policy));
+}
+
+export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalReady, composedReady, mixedReady, refreshCheckout, checkoutChecking = false,
+  checkoutCheckFailed, checkoutCheckedAt, checkoutBlocker, marketBriefEnabled, scoutbookReady, initialTask, initialNetwork = paymentNetwork }: {
   heroCopy: ReactNode;
   snapshotReady: boolean;
   conditionalReady: boolean;
+  composedReady: boolean;
+  mixedReady: boolean;
   rhizoReady: boolean;
   refreshCheckout?: () => void;
   checkoutChecking?: boolean;
@@ -80,34 +118,64 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
   checkoutCheckedAt?: number;
   checkoutBlocker?: string | null;
   marketBriefEnabled: boolean;
+  scoutbookReady: boolean;
   initialTask?: string;
   initialNetwork?: CapabilityNetwork;
 }) {
   const [network, setNetwork] = useState<CapabilityNetwork>(initialNetwork);
   const [task, setTask] = useState(initialTask ?? "");
+  const [testnetApprovedTask, setTestnetApprovedTask] = useState<string | null>(null);
+  function updateTask(nextTask: string) {
+    setTestnetApprovedTask(null);
+    setTask(nextTask);
+  }
   const [orderLimit, setOrderLimit] = useState("");
   const [showTerms, setShowTerms] = useState(false);
   const briefPair = marketBriefPair(task);
   const selectedPair = briefPair ?? marketPairs.find(pair => task === snapshotTask(pair));
   const kind = requestKind(task);
-  const isFreeLookup = kind === "catalog" || kind === "exchange-rate";
+  const lookupSteps = splitLookupRequest(task);
+  const isFreeLookup = lookupSteps ? lookupSteps.every(step => isLookupKind(step.kind)) : isLookupKind(kind);
   const namedNetwork = requestNetworkHint(task);
   const networkFromTask = isCapabilityNetwork(namedNetwork) ? namedNetwork : undefined;
-  const requestNetwork = networkFromTask ?? network;
+  const testnetApproved = testnetApprovedTask === task;
+  const catalogExport = !lookupSteps && kind === "catalog" && /\bcsv\b/i.test(task);
+  const catalogSearch = !lookupSteps && kind === "catalog" && !catalogExport;
+  const videoRequest = kind === "order" && requestsVideo(task);
+  const independent = splitTaskCommands(task);
+  const mixedOrder = !!lookupSteps && !isFreeLookup && lookupSteps.some(step =>
+    step.kind === "order" && mayNeedOrderBudget(step.command));
+  const paidComposition = !lookupSteps && independent?.length === 2 && independent.every(step => step.kind === "order") &&
+    independent.some(step => mayNeedOrderBudget(step.command));
+  const scoutbookOrder = isScoutbookTask(task);
+  const scoutbookMixed = mixedOrder && lookupSteps.some(step => step.kind === "order" && isScoutbookTask(step.command));
+  const scoutbookComposition = paidComposition && independent.some(step => isScoutbookTask(step.command));
+  const scoutbookWithText = scoutbookComposition && independent.some(step =>
+    usesTextSupplier(step.command) || /^(?:summari[sz]e|translate)\b/i.test(step.command));
+  const marketOrder = mixedOrder || scoutbookOrder || !lookupSteps && !videoRequest && (paidComposition || mayNeedOrderBudget(task));
+  const mainnetOrder = marketOrder && network === "hedera:mainnet";
+  const requestNetwork = testnetApproved ? paymentNetwork : mainnetOrder ? network : networkFromTask ?? network;
   const paidNetwork = requestNetwork === paymentNetwork;
-  const catalogExport = kind === "catalog" && /\bcsv\b/i.test(task);
-  const catalogSearch = kind === "catalog" && !catalogExport;
-  const marketOrder = mayNeedOrderBudget(task);
+  const networkFixedByTask = networkFromTask === requestNetwork;
   const showPaidFields = marketOrder && paidNetwork;
-  const needsTextSupplier = isRhizoRequest(task) || isTextDraft(task) || !!passageTask(task) || !!briefPair;
+  const needsTextSupplier = usesTextSupplier(task) || !!briefPair;
   const needsConditionalWorker = acceptsConditionalTask(task);
-  const checkoutReady = needsConditionalWorker ? conditionalReady : needsTextSupplier ? rhizoReady : snapshotReady;
-  const submitLabel = catalogExport ? "Export CSV" : catalogSearch ? "Search listings" :
-    kind === "exchange-rate" ? "Look up network rate" : showPaidFields && showTerms && checkoutReady && orderLimit ? "Check quote" :
+  const intakePaused = checkoutBlocker === "paused";
+  const checkoutReady = !intakePaused && (scoutbookOrder ? scoutbookReady
+    : scoutbookComposition ? scoutbookReady && (!scoutbookWithText || composedReady)
+    : mixedOrder ? (scoutbookMixed ? scoutbookReady : mixedReady) : paidComposition ? composedReady : needsConditionalWorker ? conditionalReady
+    : needsTextSupplier ? rhizoReady : snapshotReady);
+  const submitLabel = lookupSteps && !mixedOrder ? isFreeLookup ? "Run lookups" : "Check availability" :
+    catalogExport ? "Export CSV" : catalogSearch ? "Search listings" :
+    !mixedOrder && kind === "exchange-rate" ? "Look up network rate" : showPaidFields && showTerms && checkoutReady && orderLimit ? "Check quote" :
     showPaidFields ? "Preview price" : "Check availability";
   const { accountId, mode } = useWallet();
   const [result, setResult] = useState<Result | null>(null);
+  const [resultStartedInPreview, setResultStartedInPreview] = useState(false);
   const [pending, setPending] = useState(false);
+  const [allowAssisted, setAllowAssisted] = useState(false);
+  const [planning, setPlanning] = useState(false);
+  const [proposal, setProposal] = useState<TaskPlanResult | null>(null);
   const [payment, setPayment] = useState<"idle" | "signing" | "submitting" | "unknown">("idle");
   const [paymentMessage, setPaymentMessage] = useState("");
   const [metaMaskRecovery, setMetaMaskRecovery] = useState<"none" | "missing" | "recorded">("none");
@@ -130,7 +198,7 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
   }, [result]);
   const [rememberCheckout, setRememberCheckout] = useState(false);
   const [savedOnDevice, setSavedOnDevice] = useState(false);
-  const [receiptCheck, setReceiptCheck] = useState<{ time?: string; state: "checking" | "current" | "retrying" | "unavailable" }>({ state: "checking" });
+  const [receiptCheck, setReceiptCheck] = useState<{ time?: string; state: "checking" | "current" | "retrying" | "unavailable" | "mismatch" }>({ state: "checking" });
   const [refreshCount, setRefreshCount] = useState(0);
   const [secondsLeft, setSecondsLeft] = useState<number | null>(null);
   const [walletEstimate, setWalletEstimate] = useState<{ id: string; account: string; fee?: string; total?: string; error?: string } | null>(null);
@@ -144,7 +212,7 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
   }, [activeQuote]);
 
   useEffect(() => {
-    if (!activeQuote || !accountId || mode !== "metamask") return;
+    if (!checkoutReady || !activeQuote || !accountId || mode !== "metamask") return;
     let current = true;
     estimateMetaMaskTotal(activeQuote, accountId).then(
       values => { if (current) setWalletEstimate({ id: activeQuote.id, account: accountId, ...values }); },
@@ -152,12 +220,14 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
         error: error instanceof Error ? error.message : "Fee estimate unavailable." }); },
     );
     return () => { current = false; };
-  }, [activeQuote, accountId, mode]);
+  }, [activeQuote, accountId, checkoutReady, mode]);
   const fee = walletEstimate?.id === activeQuote?.id && walletEstimate?.account === accountId ? walletEstimate : null;
-  const latestInput = useRef(0);
+  const quoteRequest = useRef<AbortController | null>(null);
+  const planRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => { quoteRequest.current?.abort(); planRequest.current?.abort(); }, []);
   const busy = useRef(false);
   const revealOrder = useRef(false);
-  const attempt = useRef<Awaited<ReturnType<typeof signCheckout>> | null>(null);
+  const attempt = useRef<PaymentAttempt | null>(null);
 
   useEffect(() => {
     let mounted = true;
@@ -215,6 +285,12 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
         const update: OrderStatus = await response.json();
         if (controller.signal.aborted) return;
         if (update.id !== handle.orderId || typeof update.status !== "string") throw Error("Invalid order status");
+        if (!returnsApprovedPolicy(handle, update)) {
+          setOrder(null);
+          setReceiptCheck({ time: new Date().toISOString(), state: "mismatch" });
+          stopped = true;
+          return;
+        }
         failures = 0;
         setOrder(update);
         setReceiptCheck({ time: new Date().toISOString(), state: "current" });
@@ -238,51 +314,160 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
     };
   }, [access, refreshCount]);
 
-  async function checkRequest(fields: Record<string, FormDataEntryValue>, selectedNetwork: CapabilityNetwork) {
+  async function checkRequest(fields: Record<string, FormDataEntryValue>, selectedNetwork: CapabilityNetwork, confirmTestnet = false) {
     if (busy.current || attempt.current) return;
-    const current = ++latestInput.current;
+    quoteRequest.current?.abort();
+    clearProposal();
+    const controller = new AbortController();
+    const timeout = AbortSignal.timeout(35_000);
+    quoteRequest.current = controller;
     setResult(null);
     setPaymentMessage("");
     setPending(true);
+    const timedOut = "The quote check timed out. Your wallet was not charged. Retry when you are ready.";
     try {
       const response = await fetch("/api/quote", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...fields, network: selectedNetwork }),
+        body: JSON.stringify({ ...fields, network: confirmTestnet ? "hedera:mainnet" : selectedNetwork,
+          ...(confirmTestnet && { confirmTestnet: true }),
+        }),
         redirect: "error",
-        signal: AbortSignal.timeout(20000),
+        signal: AbortSignal.any([controller.signal, timeout]),
       });
-      const next: Result = await response.json();
-      if (current === latestInput.current) {
-        setSecondsLeft(next.quote ? remainingQuoteSeconds(next.quote.expiresAt) : null);
-        setResult(next);
+      const next: Result | null = await response.json().catch(() => null);
+      if (quoteRequest.current !== controller || controller.signal.aborted) return;
+      if (response.status === 504 || response.status === 408 || timeout.aborted) {
+        setResult({ kind: "unavailable", retryable: true, message: timedOut });
+        return;
       }
+      if (!response.ok || !next || typeof next.kind !== "string" || typeof next.message !== "string") {
+        const retryable = response.status === 429 || response.status >= 500 || response.ok;
+        const retryAfter = response.headers.get("Retry-After");
+        const wait = response.status === 429 && retryAfter && /^[1-9]\d{0,2}$/.test(retryAfter)
+          ? " Try again in " + retryAfter + " seconds." : "";
+        const message = typeof next?.message === "string" ? next.message
+          : response.status === 429 ? "The quote service is busy." : "No quote was available. Your wallet was not charged.";
+        const validation = !retryable && (next?.kind === "invalid" || next?.kind === "clarify");
+        setResult({ ...next, kind: validation ? next.kind : "unavailable", quote: undefined, retryable, message: message + wait });
+        return;
+      }
+      const freeResult = next.kind === "catalog" || next.kind === "catalog-search" || next.kind === "exchange-rate" || next.kind === "combined";
+      if (((freeResult || next.network) && next.network !== selectedNetwork) ||
+          (next.quote && (next.quote.network !== paymentNetwork || selectedNetwork !== paymentNetwork))) {
+        setResult({ kind: "unavailable", message: "The result did not match the selected Hedera network. Check the request again." });
+        return;
+      }
+      if (next.kind === "combined" && (typeof next.complete !== "boolean" || !Array.isArray(next.results) ||
+          next.results.length < 2 || next.results.length > lookupComposition.maximumSteps || next.results.some(step =>
+            typeof step?.task !== "string" || !step.result || step.result.quote !== undefined ||
+            !["catalog", "catalog-search", "exchange-rate", "unavailable"].includes(step.result.kind) ||
+            (step.result.kind !== "unavailable" && step.result.network !== selectedNetwork)))) {
+        setResult({ kind: "unavailable", retryable: true, message: "TaskRoute could not verify the combined results. Try again." });
+        return;
+      }
+      if (next.quote && next.kind !== "matched") {
+        setResult({ kind: "unavailable", retryable: true, message: "TaskRoute could not verify this quote. Check the request again." });
+        return;
+      }
+      const expected = typeof fields.task === "string" ? parseConditionalPolicy(withoutRequestNetwork(fields.task)) : null;
+      if ((next.kind === "matched" || next.kind === "budget") && (expected || next.conditionalPolicy) &&
+          (!expected || !matchesConditionalPolicy(expected, next.conditionalPolicy))) {
+        setResult({ kind: "unavailable", message: "The quote returned a different rule from your request. Edit the request and check a new quote." });
+        return;
+      }
+      setSecondsLeft(next.quote ? remainingQuoteSeconds(next.quote.expiresAt) : null);
+      setResultStartedInPreview(!checkoutReady);
+      setResult(next);
     } catch {
-      if (current === latestInput.current) {
-        setResult({ kind: "unavailable", message: "Could not check services. Try again in a moment." });
+      if (quoteRequest.current === controller && !controller.signal.aborted) {
+        setResult({ kind: "unavailable", retryable: true, message: timeout.aborted
+          ? timedOut : "TaskRoute could not reach the quote service. Check your connection and retry." });
       }
     } finally {
-      if (current === latestInput.current) setPending(false);
+      if (quoteRequest.current === controller) {
+        quoteRequest.current = null;
+        setPending(false);
+      }
     }
+  }
+
+  function clearProposal() {
+    planRequest.current?.abort();
+    planRequest.current = null;
+    setProposal(null);
+    setPlanning(false);
+  }
+
+  async function planRequestText() {
+    if (busy.current || attempt.current || !formRef.current?.reportValidity()) return;
+    quoteRequest.current?.abort();
+    quoteRequest.current = null;
+    setPending(false);
+    setResult(null);
+    setPaymentMessage("");
+    clearProposal();
+    const controller = new AbortController();
+    planRequest.current = controller;
+    setPlanning(true);
+    try {
+      const response = await fetch("/api/plan", {
+        method: "POST", headers: { "Content-Type": "application/json" }, redirect: "error",
+        body: JSON.stringify({ task, network: requestNetwork, allowExternal: allowAssisted }),
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]),
+      });
+      const data: TaskPlanResult = await response.json();
+      if (planRequest.current !== controller) return;
+      if (data.kind === "proposed" && (!response.ok || data.plan?.network !== requestNetwork ||
+          data.plan.version !== 1 || typeof data.plan.task !== "string" || !Array.isArray(data.plan.steps))) {
+        throw Error("Invalid work plan.");
+      }
+      setProposal(data);
+    } catch {
+      if (planRequest.current === controller) setProposal({ kind: "unavailable", message: "Planning did not finish. Your wallet was not charged." });
+    } finally {
+      if (planRequest.current === controller) {
+        planRequest.current = null;
+        setPlanning(false);
+      }
+    }
+  }
+
+  function approvePlan(plan: TaskPlan) {
+    if (!formRef.current || plan.network !== requestNetwork || busy.current || attempt.current) return;
+    if (!formRef.current.reportValidity()) return;
+    const fields = Object.fromEntries(new FormData(formRef.current));
+    updateTask(plan.task);
+    if (plan.paid) setShowTerms(true);
+    void checkRequest({ ...fields, task: plan.task }, plan.network);
   }
 
   function findServices(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    void checkRequest(Object.fromEntries(new FormData(event.currentTarget)), requestNetwork);
+    void checkRequest(Object.fromEntries(new FormData(event.currentTarget)), requestNetwork, testnetApproved);
+  }
+
+  function checkTestnetPrice() {
+    const form = formRef.current;
+    if (!result?.requiresTestnetConfirmation || !form || !form.reportValidity() || busy.current || attempt.current) return;
+    const fields = Object.fromEntries(new FormData(form));
+    setTestnetApprovedTask(task);
+    setNetwork(paymentNetwork);
+    void checkRequest(fields, paymentNetwork, true);
   }
 
   function prefillMarketRequest(pair: string, includeExplanation: boolean) {
     if (busy.current || attempt.current) return;
     clearResult();
-    setTask(includeExplanation ? "Get a " + pair.replace("-", "/") + " market brief" : snapshotTask(pair));
+    updateTask(includeExplanation ? "Get a " + pair.replace("-", "/") + " market brief" : snapshotTask(pair));
   }
 
   function chooseFollowup(nextTask: string) {
     if (busy.current || attempt.current) return;
     const hint = requestNetworkHint(nextTask);
-    const selected = isCapabilityNetwork(hint) ? hint : networkFromTask ?? network;
+    const selected = isCapabilityNetwork(hint) ? hint : requestNetwork;
     setNetwork(selected);
-    setTask(nextTask);
+    updateTask(nextTask);
     setOrderLimit("");
     setShowTerms(false);
     // A changed scope always starts with a free check, even when the previous brief included a budget.
@@ -291,8 +476,10 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
 
   function clearResult() {
     if (busy.current || attempt.current) return;
+    clearProposal();
     if (pending || result) {
-      latestInput.current++;
+      quoteRequest.current?.abort();
+      quoteRequest.current = null;
       setPending(false);
       setResult(null);
       setPaymentMessage("");
@@ -302,7 +489,7 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
   function showOrder(handle: OrderAccess, status: OrderStatus, remember = false) {
     let receiptSaved = false;
     try {
-      sessionStorage.setItem(orderAccessKey, JSON.stringify({ orderId: handle.orderId, accessToken: handle.accessToken }));
+      sessionStorage.setItem(orderAccessKey, JSON.stringify(handle));
       receiptSaved = true;
     } catch { /* In-memory order tracking still works. */ }
     let durable = false;
@@ -350,6 +537,10 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
       if (!response.ok) throw new Error("Could not check receipt.");
       const opened: OrderStatus = await response.json();
       if (opened.id !== handle.orderId || typeof opened.status !== "string") throw new Error("Could not check receipt.");
+      if (!returnsApprovedPolicy(handle, opened)) {
+        setReceiptMessage("The server returned a different rule from this receipt. Keep the receipt and contact TaskRoute.");
+        return;
+      }
       if (access) {
         setReceiptCandidate({ access: handle, order: opened });
         setReceiptMessage("Open order " + handle.orderId.slice(0, 10) + " instead of the current order?");
@@ -366,7 +557,7 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
   }
 
   async function pay() {
-    if (busy.current) return;
+    if (busy.current || (!attempt.current && !checkoutReady)) return;
     if (!attempt.current && result?.quote && Date.now() >= Date.parse(result.quote.expiresAt)) {
       setSecondsLeft(0);
       setPaymentMessage("This quote expired. Refresh it to check the current price.");
@@ -383,7 +574,7 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
       if (!attempt.current) {
         if (!result?.quote || !accountId) return;
         setPayment("signing");
-        const quote = result.quote;
+        const quote = { ...result.quote, conditionalPolicy: readConditionalPolicy(result.conditionalPolicy) ?? undefined };
         attempt.current = mode === "metamask" ? await payWithMetaMask(quote, accountId, rememberCheckout ? saved => {
           if (saved) backupCheckout(localStorage, quote.id, { access: null, attempt: saved });
           else forgetCheckout(localStorage, quote.id);
@@ -423,10 +614,14 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
         message?: unknown; error?: unknown; paymentState?: unknown;
       } : {};
       if (response.status === 425 && !submitted.header) throw Error("Hedera is still indexing the payment.");
-      if (submitted.header && [400, 409, 410, 422].includes(response.status) && body.paymentState === "not-submitted") {
+      const nativeUnsubmitted = submitted.header && [400, 409, 410, 422].includes(response.status) && body.paymentState === "not-submitted";
+      const evmFailed = !submitted.header && response.status === 422 && body.paymentState === "failed-no-transfer";
+      if (nativeUnsubmitted || evmFailed) {
         try { forgetCheckout(localStorage, orderId); } catch { /* Storage is optional. */ }
-        try { sessionStorage.removeItem(pendingNativeKey); } catch { /* Storage is optional. */ }
+        try { sessionStorage.removeItem(submitted.header ? pendingNativeKey : evmAttemptKey); } catch { /* Storage is optional. */ }
         attempt.current = null;
+        setMetaMaskRecovery("none");
+        setRecoveryHash("");
         setResult(null);
         setPayment("idle");
         setPaymentMessage((typeof body.message === "string" ? body.message : "Payment was not submitted.") +
@@ -450,7 +645,8 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
       }
       const status = "status" in next && typeof next.status === "string" ? next.status : "processing";
       attempt.current = null;
-      const saved = showOrder({ orderId: next.orderId, accessToken: next.accessToken }, { id: next.orderId, status }, rememberCheckout);
+      const saved = showOrder({ orderId: next.orderId, accessToken: next.accessToken,
+        conditionalPolicy: submitted.conditionalPolicy }, { id: next.orderId, status }, rememberCheckout);
       if (saved) {
         try { sessionStorage.removeItem(submitted.header ? pendingNativeKey : evmAttemptKey); } catch { /* The receipt is saved. */ }
       }
@@ -484,6 +680,11 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
 
   const processing = payment === "signing" || payment === "submitting";
   const fieldsLocked = payment !== "idle";
+  const quoteStatus = pending ? "Checking request…" :
+    result?.kind === "unavailable" ? "Request unavailable" :
+      result?.kind === "matched" && result.quote ? secondsLeft === 0 ? "Quote expired" : "Quote received" :
+        result?.kind === "matched" && result.estimatedTotal ? "Estimate ready" : "";
+
 
   return (
     <>
@@ -498,21 +699,22 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
               </div>
             </div>
             <form ref={formRef} onSubmit={findServices} onChange={clearResult}>
-              <div className="order-fields">
+              {!showPaidFields && <div className="order-fields">
                 <label htmlFor="request-network">Hedera network
-                  <select id="request-network" value={requestNetwork} disabled={fieldsLocked || Boolean(networkFromTask)} onChange={(event) => {
+                  <select id="request-network" value={requestNetwork} disabled={fieldsLocked || networkFixedByTask} onChange={(event) => {
                     const selected = event.target.value;
                     if (busy.current || attempt.current || !isCapabilityNetwork(selected)) return;
+                    setTestnetApprovedTask(null);
                     setNetwork(selected);
                   }}>
                     <option value="hedera:testnet">Testnet</option>
                     <option value="hedera:mainnet">Mainnet</option>
                   </select>
-                  <span className="form-hint">{networkFromTask ? "Network from your request" : "Paid orders use Hedera testnet."}</span>
+                  <span className="form-hint">{networkFixedByTask ? "Network from your request." : "Both networks support free lookups. Checkout uses Hedera testnet."}</span>
                 </label>
-              </div>
+              </div>}
               <label className="task-label" htmlFor="task">{catalogSearch ? "Search Hedera x402 listings" : "What do you need done?"}</label>
-              {marketOrder && paidNetwork && !needsTextSupplier && !needsConditionalWorker && !result?.alternatives?.length && <div className="pair-picker" role="group" aria-label="Prefill a market snapshot request">
+              {marketOrder && paidNetwork && !mixedOrder && !paidComposition && !needsTextSupplier && !needsConditionalWorker && !scoutbookOrder && !result?.alternatives?.length && <div className="pair-picker" role="group" aria-label="Prefill a market snapshot request">
                 {marketPairs.map(pair => <button key={pair} type="button" disabled={fieldsLocked}
                   aria-pressed={selectedPair === pair}
                   onClick={() => prefillMarketRequest(pair, !!briefPair)}>{pair.replace("-", "/")}</button>)}
@@ -522,23 +724,26 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
                   onChange={event => prefillMarketRequest(selectedPair, event.target.checked)} />
                 Include a short explanation
               </label>}
-              <textarea id="task" name="task" value={task} onChange={(event) => setTask(event.target.value)} placeholder="Describe the result you need" aria-describedby="task-hint" required minLength={2} maxLength={1500} rows={4} disabled={fieldsLocked} />
+              <textarea id="task" name="task" value={task} onChange={(event) => updateTask(event.target.value)} placeholder="Enter a task" aria-describedby="task-hint" required minLength={2} maxLength={1500} rows={4} disabled={fieldsLocked} />
               <p className="form-hint" id="task-hint">{catalogSearch
                 ? "A domain query matches endpoint hosts in the x402 catalogs."
                 : catalogExport ? "Export the advertised payment terms and pricing evidence as a CSV."
+                : mixedOrder ? "TaskRoute runs the lookups before buying the paid input."
+                : scoutbookOrder ? "Get up to five source links with supplier-reported deadlines."
+                : scoutbookComposition ? "Get the original shortlist and the other requested result under one price."
                 : kind === "exchange-rate" ? "See the HBAR-to-USD conversion Hedera uses for network fees."
-                : isTextDraft(task) || isRhizoRequest(task) || passageTask(task) ? "Short text on Hedera testnet. Your prompt goes to the supplier after payment."
+                : usesTextSupplier(task) ? "Short text on Hedera testnet. Your prompt goes to the supplier after payment."
                 : showPaidFields ? "Leave the order limit blank to preview the price."
-                : "Describe the outcome in your own words. If a detail is missing, TaskRoute will ask."}</p>
-              {showPaidFields && <button className="terms-toggle" type="button" aria-expanded={showTerms}
+                : "Include any requirements the result must meet."}</p>
+              {marketOrder && <button className="terms-toggle" type="button" aria-expanded={showTerms}
                 aria-controls="order-terms" disabled={fieldsLocked} onClick={() => {
                   clearResult();
                   setShowTerms(!showTerms);
                   if (showTerms) setOrderLimit("");
                 }}>{showTerms ? "Hide budget and deadline" : "Set a budget and deadline"}</button>}
-              <div id="order-terms" className="order-fields" hidden={!showPaidFields || !showTerms}>
+              <div id="order-terms" className="order-fields" hidden={!marketOrder || !showTerms}>
                 <label htmlFor="deadline">Delivery deadline
-                  <select id="deadline" name="deadline" defaultValue="asap" disabled={fieldsLocked || !showPaidFields || !showTerms}>
+                  <select id="deadline" name="deadline" defaultValue="asap" disabled={fieldsLocked || !marketOrder || !showTerms}>
                     <option value="asap">Within 15 minutes</option>
                     <option value="hour">Within an hour</option>
                     <option value="today">Within 8 hours</option>
@@ -547,33 +752,61 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
                 </label>
                 <label htmlFor="maxPrice">Order limit, excluding wallet fees
                   <span className="price-field">
-                    <input id="maxPrice" name="maxPrice" type="number" value={orderLimit} onChange={event => setOrderLimit(event.target.value)} min="0.00000001" max="999999" step="0.00000001" placeholder="Your HBAR limit" inputMode="decimal" disabled={fieldsLocked || !showPaidFields || !showTerms} />
+                    <input id="maxPrice" name="maxPrice" type="number" value={orderLimit} onChange={event => setOrderLimit(event.target.value)} min="0.00000001" max="999999" step="0.00000001" placeholder="Your HBAR limit" inputMode="decimal" disabled={fieldsLocked || !marketOrder || !showTerms} />
                     <span>HBAR</span>
                   </span>
                 </label>
               </div>
-              {showPaidFields && showTerms && <p className="form-hint">MetaMask adds its network fee separately.</p>}
+              {marketOrder && showTerms && <p className="form-hint">Limits are in test HBAR. MetaMask adds its network fee separately.</p>}
+              {testnetApproved && <p className="form-hint">Checking prices on Hedera Testnet as requested.</p>}
               {showPaidFields && checkoutChecking && <p className="form-hint" role="status">Checking payment availability…</p>}
-              {showPaidFields && !checkoutChecking && !checkoutReady && <p className="form-hint checkout-notice">
-                <strong>Quote preview</strong> · {checkoutCheckFailed ? "Could not check checkout status. You can still preview the price."
+              {(showPaidFields || (intakePaused && paidNetwork && !isFreeLookup)) && !checkoutChecking && !checkoutReady &&
+                <p className="form-hint checkout-notice">
+                <strong>{intakePaused ? "New paid orders paused" : "Quote preview"}</strong> · {intakePaused
+                  ? "Price previews and existing order recovery are available."
+                  : checkoutCheckFailed ? "Could not check checkout status. You can still preview the price."
                   : checkoutBlocker === "reserve" ? "The seller needs more test HBAR to cover delivery and refunds."
                   : checkoutBlocker === "reserve_unverified" ? "The seller’s available funds could not be verified."
                   : checkoutBlocker === "facilitator" ? "The Hedera payment facilitator is temporarily unavailable."
-                  : needsConditionalWorker && snapshotReady ? "Conditional checkout is paused during the worker upgrade."
+                  : checkoutBlocker === "worker" ? "The order worker is temporarily unavailable. You can still preview a price."
+                  : (scoutbookOrder || scoutbookMixed) ? "Opportunity shortlist checkout is unavailable."
+                  : needsConditionalWorker && snapshotReady ? "Conditional checkout is currently unavailable. You can try a price preview."
                   : needsTextSupplier && snapshotReady ? "The text supplier is unavailable for checkout." : "Hedera testnet checkout is unavailable."}
                 {refreshCheckout && <> <button className="text-link" type="button" onClick={refreshCheckout}>Refresh status</button></>}
                 {checkoutCheckedAt && <small className="status-time">Checked <time dateTime={new Date(checkoutCheckedAt).toISOString()}>
                   {new Intl.DateTimeFormat(undefined, { timeStyle: "short" }).format(checkoutCheckedAt)}
                 </time></small>}
               </p>}
-              <button className="primary-button find-button" type="submit" disabled={pending || fieldsLocked || readingReceipt}>
+              {!result?.requiresTestnetConfirmation && <button className="primary-button find-button" type="submit" disabled={pending || fieldsLocked || readingReceipt}>
                 {pending ? "Checking…" : submitLabel}
                 <span aria-hidden="true">{pending ? "…" : "→"}</span>
-              </button>
+              </button>}
             </form>
+            <p className="quote-status" role="status">{quoteStatus}</p>
+            <details className="receipt-import">
+              <summary>Plan an unfamiliar request</summary>
+              <label className="form-hint">
+                <input type="checkbox" checked={allowAssisted} disabled={fieldsLocked || planning}
+                  onChange={event => setAllowAssisted(event.target.checked)} /> Allow assisted planning
+              </label>
+              <p className="form-hint">With permission, TaskRoute can send your request to Groq or Google Gemini for interpretation. Use public or non-sensitive text.</p>
+              <button type="button" className="outline-button" disabled={fieldsLocked || pending || planning || readingReceipt}
+                onClick={planRequestText}>{planning ? "Planning…" : "Plan this request"}</button>
+            </details>
             <div aria-live="polite">
-              {result && <div className="result" ref={resultRef} tabIndex={-1} role="region" aria-label="Request result">
-                {result.work && <strong>{result.work.deliverable}</strong>}
+              {proposal?.kind === "proposed" ? <section className="result" aria-label="Proposed work plan">
+                <strong>{proposal.plan.objective}</strong>
+                <p>{proposal.plan.task}</p>
+                <ol>{proposal.plan.steps.map(step => <li key={step.id}>
+                  {step.label} <strong>{step.charge === "conditional" ? " · Conditional purchase" :
+                    step.charge === "required" ? " · Paid input" : ""}</strong>
+                </li>)}</ol>
+                <p>{proposal.plan.paid ? "Check the live supplier terms and fixed price before paying." : "This lookup needs no wallet."}</p>
+                <button type="button" className="outline-button" disabled={fieldsLocked || readingReceipt}
+                  onClick={() => approvePlan(proposal.plan)}>{proposal.plan.paid ? "Approve plan and check quote" : "Run this lookup"}</button>
+              </section> : proposal && <p>{proposal.message}</p>}
+              {result && <div className="result request-result" ref={resultRef} tabIndex={-1} role="region" aria-label="Request result">
+                {result.work && <><p className="form-hint">Request understood</p><strong>{result.work.deliverable}</strong></>}
                 {!result.work && result.kind === "matched" && <strong>{result.capability}{result.format && " · " + result.format}</strong>}
                 {result.inputSharing && <p>{result.inputSharing}</p>}
                 {result.supplierPricingNote && <p>{result.supplierPricingNote}</p>}
@@ -583,7 +816,8 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
                     <div><dt>Kraken meets the rule</dt><dd>Buy an Oracle7 confirmation. Flag any disagreement or incompatible observation times for review.</dd></div>
                     <div><dt>Kraken does not meet the rule</dt><dd>Skip Oracle7. Supplier spend is 0 test HBAR.</dd></div>
                   </dl>
-                  <p>Your fixed order price covers either outcome.</p>
+                  <p>{result.quote ? "Your fixed order price covers either outcome."
+                    : "TaskRoute checks supplier availability and price before offering checkout."}</p>
                 </section>}
                 {result.freshnessNote && <p><strong>Data freshness</strong> {result.freshnessNote}</p>}
                 {result.quote && <>
@@ -591,14 +825,14 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
                   <dl className="quote-terms">
                     {result.supplierPrice && <div><dt>Input · {result.supplier}</dt><dd>{result.supplierPrice}</dd></div>}
                     {result.buyerCap && <div><dt>Order limit, excluding wallet fees</dt><dd>{result.buyerCap} test HBAR</dd></div>}
-                    <div><dt>Wallet fee</dt><dd>{mode === "metamask" ? fee?.fee ? fee.fee + " test HBAR (estimate)" : fee?.error ?? "Estimating…" : mode === "native" ? "Sponsored for native checkout" : "Native checkout is sponsored. MetaMask adds a network fee."}</dd></div>
+                    <div><dt>Wallet fee</dt><dd>{mode === "metamask" ? fee?.fee ? fee.fee + " test HBAR (estimate)" : fee?.error ?? (checkoutReady ? "Estimating…" : "Estimate unavailable while checkout is paused") : mode === "native" ? "Sponsored for native checkout" : "Native checkout is sponsored. MetaMask adds a network fee."}</dd></div>
                     {fee?.total && mode === "metamask" && <div><dt>Estimated wallet total</dt><dd>{fee.total} test HBAR. Confirm the final fee in MetaMask.</dd></div>}
                     <div><dt>Quote expires</dt><dd><time dateTime={result.quote.expiresAt}>{readableTime(result.quote.expiresAt)}</time>{secondsLeft !== null && <span aria-live="off">{secondsLeft > 0 ? " (" + secondsLeft + "s remaining)" : " · Expired"}</span>}</dd></div>
                     <div><dt>Delivery deadline</dt><dd><time dateTime={result.quote.deliveryDeadline}>{readableTime(result.quote.deliveryDeadline)}</time></dd></div>
                   </dl>
-                  {!fieldsLocked && secondsLeft !== 0 && <label className="form-hint"><input type="checkbox" checked={rememberCheckout}
+                  {checkoutReady && !fieldsLocked && secondsLeft !== 0 && <label className="form-hint"><input type="checkbox" checked={rememberCheckout}
                     onChange={e => setRememberCheckout(e.target.checked)} /> Recover this checkout for 24 hours after closing the tab, using this browser profile and site.</label>}
-                  {!fieldsLocked && secondsLeft !== 0 && <p className="form-hint">{rememberCheckout
+                  {checkoutReady && !fieldsLocked && secondsLeft !== 0 && <p className="form-hint">{rememberCheckout
                     ? "Use a private browser profile. Anyone with access to it can resume this payment or open the receipt."
                     : "Keep this tab open through payment. Download the private receipt once your order opens."}</p>}
                   <p>Failed delivery is reviewed for a refund to the paying account.</p>
@@ -611,13 +845,10 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
                 {!result.quote && result.supplierPrice && <p>Supplier input · {result.supplier}: {result.supplierPrice}</p>}
                 {!result.quote && !result.supplierPrice && result.supplierMinimum !== undefined &&
                   <p>Supplier price from {result.supplierMinimum} HBAR.</p>}
-                {result.kind === "exchange-rate" && result.expiresAt && result.source && <>
-                  <strong>{result.usdPerHbar} USD per HBAR</strong>
-                  <p>Expires <time dateTime={result.expiresAt}>{readableTime(result.expiresAt)}</time> · <a className="text-link" href={result.source}>Hedera Mirror Node</a></p>
-                </>}
+                {result.kind === "exchange-rate" && <FeeRate result={result} />}
                 {result.work && <details>
-                  <summary>How TaskRoute priced this request</summary>
-                  <ol>{result.work.steps.map(step => <li key={step}>{step}</li>)}</ol>
+                  <summary>{result.estimate ? "How TaskRoute priced this request" : "Work requested"}</summary>
+                  <ol>{result.work.steps.map((step, index) => <li key={index}>{step}</li>)}</ol>
                   {result.procurement && <ul>{result.procurement.candidates.map(candidate => <li key={candidate.provider}>
                     {candidate.provider === "oracle7" ? "Oracle7" : "Vouch"} · {candidate.provider === result.procurement?.selected
                       ? "selected" : ({
@@ -635,30 +866,46 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
                     {result.estimate.operatingCostConfigured ? " after configured costs: " : " before operating costs: "}
                     {result.estimate.contribution} test HBAR.</p>}
                 </details>}
-                {(result.kind === "catalog" || result.kind === "catalog-search" || result.kind === "exchange-rate") && <p>Free lookup. No wallet or payment required.</p>}
-                {result.kind === "clarify" ? <strong>{result.message}</strong> : <p>{result.message}</p>}
+                {(result.kind === "catalog" || result.kind === "catalog-search" || result.kind === "exchange-rate" || result.kind === "combined") && <p>Free lookup. No wallet or payment required.</p>}
+                {result.kind === "matched" && !result.quote && result.estimatedTotal && checkoutReady && resultStartedInPreview
+                  ? <p>Checkout is available. {orderLimit ? "Check the quote again for a fixed price." : "Set a budget and deadline to check a fixed price."}</p>
+                  : result.kind === "clarify" ? <strong>{result.message}</strong> : <p>{result.message}</p>}
+                {result.supplierDiscovery && !result.quote &&
+                  <InlineSupplierShortlist discovery={result.supplierDiscovery} selectedNetwork={requestNetwork} />}
+                {result.requiresTestnetConfirmation && <button className="primary-button" type="button"
+                  onClick={checkTestnetPrice} disabled={fieldsLocked || readingReceipt}>Check Testnet price</button>}
                 {!!result.alternatives?.length && <div className="quote-alternatives" aria-label="Free follow-up checks">
                   {result.alternatives.map(({ label, task }) => <button className="outline-button" type="button" key={task}
                     disabled={fieldsLocked || readingReceipt} onClick={() => chooseFollowup(task)}>{label}</button>)}
                 </div>}
+                {result.kind === "combined" && <ol className="combined-lookup-results">
+                  {result.results?.map(({ task, result: step }, index) => <li key={index}>
+                    <strong>{task}</strong>
+                    <p>{step.message}</p>
+                    {step.kind === "exchange-rate" && <FeeRate result={step} />}
+                    {step.kind === "catalog-search" && <CatalogListings listings={step.listings ?? []} />}
+                    {step.kind === "catalog" && step.csv && <button type="button" className="outline-button"
+                      onClick={() => downloadLookup(step.csv!, result.network ?? requestNetwork)}>Download results CSV</button>}
+                  </li>)}
+                </ol>}
                 {result.kind === "catalog-search" && <>
                   <CatalogResultActions network={result.network ?? requestNetwork} query={result.query ?? ""} total={result.offers ?? 0}
                     shown={result.listings?.length ?? 0} preview />
                   <CatalogFilter network={result.network ?? requestNetwork} query={result.query ?? ""} />
                   <CatalogListings listings={result.listings ?? []} />
                 </>}
-                {result.kind === "unavailable" && <Link className="text-link" href="/capabilities">Browse supported capabilities</Link>}
-                {result.kind === "catalog" && result.csv && <button className="outline-button" type="button" onClick={() => {
-                  const url = URL.createObjectURL(new Blob([result.csv!], { type: "text/csv;charset=utf-8" }));
-                  const link = document.createElement("a");
-                  link.href = url;
-                  link.download = (result.network ?? paymentNetwork).replace(":", "-") + "-x402-catalog.csv";
-                  link.click();
-                  setTimeout(() => URL.revokeObjectURL(url), 1000);
-                }}>Download CSV</button>}
+                {result.retryable && !needsConditionalWorker && <button type="button" className="outline-button" disabled={fieldsLocked || readingReceipt}
+                  onClick={() => formRef.current?.requestSubmit()}>Retry quote check</button>}
+                {result.kind === "unavailable" && !result.requiresTestnetConfirmation && needsConditionalWorker &&
+                  <Link className="text-link" href={initialTask && acceptsConditionalTask(initialTask)
+                    ? "#sample-decision" : conditionalMarket.page + "#sample-decision"}>View sample decision</Link>}
+                {result.kind === "catalog" && result.csv && <button className="outline-button" type="button"
+                  onClick={() => downloadLookup(result.csv!, result.network ?? requestNetwork)}>Download CSV</button>}
+                {result.quote && secondsLeft !== 0 && !fieldsLocked && !checkoutReady && !intakePaused &&
+                  <p className="form-hint">Checkout is paused for this quote.</p>}
                 {result.quote && secondsLeft === 0 && !fieldsLocked
                   ? <button type="button" className="outline-button" onClick={() => formRef.current?.requestSubmit()}>Refresh quote</button>
-                  : result.quote && <button className="outline-button" type="button" onClick={pay} disabled={processing || readingReceipt}>
+                  : result.quote && (checkoutReady || fieldsLocked) && <button className="outline-button" type="button" onClick={pay} disabled={processing || readingReceipt}>
                   {payment === "signing" ? "Review the payment in your wallet…" :
                     payment === "submitting" ? "Confirming payment…" :
                     payment === "unknown" ? "Retry the same payment" :
@@ -684,8 +931,8 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
               {paymentMessage && <p role="status">{paymentMessage}</p>}
             </div>
             <nav className="request-tools" aria-label="Free Hedera tools">
-              <Link href="/capabilities/x402-directory#catalog-search-title">Search supplier listings</Link>
-              <Link href="/?capability=network-exchange-rate#request">Look up network rate</Link>
+              <Link href={`/capabilities/x402-directory?network=${encodeURIComponent(requestNetwork)}#catalog-search-title`}>Search supplier listings</Link>
+              <Link href={`/?capability=network-exchange-rate&network=${encodeURIComponent(requestNetwork)}#request`}>Look up network rate</Link>
             </nav>
             <details className="receipt-import">
               <summary>Open order receipt</summary>

@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { conditionalMarketId } from "@/lib/conditional-market";
 import { capabilityGuides, needsRhizoWorker } from "@/lib/capabilities";
+import { scoutbookFeed } from "@/lib/scoutbook-task";
 import { pageMetadata } from "@/lib/site";
 import { HomeCheckout, PaidAvailability } from "@/app/components/home-checkout";
 import styles from "./capabilities.module.css";
@@ -28,9 +29,10 @@ export default async function CapabilitiesPage() {
           {capabilityGuides.map(({ capability, inputs }) => {
             return (
               <article className={styles.card} key={capability.id}>
-                {capability.requiresPayment ? <PaidAvailability requiresRhizo={needsRhizoWorker(capability.id)} conditional={capability.id === conditionalMarketId} />
+                {capability.requiresPayment ? <PaidAvailability requiresRhizo={needsRhizoWorker(capability.id)} conditional={capability.id === conditionalMarketId}
+                  scoutbook={capability.id === scoutbookFeed.id} />
                   : <p className={styles.access} data-free>Free lookup</p>}
-                <h2><Link href={capability.page}>{capability.label}</Link></h2>
+                <h2><Link className="text-link" href={capability.page}>{capability.label}</Link></h2>
                 <p>{capability.description}</p>
                 <dl>
                   <div><dt>Network</dt><dd>Hedera {capability.networks.length === 2 ? "testnet and mainnet" : "testnet"}</dd></div>
@@ -38,7 +40,6 @@ export default async function CapabilitiesPage() {
                 </dl>
                 <p className={styles.inputs}>{inputs}</p>
                 <div className={styles.example}><span>Example request</span><p>{capability.exampleTask}</p></div>
-                <Link className={styles.detailsLink} href={capability.page} aria-label={`View details for ${capability.label}`}>View details <span aria-hidden="true">↗</span></Link>
               </article>
             );
           })}

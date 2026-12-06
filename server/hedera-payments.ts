@@ -16,8 +16,8 @@ const accountId = /^0\.0\.[1-9]\d*$/;
 let supported: { payer: string; cacheUntil: number } | undefined;
 let pendingFeePayer: Promise<string> | undefined;
 
-async function readFeePayer() {
-  const response = await readQuoteMetadata("https://api.testnet.blocky402.com/supported");
+async function readFeePayer(signal?: AbortSignal) {
+  const response = await readQuoteMetadata("https://api.testnet.blocky402.com/supported", signal);
   if (!response.ok) throw Error("The Hedera testnet facilitator is unavailable.");
   const data = await response.json();
   const kind = data.kinds?.find((item: { scheme: string; network: string; x402Version: number }) =>
@@ -28,8 +28,11 @@ async function readFeePayer() {
   return id;
 }
 
-export async function getFeePayer() {
+export async function getFeePayer(signal?: AbortSignal) {
+  signal?.throwIfAborted();
   if (supported && supported.cacheUntil > Date.now()) return supported.payer;
+  // A display timeout must never abort another request's checkout verification.
+  if (signal) return readFeePayer(signal);
   pendingFeePayer ??= readFeePayer().finally(() => { pendingFeePayer = undefined; });
   return pendingFeePayer;
 }

@@ -12,7 +12,11 @@ type SupplierPayment = {
 };
 type ApprovedRequest = { method: "POST"; body: string } | { method: "GET" };
 
-export async function prepareSupplierPayment(wallet: WorkerWallet, quote: SupplierPayment, request: ApprovedRequest) {
+export async function prepareSupplierPayment(wallet: WorkerWallet, quote: SupplierPayment, request: ApprovedRequest,
+  maxResultBytes = 16_384) {
+  if (!Number.isSafeInteger(maxResultBytes) || maxResultBytes < 1 || maxResultBytes > 96 * 1024) {
+    throw Error("Invalid supplier result size limit.");
+  }
   if (quote.network !== supplierNetwork || quote.requirement.network !== supplierNetwork ||
       quote.requirement.scheme !== "exact" || quote.requirement.amount !== quote.amount ||
       quote.requirement.asset !== quote.asset || quote.requirement.payTo !== quote.payTo ||
@@ -21,6 +25,8 @@ export async function prepareSupplierPayment(wallet: WorkerWallet, quote: Suppli
   const signer = createClientHederaSigner(wallet.account, wallet.key, { network: supplierNetwork });
   const client = new x402HTTPClient(new x402Client().register(supplierNetwork, new ExactHederaScheme(signer))
     .setSpendControls({ allowedAssets: [{ network: supplierNetwork, asset: quote.asset, maxAmountPerPayment: quote.amount }] }));
+  if (quote.paymentRequired.x402Version !== 2 || quote.paymentRequired.accepts.length !== 1 ||
+      quote.paymentRequired.accepts[0] !== quote.requirement) throw Error("Supplier payment must contain only its approved terms.");
   const payment = await client.createPaymentPayload(quote.paymentRequired);
   const bytes = payment.payload.transaction;
   if (typeof bytes !== "string") throw Error("Expected a Hedera transfer.");
@@ -63,7 +69,7 @@ export async function prepareSupplierPayment(wallet: WorkerWallet, quote: Suppli
         await reply.body?.cancel();
         throw Error("Supplier did not return a matching payment receipt.");
       }
-      return readResult(reply);
+      return readResult(reply, maxResultBytes);
     },
   };
 }
@@ -75,7 +81,7 @@ function settlementMatches(receipt: unknown, transaction: string) {
     supplierTransactionKey(id) === transaction;
 }
 
-async function readResult(response: Response): Promise<unknown> {
+async function readResult(response: Response, maxResultBytes: number): Promise<unknown> {
   if (!response.headers.get("content-type")?.includes("application/json") || !response.body) {
     await response.body?.cancel();
     throw Error("Expected a JSON supplier result.");
@@ -89,7 +95,7 @@ async function readResult(response: Response): Promise<unknown> {
       const { value, done } = await reader.read();
       if (done) return JSON.parse(data + decoder.decode());
       size += value.byteLength;
-      if (size > 16_384) throw Error("Supplier response exceeded the supported size.");
+      if (size > maxResultBytes) throw Error("Supplier response exceeded the supported size.");
       data += decoder.decode(value, { stream: true });
     }
   } finally {

@@ -14,7 +14,7 @@ async function main() {
   if (!id) {
     console.log(JSON.stringify([
       ...reviews.map(row => ({ orderId: row.id, transaction: row.supplier_tx, provider: row.supplier_provider })),
-      ...briefs.map(row => ({ orderId: row.id, transaction: row.transaction, provider: row.position === 1 ? "oracle7" : "rhizo" })),
+      ...briefs.map(row => ({ orderId: row.id, transaction: row.transaction, provider: row.provider })),
     ], null, 2));
     return;
   }

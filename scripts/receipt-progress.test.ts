@@ -27,3 +27,27 @@ test("a brief needs evidence for both distinct subcontract payments", () => {
   assert.equal(progress([first, { ...second, amount: "0" }]).complete, false);
   assert.equal(progress([first, second]).complete, true);
 });
+
+test("composed receipt counts the two paid steps and keeps them distinct from the buyer payment", () => {
+  const progress = (subcontractSteps: typeof first[]) =>
+    receiptProgress({ status: "fulfilling", capabilityId: "composed-work", ...buyer, subcontractSteps })[1];
+  assert.equal(progress([first, { ...second, transaction: buyer.transaction }]).complete, false);
+  assert.equal(progress([first, second]).detail, "Both supplier payments confirmed");
+});
+
+test("mixed receipt requires every lookup and one separate confirmed supplier payment", () => {
+  const fee = { kind: "exchange-rate", network: "hedera:testnet", usdPerHbar: "0.12345678",
+    expiresAt: "2026-12-06T22:00:00.000Z", source: "https://testnet.mirrornode.hedera.com/api/v1/network/exchangerate" } as const;
+  const mixed = { capabilityId: "mixed-work", expectedLookupCount: 1, status: "delivered", ...buyer, ...supplier,
+    result: { content: "BTC/USD output", lookupResults: [fee] } };
+  assert.deepEqual(receiptProgress(mixed).map(step => step.complete), [true, true, true]);
+  const incomplete = [
+    { ...mixed, result: { ...mixed.result, lookupResults: [] } },
+    { ...mixed, expectedLookupCount: 2 },
+    { ...mixed, supplierTransaction: "0.0.1-10-000000001" },
+    { ...mixed, supplierTransaction: "invalid" },
+  ];
+  for (const receipt of incomplete) {
+    assert.equal(receiptProgress(receipt)[2].detail, "Delivery evidence is incomplete");
+  }
+});

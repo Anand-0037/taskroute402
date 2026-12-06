@@ -7,14 +7,12 @@ import { quoteRequest } from "../server/quotes";
 import { mayNeedOrderBudget, requestNetworkHint } from "../lib/request-kind";
 import { checkoutUpstream, relayCheckout } from "../server/checkout-upstream";
 
-test("rejects mixed work, both networks, and multiple market assets before calling suppliers", async t => {
+test("rejects unsupported work, both networks, and multiple market assets before calling suppliers", async t => {
   const call = t.mock.method(globalThis, "fetch", async () => { throw Error("A rejected request must not fetch"); });
   const tasks: [string, RegExp][] = [
-    ["Show the Hedera network exchange rate and search the web for 0xpay.fun", /separate tasks/],
-    ["Export the Hedera x402 directory as CSV and get today’s ETH/USD market snapshot", /separate tasks/],
+    ["Export the Hedera x402 directory as CSV and get the historical ETH/USD price", /separate tasks/],
     ["Get the Hedera network exchange rate on both testnet and mainnet", /one Hedera network/],
     ["Get ETH/USD and BTC/USD prices", /one asset per snapshot/],
-    ["Search the web for public information about 0xpay.fun", /General web search/],
   ];
   for (const [task, expected] of tasks) {
     const value = await (await quoteRequest({ task })).json();
@@ -23,6 +21,109 @@ test("rejects mixed work, both networks, and multiple market assets before calli
     if (task.includes("BTC/USD")) assert.deepEqual(value.alternatives.map(({ label }: { label: string }) => label), ["BTC/USD", "ETH/USD"]);
   }
   assert.equal(call.mock.callCount(), 0);
+});
+
+test("stops video work and dependent lookups before calling a provider", async t => {
+  const outbound = t.mock.method(globalThis, "fetch", async (target: RequestInfo | URL, init?: RequestInit) => {
+    const host = new URL(String(target)).hostname;
+    assert.ok(["api.blocky402.com", "facilitator.amnt.io"].includes(host));
+    assert.equal(new Headers(init?.headers).has("payment-signature"), false);
+    return new Response(null, { status: 503 });
+  });
+  const request = (task: string) => quoteRequest({ network: "hedera:mainnet", task });
+  const lookup = "Show the Hedera fee conversion";
+  const mixed = await (await request(lookup + " and generate a video")).json();
+  assert.equal(mixed.kind, "unavailable");
+  assert.match(mixed.message, /cannot fulfill together/);
+  assert.deepEqual(mixed.work.steps, [lookup, "generate a video"]);
+  assert.equal(mixed.quote, undefined);
+  assert.equal(mixed.supplierDiscovery.state, "unavailable");
+  assert.ok(outbound.mock.callCount() > 0, "Only the catalog was checked");
+  outbound.mock.resetCalls();
+
+  const dependent = await (await request(lookup + " then find x402 suppliers using that result")).json();
+  assert.equal(dependent.kind, "clarify");
+  assert.match(dependent.message, /earlier result/);
+  assert.equal(dependent.quote, undefined);
+  const draft = await (await quoteRequest({ task: "Write a short note about Hedera; " + lookup + " on Mainnet" })).json();
+  assert.equal(draft.kind, "unavailable");
+  assert.deepEqual(draft.work.steps, ["Write a short note about Hedera", lookup + " on Mainnet"]);
+  assert.equal(draft.quote, undefined);
+  const implicitDependency = await (await request(lookup + " and find x402 suppliers that accept this rate")).json();
+  assert.equal(implicitDependency.kind, "clarify");
+  assert.equal(outbound.mock.callCount(), 0);
+});
+
+test("runs a Mainnet fee and supplier lookup in one request without opening checkout", async t => {
+  const mainnet = "hedera:mainnet";
+  const rateTask = "Show the Hedera fee conversion on Mainnet";
+  const catalogTask = "export the x402 directory as CSV";
+  const outbound = t.mock.method(globalThis, "fetch", async (target: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(target));
+    assert.equal(new Headers(init?.headers).has("payment-signature"), false);
+    if (url.href === "https://mainnet-public.mirrornode.hedera.com/api/v1/network/exchangerate") {
+      return Response.json({ current_rate: {
+        cent_equivalent: 45, hbar_equivalent: 10, expiration_time: Math.floor(Date.now() / 1000) + 60,
+      } });
+    }
+    if (url.hostname === "api.rhizo.reza.dev") {
+      const terms = Buffer.from(JSON.stringify({ x402Version: 2, resource: { url: url.href }, accepts: [] })).toString("base64");
+      return new Response(null, { status: 402, headers: { "payment-required": terms } });
+    }
+    assert.ok(["api.blocky402.com", "facilitator.amnt.io"].includes(url.hostname), url.href);
+    assert.equal(url.searchParams.get("network"), mainnet);
+    return Response.json({ pagination: { total: 2 }, items: [
+      { resource: "https://example.org/mainnet", accepts: [{ network: mainnet, asset: "0.0.0", amount: "10" }] },
+      { resource: "https://example.org/testnet", accepts: [{ network: "hedera:testnet", asset: "0.0.0", amount: "20" }] },
+    ] });
+  });
+
+  const response = await quotePost(new Request("http://localhost/api/quote", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ task: rateTask + " and " + catalogTask, maxPrice: "1", deadline: "hour" }),
+  }));
+  const result = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.has("payment-required"), false);
+  assert.equal(result.kind, "combined");
+  assert.equal(result.network, mainnet);
+  assert.equal(result.complete, true);
+  assert.equal(result.quote, undefined);
+  assert.deepEqual(result.results.map(({ task, result }: { task: string; result: { kind: string; network: string; quote?: unknown } }) =>
+    [task, result.kind, result.network, result.quote]), [
+    [rateTask, "exchange-rate", mainnet, undefined],
+    [catalogTask, "catalog", mainnet, undefined],
+  ]);
+  assert.equal(result.results[0].result.usdPerHbar, "0.04500000");
+  assert.match(result.results[1].result.csv, /example\.org\/mainnet/);
+  assert.doesNotMatch(result.results[1].result.csv, /example\.org\/testnet/);
+  assert.equal(outbound.mock.callCount(), 6);
+});
+
+test("reports an unavailable step and partial catalog coverage without discarding the CSV", async t => {
+  const outbound = t.mock.method(globalThis, "fetch", async (target: RequestInfo | URL) => {
+    const url = new URL(String(target));
+    if (url.hostname !== "api.blocky402.com") return new Response(null, { status: 503 });
+    return Response.json({ pagination: { total: 1 }, items: [
+      { resource: "https://example.org/mainnet", accepts: [{ network: "hedera:mainnet", asset: "0.0.0", amount: "10" }] },
+    ] });
+  });
+  const mismatch = await quoteRequest({ task: "Show the Hedera fee conversion on Testnet and export the Mainnet x402 directory as CSV" });
+  assert.equal(mismatch.status, 400);
+  assert.equal(outbound.mock.callCount(), 0);
+
+  const response = await quoteRequest({ network: "hedera:mainnet", task: "Show the Hedera fee conversion and export the x402 directory as CSV" });
+  const result = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(result.kind, "combined");
+  assert.equal(result.complete, false);
+  assert.equal(result.quote, undefined);
+  assert.match(result.message, /incomplete|unavailable/);
+  assert.equal(result.results[0].result.kind, "unavailable");
+  assert.match(result.results[0].result.message, /Mirror Node/);
+  assert.equal(result.results[1].result.kind, "catalog");
+  assert.equal(result.results[1].result.partial, true);
+  assert.match(result.results[1].result.csv, /example\.org\/mainnet/);
 });
 
 test("reads an explicit network without mistaking a domain or chat prompt for a network selection", async t => {
@@ -40,11 +141,6 @@ test("reads an explicit network without mistaking a domain or chat prompt for a 
   assert.equal(conflict.status, 400);
   assert.match((await conflict.json()).message, /different network/);
 
-  const unsupported = await quoteRequest({ task: "Generate a short product video" });
-  const body = await unsupported.json();
-  assert.equal(body.kind, "unavailable");
-  assert.equal(body.quote, undefined);
-  assert.deepEqual(body.alternatives, [{ label: "Find video suppliers", task: "Find x402 services for video" }]);
   assert.equal(fetchSpy.mock.callCount(), 0);
 });
 

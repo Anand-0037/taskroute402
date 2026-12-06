@@ -1,5 +1,6 @@
-import { capabilityNetworks, capabilityResponse, paymentCurrency, paymentNetwork } from "@/lib/capabilities";
-import { evmPreparation, exampleDeliveredOrder, exampleOrderAccess, exampleQuote, nativeInput, quoteInput } from "@/lib/api-examples";
+import { scoutbookFeed } from "@/lib/scoutbook-task";
+import { capabilityNetworks, lookupComposition, mixedComposition, paidComposition, paymentCurrency, paymentNetwork } from "@/lib/capabilities";
+import { exampleCapabilities, evmPreparation, exampleDeliveredOrder, exampleOrderAccess, exampleQuote, nativeInput, quoteInput } from "@/lib/api-examples";
 import { publicOrigin } from "@/lib/site";
 
 const string = { type: "string" };
@@ -44,6 +45,7 @@ const discoveryListings = { type: "array", items: object({
   order: { oneOf: [
     object({ capability: { const: "market-snapshot" }, pair: string }),
     object({ capability: { const: "rhizo-chat" } }),
+    object({ capability: { const: scoutbookFeed.id } }),
   ] },
   requestExample: object({ method: { ...string, enum: ["GET", "POST"] }, body: string }, ["method"]),
   priceEvidence: { ...string, enum: ["directory", "operator-manifest", "live-challenge"] },
@@ -69,7 +71,34 @@ const quoteTerms = {
 const quoteProblem = (kind: "budget" | "unavailable" | "invalid" | "clarify") =>
   object({ kind: { ...string, const: kind }, message: string,
     alternatives: { type: "array", items: object({ label: string, task: string }) },
-    ...quoteTerms }, ["kind", "message"]);
+    ...quoteTerms,
+    ...(kind === "unavailable" ? { requiresTestnetConfirmation: { type: "boolean", const: true },
+      supplierDiscovery: object({
+        network: { ...string, enum: capabilityNetworks },
+        state: { ...string, enum: ["available", "unavailable"] },
+        partial: { type: "boolean" },
+        steps: { type: "array", maxItems: 4, items: object({
+          query: string, offers: { type: "integer", minimum: 0 },
+          listings: { type: "array", items: object({ name: string, description: string, endpoint: { ...string, format: "uri" },
+            price: string, source: string }) },
+        }) },
+      }),
+      videoSupplierOffer: object({
+      provider: { ...string, const: "x402video" }, network: { ...string, const: "eip155:8453" },
+      asset: { ...string, const: "USDC" }, amountAtomic: { ...string, pattern: "^[1-9][0-9]{0,11}$" },
+      checkedAt: timestamp, evidence: { ...string, const: "live-challenge" },
+    }) } : {}),
+  }, ["kind", "message"]);
+const freeLookupResults = [
+  object({ kind: { ...string, const: "catalog" }, message: string, csv: string,
+    offers: { type: "integer", minimum: 0 }, network: { ...string, enum: capabilityNetworks }, ...coverage }),
+  object({ kind: { ...string, const: "catalog-search" }, message: string, query: string,
+    offers: { type: "integer", minimum: 0 }, network: { ...string, enum: capabilityNetworks },
+    listings: discoveryListings, ...coverage }),
+  object({ kind: { ...string, const: "exchange-rate" }, message: string,
+    network: { ...string, enum: capabilityNetworks }, usdPerHbar: decimal, expiresAt: { ...string, format: "date-time" },
+    source: { ...string, format: "uri" } }),
+];
 const orderAccess = object({ orderId: { ...string, format: "uuid" }, status, accessToken: string });
 const conditionalReading = object({ priceUsd: usdReading, observedAt: nullableTimestamp, retrievedAt: timestamp, source: string });
 const conditionalReceipt = object({
@@ -84,9 +113,22 @@ const conditionalReceipt = object({
   contributionBeforeOperatingCostsTinybars: { type: ["string", "null"], pattern: "^-?[0-9]+$" },
 }, ["policy", "branch", "primary", "spendStatus", "maximumSupplierTinybars", "actualSupplierTinybars",
   "unusedSupplierTinybars", "sellerFeesTinybars", "contributionBeforeOperatingCostsTinybars"]);
+const privateLookupResults = { type: "array", maxItems: mixedComposition.maximumLookups, items: { oneOf: [
+  object({ kind: { ...string, const: "exchange-rate" }, network, usdPerHbar: decimal, expiresAt: timestamp,
+    source: { ...string, format: "uri" } }),
+  object({ kind: { ...string, enum: ["catalog", "catalog-search"] }, network, query: string, csv: string,
+    offers: { type: "integer", minimum: 0 }, partial: { type: "boolean" } }),
+] } };
 const order = object({
+  expectedLookupCount: { type: "integer", minimum: 0, maximum: mixedComposition.maximumLookups },
+  scoutbookComposition: { type: "boolean", description: "The order combines a Scoutbook shortlist with another approved task." },
+  scoutbookCompositionIndependent: { type: "boolean", description: "Both tasks were requested independently." },
+  conditionalPolicy,
   conditionalReceipt,
-  id: { ...string, format: "uuid" }, status, capabilityId: string, result: object({ kind: { ...string, enum: ["text", "svg", "image"] }, content: string }), failure: string, transaction: string,
+  id: { ...string, format: "uuid" }, status, capabilityId: string, result: object({
+    kind: { ...string, enum: ["text", "svg", "image"] }, content: string, lookupResults: privateLookupResults,
+    scoutbookSourceText: { ...string, description: "The original verified shortlist from a delivered Scoutbook composition." },
+  }, ["kind", "content"]), failure: string, transaction: string,
   marketSnapshot: object({
     pair: string,
     priceUsd: { ...string, pattern: "^\\d+(\\.\\d+)?$", description: "Supplier-reported price from the delivered result, as a decimal USD string." },
@@ -97,16 +139,22 @@ const order = object({
   supplierTransaction: string, refundTransaction: string, amountPaid: tinybars, amountRefunded: tinybars,
   subcontractSteps: { type: "array", items: object({
     position: { type: "integer", enum: [1, 2] }, budget: tinybars, status: string,
+    provider: { ...string, enum: ["oracle7", "rhizo", "scoutbook"] }, label: string, inputSource: { ...string, const: "prior_text" },
     amount: { type: ["string", "null"] }, transaction: { type: ["string", "null"] },
-  }) },
+  }, ["position", "budget", "status", "amount", "transaction"]) },
 }, ["id", "status"]);
+
+const publicRateLimit = {
+  ...reply("Public request limit reached", object({ message: string })),
+  headers: { "Retry-After": header("Wait time in seconds.") },
+};
 
 const spec = {
   openapi: "3.1.0",
   info: {
     title: "TaskRoute 402 API",
     version: "1.0.0",
-    description: "Quote, purchase and retrieve market snapshots and conditional BTC/USD threshold checks on Hedera testnet. Buyer payments use test HBAR.",
+    description: "Quote, purchase and retrieve verified work from approved suppliers. Supported jobs can use one fixed-price Hedera testnet order for multiple steps.",
   },
   servers: [{ url: publicOrigin ?? "/" }],
   externalDocs: { url: (publicOrigin ?? "") + "/docs", description: "TaskRoute integration guide" },
@@ -120,17 +168,34 @@ const spec = {
             description: "Public capability list",
             content: {
               "application/json": {
-                schema: object({ network, currency, networks: { type: "array", items: { ...string, enum: capabilityNetworks } }, quoteEndpoint: string, discoveryEndpoint: string, capabilities: {
+                schema: object({ network, currency, networks: { type: "array", items: { ...string, enum: capabilityNetworks } }, quoteEndpoint: string,
+                  planEndpoint: string, discoveryEndpoint: string, lookupComposition: object({
+                    id: { ...string, const: lookupComposition.id }, networks: { type: "array", items: { ...string, enum: capabilityNetworks } },
+                    requiresPayment: { type: "boolean", const: false }, maximumSteps: { type: "integer", const: lookupComposition.maximumSteps },
+                  }), paidComposition: object({
+                    id: { ...string, const: paidComposition.id }, networks: { type: "array", items: network },
+                    requiresPayment: { type: "boolean", const: true }, maximumSteps: { type: "integer", const: paidComposition.maximumSteps },
+                    availability: { ...string, enum: ["checkout_ready", "preview_only"] },
+                    dependentTextOperations: { type: "array", items: { ...string, enum: paidComposition.dependentTextOperations } },
+                    dependentScoutbookOperation: { ...string, const: paidComposition.dependentScoutbookOperation },
+                    scoutbookMarketAvailability: { ...string, enum: ["checkout_ready", "preview_only"], description: "Independent Scoutbook and market snapshot orders that do not require Rhizo." },
+                  }, ["id", "networks", "requiresPayment", "maximumSteps", "dependentTextOperations"]),
+                  mixedComposition: object({
+                    id: { ...string, const: mixedComposition.id }, networks: { type: "array", items: network },
+                    requiresPayment: { type: "boolean", const: true }, maximumLookups: { type: "integer", const: mixedComposition.maximumLookups },
+                    availability: { ...string, enum: ["checkout_ready", "preview_only"] },
+                    scoutbookAvailability: { ...string, enum: ["checkout_ready", "preview_only"], description: "One paid Scoutbook shortlist with up to three free lookups on Hedera testnet." },
+                  }, ["id", "networks", "requiresPayment", "maximumLookups"]), capabilities: {
                   type: "array", items: object({ id: string, label: string, description: string, format: string, page: string, exampleTask: string, pairs: { type: "array", items: string }, requiresPayment: { type: "boolean" },
                     availability: { ...string, enum: ["checkout_ready", "preview_only", "free_lookup"] },
                     networks: { type: "array", items: { ...string, enum: capabilityNetworks } } }, ["id", "label", "description", "format", "page", "exampleTask", "requiresPayment", "availability", "networks"]),
                 } }),
-                example: { ...capabilityResponse, capabilities: capabilityResponse.capabilities.map((entry) => ({
-                  ...entry, availability: entry.requiresPayment ? "preview_only" : "free_lookup",
-                })) },
+                example: exampleCapabilities,
               },
             },
           },
+          "429": publicRateLimit,
+          "503": reply("Capability admission unavailable", object({ message: string })),
         },
       },
     },
@@ -138,7 +203,7 @@ const spec = {
       get: {
         operationId: "getReadiness",
         summary: "Check configuration, worker presence, seller reserve and catalog freshness",
-        responses: { "200": reply("This check does not reserve funds or prepare a quote.", object({
+        responses: { "200": reply("Public status snapshot. Checkout checks current readiness independently.", object({
           version: commitSha,
           release: object({ webSha: commitSha, checkoutSha: commitSha, requiredWorkerProtocol: { type: "integer" },
             checkoutWorkerProtocol: { type: ["integer", "null"] },
@@ -164,11 +229,18 @@ const spec = {
           }),
           workerReady: object({ testnet: { type: "boolean" }, mainnet: { type: "boolean", const: false } }),
           conditionalCheckoutAvailable: object({ testnet: { type: "boolean" }, mainnet: { type: "boolean", const: false } }),
+          composedCheckoutAvailable: object({ testnet: { type: "boolean" }, mainnet: { type: "boolean", const: false } }),
+          mixedCheckoutAvailable: object({ testnet: { type: "boolean" }, mainnet: { type: "boolean", const: false } }),
+          scoutbookCheckoutAvailable: object({ testnet: { type: "boolean" }, mainnet: { type: "boolean", const: false } }),
           checkoutAvailable: object({ testnet: { type: "boolean" }, mainnet: { type: "boolean", const: false } }),
           rhizoCheckoutAvailable: object({ testnet: { type: "boolean" }, mainnet: { type: "boolean", const: false } }),
-          testnetCheckoutBlocker: { enum: ["configuration", "worker", "reserve", "reserve_unverified", "facilitator", null] },
+          testnetCheckoutBlocker: { enum: ["configuration", "paused", "worker", "reserve", "reserve_unverified", "facilitator", null],
+            description: "When paused, new payments are unavailable. Price previews and existing order recovery remain available." },
         }, ["version", "release", "databaseReady", "catalogFresh", "catalogAvailability", "workerLive",
-          "workerQueueProgressAt", "workerReady", "checkoutAvailable", "rhizoCheckoutAvailable", "testnetCheckoutBlocker"])) },
+          "workerQueueProgressAt", "workerReady", "checkoutAvailable", "rhizoCheckoutAvailable", "testnetCheckoutBlocker"])),
+          "429": publicRateLimit,
+          "503": reply("Readiness temporarily unavailable", object({ message: string })),
+        },
       },
     },
     "/api/discovery": {
@@ -179,11 +251,13 @@ const spec = {
           query: { ...string, minLength: 2, maxLength: 240 },
           network: { ...string, enum: capabilityNetworks },
           includeWeb: { type: "boolean", default: false },
+          useAI: { type: "boolean", description: "Allow an external model to interpret a public query when configured. Applies independently of website leads. Older callers that omit this flag inherit includeWeb." },
         }, ["query", "network"]), { query: "Find an API for chat completions", network: paymentNetwork, includeWeb: false }),
         responses: {
           "200": reply("Indexed offers, source coverage, and optional public search leads", object({
             network: { ...string, enum: capabilityNetworks }, query: string,
             terms: { type: "array", items: string }, interpreted: { type: "boolean" },
+            interpretation: { ...string, enum: ["not_requested", "applied", "fallback"] },
             domain: string, paymentRequired: { const: false },
             catalog: object({
               available: { type: "boolean" }, partial: { type: "boolean" },
@@ -196,11 +270,12 @@ const spec = {
               provider: { ...string, enum: ["github", "firecrawl"] },
               leads: { type: "array", items: object({ url: string, title: string, description: string }) },
             }, ["state", "leads"]),
-          }, ["network", "query", "terms", "interpreted", "paymentRequired", "catalog", "web"])),
+          }, ["network", "query", "terms", "interpreted", "interpretation", "paymentRequired", "catalog", "web"])),
           "400": reply("Invalid network or public research query"),
           "408": reply("Discovery request body did not arrive in time"),
           "413": reply("Discovery request body exceeded its size limit"),
-          "503": { description: "No requested source is currently available. The body includes source status." },
+          "429": publicRateLimit,
+          "503": { description: "Request admission or all requested sources are temporarily unavailable." },
         },
       },
     },
@@ -220,20 +295,45 @@ const spec = {
             "text/csv": { schema: string },
           } },
           "400": reply("Invalid filters", object({ message: string })),
-          "503": reply("Catalog unavailable", object({ message: string })),
+          "429": publicRateLimit,
+          "503": reply("Catalog or request admission unavailable", object({ message: string })),
+        },
+      },
+    },
+    "/api/plan": {
+      post: {
+        operationId: "proposeTaskPlan",
+        summary: "Interpret a task before requesting a quote",
+        description: "Recognized requests use local rules. With consent and available capacity, unclear public requests may be sent to an external planning provider. To approve a plan, send its task and network to /api/quote with your budget and deadline.",
+        requestBody: body(object({ task: { ...string, maxLength: 1500 },
+          network: { ...string, enum: capabilityNetworks }, allowExternal: { type: "boolean", default: false } }, ["task", "network"])),
+        responses: {
+          "200": reply("A proposed plan, a clarification, or an unsupported request", { oneOf: [
+            object({ kind: { ...string, const: "proposed" }, source: { ...string, enum: ["rules", "groq", "gemini"] },
+              plan: object({ version: { type: "integer", const: 1 }, capabilityId: string, objective: string, task: string,
+                network: { ...string, enum: capabilityNetworks }, paid: { type: "boolean" }, steps: { type: "array", items: object({
+                  id: string, label: string, dependsOn: { type: "array", items: string },
+                  charge: { ...string, enum: ["free", "required", "conditional"] },
+                }) } }) }),
+            object({ kind: { ...string, enum: ["clarify", "unsupported"] }, message: string }),
+          ] }),
+          "400": reply("Invalid input"), "408": reply("Request timed out"), "413": reply("Request too large"),
+          "429": publicRateLimit, "503": reply("Assisted planning unavailable"),
         },
       },
     },
     "/api/quote": {
       post: {
         operationId: "requestQuote",
-        summary: "Describe a task to get a clarification, a free lookup, or a price for supported work",
+        summary: "Describe a task to get a clarification, free results, or a price for supported work",
         requestBody: {
           required: true,
           content: {
             "application/json": {
               schema: object({
                 task: { ...string, minLength: 2, maxLength: 1500 },
+                confirmTestnet: { type: "boolean", default: false, description: "After the buyer chooses Check Testnet price, resend the original Mainnet request with this flag. It permits a Testnet quote only." },
+                checkVideoSupplier: { type: "boolean", default: false, description: "Check an unsigned public sample when the task requests video. The buyer's brief stays private and the result cannot be paid." },
                 network: { ...string, enum: capabilityNetworks, default: paymentNetwork },
                 maxPrice: { ...decimal, description: "Positive decimal budget in HBAR. Omit it for a non-payable estimate or free lookup." },
                 deadline: { ...string, enum: ["asap", "hour", "today", "tomorrow"], description: "Required for payable quotes. 15 minutes, 1 hour, 8 hours or 24 hours." },
@@ -248,14 +348,14 @@ const spec = {
               kind: { ...string, const: "matched" }, message: string,
               ...quoteTerms, quote,
             }, ["kind", "message", "capability", "capabilityId", "format", "supplierMinimum", "network"]),
-            object({ kind: { ...string, const: "catalog" }, message: string, csv: string,
-              offers: { type: "integer", minimum: 0 }, network: { ...string, enum: capabilityNetworks }, ...coverage }),
-            object({ kind: { ...string, const: "catalog-search" }, message: string, query: string,
-              offers: { type: "integer", minimum: 0 }, network: { ...string, enum: capabilityNetworks },
-              listings: discoveryListings, ...coverage }),
-            object({ kind: { ...string, const: "exchange-rate" }, message: string,
-              network: { ...string, enum: capabilityNetworks }, usdPerHbar: decimal, expiresAt: { ...string, format: "date-time" },
-              source: { ...string, format: "uri" } }),
+            ...freeLookupResults,
+            object({ kind: { ...string, const: "combined" }, message: string,
+              network: { ...string, enum: capabilityNetworks },
+              complete: { type: "boolean", description: "True when every lookup returned a complete result." },
+              results: { type: "array", minItems: 2, maxItems: lookupComposition.maximumSteps, items: object({
+                task: string, result: { oneOf: [...freeLookupResults, quoteProblem("unavailable")] },
+              }) },
+            }),
             quoteProblem("clarify"),
             quoteProblem("budget"),
             quoteProblem("unavailable"),
@@ -273,7 +373,7 @@ const spec = {
       post: {
         operationId: "checkoutNative",
         summary: "Get or satisfy a native Hedera x402 challenge",
-        description: "Use the exact challenge terms. Bind the transfer memo to taskroute:<quote ID>. Resume with the same signed payload after an interrupted response.",
+        description: "Use the exact challenge terms. Set the transfer memo to the literal prefix `taskroute:` followed immediately by the exact quote UUID. For example, `taskroute:00000000-0000-4000-8000-000000000001`. Resume with the same signed payload after an interrupted response.",
         parameters: [{
           in: "header", name: "PAYMENT-SIGNATURE",
           ...header("Base64 JSON x402 v2 PaymentPayload. Omit on the first call to request a challenge."),
@@ -344,7 +444,9 @@ const spec = {
           "404": reply("Quote not found"),
           "409": reply("Reservation unavailable, conflicting payment, or an additional payment recorded for review"),
           "410": reply("Quote is no longer payable during preparation"),
-          "422": reply("On-chain transfer did not match the expected payment"),
+          "422": reply("Payment evidence did not match, or Hedera confirmed that the original transfer reverted",
+            object({ message: string, paymentState: { ...string, const: "failed-no-transfer",
+              description: "Only set after Hedera confirms the original transfer failed without crediting TaskRoute. Network fees may apply." } }, ["message"])),
           "425": reply("Mirror Node is indexing. Retry with the same hash and secret."),
           "503": reply("Verification unavailable"),
         },

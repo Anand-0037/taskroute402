@@ -190,17 +190,54 @@ test("scopes a domain search to its hosts and the selected Hedera network withou
   assert.equal(fetcher.mock.calls.some(call => new URL(String(call.arguments[0])).hostname.endsWith("0xpay.fun")), false);
 });
 
-test("general web research is explicit and does not ask for payment or supplier fetches", async context => {
-  const fetcher = context.mock.method(globalThis, "fetch", async () => { throw Error("Unexpected request"); });
+test("returns indexed same-network leads inside the original unfulfillable request without starting checkout", async context => {
+  const privateDomain = "private-brief.example";
+  const fetcher = context.mock.method(globalThis, "fetch", async (target: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(target));
+    assert.doesNotMatch(url.href + String(init?.body ?? ""), new RegExp(privateDomain));
+    assert.equal(new Headers(init?.headers).has("payment-signature"), false);
+    if (!["api.blocky402.com", "api.testnet.blocky402.com"].includes(url.hostname)) {
+      assert.ok(["facilitator.amnt.io", "spread-agent.vercel.app"].includes(url.hostname), url.href);
+      return new Response(null, { status: 503 });
+    }
+    const items = ["hedera:testnet", "hedera:mainnet"].flatMap(network => [
+      { resource: "https://search.example/" + network, description: "Web search service",
+        accepts: [{ network, asset: "0.0.0", amount: "7" }] },
+      { resource: "https://video.example/" + network, description: "UGC video generation",
+        accepts: [{ network, asset: "0.0.0", amount: "8" }] },
+      { resource: "https://pdf.example/" + network, description: "Compress PDF files",
+        accepts: [{ network, asset: "0.0.0", amount: "9" }] },
+    ]);
+    return Response.json({ pagination: { total: items.length }, items });
+  });
   for (const network of ["hedera:testnet", "hedera:mainnet"]) {
-    const response = await quoteRequest({ task: "Search the web for 0xpay.fun using x402", network });
+    const response = await quoteRequest({ task: "Search the web for " + privateDomain + " using x402", network,
+      maxPrice: "1", deadline: "hour" });
     const result = await response.json();
-    assert.match(result.message, /General web search is unavailable/);
+    assert.match(result.message, /cannot complete a general web search/);
     assert.equal(result.quote, undefined);
+    assert.equal(response.headers.has("payment-required"), false);
+    assert.equal(result.supplierDiscovery.network, network);
+    assert.deepEqual(result.supplierDiscovery.steps[0].listings.map((item: { endpoint: string }) => item.endpoint),
+      ["https://search.example/" + network]);
   }
-  const unsupported = await (await quoteRequest({ task: "Create an animated commercial for my company" })).json();
-  assert.equal(unsupported.kind, "unavailable");
-  assert.equal(fetcher.mock.callCount(), 0);
+  const videoResponse = await quoteRequest({ task: "Create a UGC video with captions for " + privateDomain });
+  const video = await videoResponse.json();
+  assert.equal(video.kind, "unavailable");
+  assert.equal(video.quote, undefined);
+  assert.equal(videoResponse.headers.has("payment-required"), false);
+  assert.deepEqual(video.supplierDiscovery.steps.map((step: { query: string }) => step.query),
+    ["video generation", "transcription"]);
+  assert.equal(video.supplierDiscovery.steps[1].offers, 0);
+  const generic = await (await quoteRequest({ task: "Compress a PDF." })).json();
+  assert.equal(generic.kind, "unavailable");
+  assert.equal(generic.quote, undefined);
+  assert.equal(generic.supplierDiscovery.steps[0].query, "Requested work");
+  assert.deepEqual(generic.supplierDiscovery.steps[0].listings.map((item: { endpoint: string }) => item.endpoint),
+    ["https://pdf.example/hedera:testnet"]);
+  assert.ok(fetcher.mock.callCount() > 0);
+  assert.equal(fetcher.mock.calls.some(call => ["video.example", "search.example", "pdf.example", privateDomain, "api.x402video.com", "api.rhizo.reza.dev"].includes(
+    new URL(String(call.arguments[0])).hostname)), false);
 });
 
 test("stops repeated catalog pages and preserves earlier findings", async context => {

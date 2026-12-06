@@ -17,6 +17,136 @@ const client = resolve(cwd, "scripts/agent-buy.ts");
 const id = "00000000-0000-4000-8000-000000000001";
 const accessToken = "a".repeat(43);
 
+test("the agent reviews a discovered plan without quoting or starting checkout", async () => {
+  const paths: string[] = [];
+  const requests: object[] = [];
+  const task = "How much is one Bitcoin trading for?";
+  let planNetwork = "hedera:testnet";
+  let remotePlan = false;
+  let availability = "checkout_ready";
+  const server = createServer(async (request, response) => {
+    const path = request.url ?? "";
+    paths.push(path);
+    const json = (body: object) => response.setHeader("Content-Type", "application/json").end(JSON.stringify(body));
+    if (path === "/llms.txt") return response.end("- [Capabilities API](/api/capabilities)\n");
+    if (path === "/api/capabilities") return json({ network: "hedera:testnet", currency: "HBAR",
+      planEndpoint: remotePlan ? "https://other.example/api/plan" : "/api/plan", quoteEndpoint: "/api/quote",
+      capabilities: [{ id: "market-snapshot", requiresPayment: true, networks: ["hedera:testnet"], availability }] });
+    if (path === "/api/plan") {
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      requests.push(JSON.parse(body));
+      return json({ kind: "proposed", source: "rules", plan: {
+        version: 1, capabilityId: "market-snapshot", task: "Get a BTC/USD market snapshot", network: planNetwork,
+        paid: true, objective: "BTC/USD snapshot", steps: [],
+      } });
+    }
+    if (path === "/api/quote") {
+      response.statusCode = 503;
+      return json({ kind: "unavailable", message: "The approved supplier is unavailable. You have not been charged." });
+    }
+    response.statusCode = 404;
+    return response.end();
+  });
+
+  try {
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const origin = "http://127.0.0.1:" + address.port;
+    const invoke = (...args: string[]) => run(process.execPath, ["--import", loader, client, "--url", origin, ...args],
+      { env: { ...process.env, NODE_USE_ENV_PROXY: "0" }, timeout: 12000 });
+
+    const { stdout } = await invoke("--plan", task);
+    assert.equal(JSON.parse(stdout).plan.task, "Get a BTC/USD market snapshot");
+    assert.deepEqual(paths, ["/llms.txt", "/api/capabilities", "/api/plan"]);
+    assert.deepEqual(requests, [{ task, network: "hedera:testnet", allowExternal: false }]);
+    await assert.rejects(invoke("--plan", "--pay", task), { stderr: /Review the plan/ });
+    assert.equal(paths.length, 3);
+
+    planNetwork = "hedera:mainnet";
+    await assert.rejects(invoke("--plan", "--allow-external-planning", task), { stderr: /outside the selected network/ });
+    assert.deepEqual(requests[1], { task, network: "hedera:testnet", allowExternal: true });
+
+    remotePlan = true;
+    await assert.rejects(invoke("--plan", task), { stderr: /outside this TaskRoute instance/ });
+    assert.equal(requests.length, 2);
+
+    await assert.rejects(invoke("--max-hbar", "0.05", "Get a BTC/USD market snapshot"),
+      { stderr: /The approved supplier is unavailable. You have not been charged/ });
+    availability = "preview_only";
+    await assert.rejects(invoke("--max-hbar", "0.05", "--challenge", "Get a BTC/USD market snapshot"),
+      { stderr: /capability is preview only/ });
+    assert.equal(paths.filter(path => path === "/api/quote").length, 1);
+    assert.ok(paths.every(path => !path.includes("checkout")));
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  }
+});
+
+test("a free-form agent receives a network-specific shortlist without a wallet or checkout", async () => {
+  const paths: string[] = [];
+  const requests: Record<string, unknown>[] = [];
+  const task = "Make a short product video with captions.";
+  const mainnetTask = "Make a short product video with captions on Hedera Mainnet.";
+  let variant: "valid" | "wrong-network" | "injected-quote" | "unsafe-url" = "valid";
+  const server = createServer(async (request, response) => {
+    paths.push(request.url ?? "");
+    const json = (value: object) => response.setHeader("Content-Type", "application/json").end(JSON.stringify(value));
+    if (request.url === "/llms.txt") return response.end("- [Capabilities API](/api/capabilities)\n");
+    if (request.url === "/api/capabilities") return json({
+      network: "hedera:testnet", currency: "HBAR", quoteEndpoint: "/api/quote", capabilities: [],
+    });
+    if (request.url === "/api/quote") {
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      const input = JSON.parse(body);
+      requests.push(input);
+      return json({ kind: "unavailable", message: "TaskRoute cannot fulfill this video request.",
+        ...(variant === "injected-quote" && { quote: { id } }),
+        supplierDiscovery: { network: variant === "wrong-network" ? "hedera:mainnet" : input.network,
+          state: "available", partial: false, steps: [{ query: "video generation", offers: 1, listings: [
+            { name: "Example service", endpoint: variant === "unsafe-url" ? "https://user@video.example.net/api" : "https://video.example.net/api",
+              description: "Short video generation", price: "0.1 HBAR", source: "Fixture catalog" },
+          ] }, { query: "transcription", offers: 0, listings: [] }] } });
+    }
+    response.statusCode = 404;
+    return response.end();
+  });
+
+  try {
+    await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const invoke = (...args: string[]) => run(process.execPath, ["--import", loader, client,
+      "--url", "http://127.0.0.1:" + address.port, ...args],
+    { env: { ...process.env, NODE_USE_ENV_PROXY: "0" }, timeout: 12000 });
+
+    const testnet = JSON.parse((await invoke(task)).stdout);
+    assert.equal(testnet.kind, "unavailable");
+    assert.equal(testnet.checkoutAvailable, false);
+    assert.equal(testnet.supplierDiscovery.network, "hedera:testnet");
+    assert.deepEqual(testnet.supplierDiscovery.steps.map((step: { offers: number }) => step.offers), [1, 0]);
+    const mainnet = JSON.parse((await invoke(mainnetTask)).stdout);
+    assert.equal(mainnet.supplierDiscovery.network, "hedera:mainnet");
+    assert.equal(mainnet.supplierDiscovery.steps[0].listings[0].endpoint, "https://video.example.net/api");
+    await invoke("--max-hbar", "0.05", task);
+    assert.deepEqual(requests, [{ task, network: "hedera:testnet" }, { task: mainnetTask, network: "hedera:mainnet" },
+      { task, network: "hedera:testnet", maxPrice: "0.05", deadline: "hour" }]);
+
+    variant = "wrong-network";
+    await assert.rejects(invoke(task), { stderr: /shortlist did not match the selected network/ });
+    variant = "injected-quote";
+    await assert.rejects(invoke(task), { stderr: /result did not match the selected network or its response contract/ });
+    variant = "unsafe-url";
+    await assert.rejects(invoke(task), { stderr: /shortlist did not match the selected network or its response contract/ });
+    assert.equal(paths.length, 18);
+    assert.ok(paths.every(path => ["/llms.txt", "/api/capabilities", "/api/quote"].includes(path)));
+  } finally {
+    await new Promise<void>((done, reject) => server.close(error => error ? reject(error) : done()));
+  }
+});
+
 test("the buyer rejects a changed seller and replays the exact saved payment after an interruption", async () => {
   const directory = await mkdtemp(resolve(tmpdir(), "taskroute-agent-test-"));
   const signatures: string[] = [];
@@ -374,5 +504,51 @@ test("the buyer outputs free catalog and exchange-rate results without a budget 
     assert.ok(requests.every(path => !path.startsWith("/api/checkout/")));
   } finally {
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  }
+});
+
+test("the agent infers combined lookups from one task and makes no checkout call", async () => {
+  const network = "hedera:mainnet";
+  const first = "Show the Hedera network fee conversion";
+  const second = "export the x402 directory as CSV";
+  const task = first + " and " + second;
+  const paths: string[] = [];
+  let mixedNetwork = false;
+  const server = createServer(async (request, response) => {
+    paths.push(request.url ?? "");
+    const json = (value: object) => response.setHeader("Content-Type", "application/json").end(JSON.stringify(value));
+    if (request.url === "/llms.txt") return response.end("- [Capabilities API](/api/capabilities)\n");
+    if (request.url === "/api/capabilities") return json({
+      network: "hedera:testnet", currency: "HBAR", quoteEndpoint: "/api/quote", capabilities: [],
+      lookupComposition: { id: "combined-lookups", networks: [network], requiresPayment: false, maximumSteps: 4 },
+    });
+    if (request.url === "/api/quote") {
+      let body = "";
+      for await (const part of request) body += part;
+      assert.deepEqual(JSON.parse(body), { task, network });
+      return json({ kind: "combined", complete: true, network, results: [
+        { task: first, result: { kind: "exchange-rate", network, usdPerHbar: "0.05" } },
+        { task: second, result: { kind: "catalog", network: mixedNetwork ? "hedera:testnet" : network, csv: "endpoint,network" } },
+      ] });
+    }
+    response.statusCode = 404;
+    return response.end();
+  });
+
+  try {
+    await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const invoke = (...args: string[]) => run(process.execPath, ["--import", loader, client,
+      "--url", "http://127.0.0.1:" + address.port, "--network", network, ...args, task],
+    { env: { ...process.env, NODE_USE_ENV_PROXY: "0" }, timeout: 12000 });
+    assert.equal(JSON.parse((await invoke()).stdout).results.length, 2);
+    await assert.rejects(invoke("--pay"), { stderr: /Free discovery does not use --pay/ });
+    assert.deepEqual(paths, ["/llms.txt", "/api/capabilities", "/api/quote"]);
+    mixedNetwork = true;
+    await assert.rejects(invoke(), { stderr: /did not return the requested combined results/ });
+    assert.ok(paths.every(path => !path.includes("/api/checkout")));
+  } finally {
+    await new Promise<void>((done, reject) => server.close(error => error ? reject(error) : done()));
   }
 });

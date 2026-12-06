@@ -1,12 +1,13 @@
 import { VerifyError } from "@x402/core/types";
 import {
-  accessToken, acknowledgeNativeSubmission, beginNativeSubmission, claimPayment, failPayment, findOrder,
+  accessToken, acknowledgeNativeSubmission, beginNativeSubmission, checkoutIntakePaused, CheckoutPaused, claimPayment, failPayment, findOrder,
   publicOrderStatus, reconcileNativePayment, rejectUnsubmittedNative, reserveCheckout, type StoredOrder,
 } from "@/server/orders";
 import { assertPayment, challenge, checkoutPath, encode, facilitator, mirrorPayment, network, paymentRequirement } from "@/server/hedera-payments";
 import { krakenAvailable } from "@/server/kraken";
 import { supplierTransactionKey } from "@/server/worker-supplier";
-import { readBoundedJson } from "@/server/request-json";
+import { readBoundedBody, readBoundedJson } from "@/server/request-json";
+import { publicCheckoutBlocker } from "@/server/checkout-readiness";
 import { orderWorkerReady } from "@/server/worker-readiness";
 
 import { checkoutUpstream, relayCheckout, relayUnavailable } from "@/server/checkout-upstream";
@@ -20,6 +21,11 @@ function response(value: object, status = 200, headers: Record<string, string> =
 function fulfillmentUnavailable() {
   return response({ message: "Fulfillment is temporarily unavailable. No payment was submitted." }, 503,
     { "Retry-After": "10" });
+}
+
+function checkoutPaused(signed = false) {
+  return response({ message: signed ? "New checkout is paused. Keep the original payment for recovery."
+    : "New checkout is paused. You can reopen an existing order." }, 503, { "Retry-After": "15" });
 }
 
 function orderResponse(order: StoredOrder, headers?: Record<string, string>) {
@@ -92,8 +98,16 @@ async function resumeNativePayment(order: StoredOrder, signed: SignedPayment, re
 
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
+  const header = request.headers.get("payment-signature");
   if (checkoutUpstream()) {
-    return relayCheckout("/api/checkout/" + id, request).catch(relayUnavailable);
+    const body = await readBoundedBody(request);
+    if (body.status !== 200) return response({ message: body.message }, body.status);
+    // The checkout origin owns payment claims, so it checks whether signed bytes can resume a recorded attempt.
+    if (!header) {
+      const blocker = await publicCheckoutBlocker();
+      if (blocker) return blocker === "paused" ? checkoutPaused() : fulfillmentUnavailable();
+    }
+    return relayCheckout("/api/checkout/" + id, request, body.value).catch(relayUnavailable);
   }
   const parsed = await readBoundedJson(request);
   if (parsed.status !== 200) return response({ message: parsed.message }, parsed.status);
@@ -108,7 +122,6 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   if (order.status === "needs_review" && order.buyer_payment_resolution === "failed" && order.payment_tx === null) {
     return notSubmitted(order.failure ?? "The payment was rejected before submission.", 422);
   }
-  const header = request.headers.get("payment-signature");
   if (order.status === "quoted" && order.expires_at.getTime() <= Date.now()) {
     const message = "This quote expired. Find services again for a fresh price.";
     if (!header) return response({ message }, 410);
@@ -130,6 +143,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   const requirement = paymentRequirement(order);
   if (!header) {
     if (order.status !== "quoted") return response({ message: "This quote already has a payment attempt." }, 409);
+    if (await checkoutIntakePaused(order.pay_to)) return checkoutPaused();
     if (!await orderWorkerReady(order)) return fulfillmentUnavailable();
     return response({ message: "A signed testnet payment is required." }, 402,
       { "PAYMENT-REQUIRED": encode(challenge(requirement, resource)) });
@@ -153,6 +167,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     return resumeNativePayment(order, signed, requirement);
   }
 
+  if (await checkoutIntakePaused(order.pay_to)) return checkoutPaused(true);
   const quoted = order;
   const buyer = body.accountId;
   async function rejectBeforeSubmitting(message: string, status: 410 | 422) {
@@ -196,7 +211,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       if (current && samePayment(current, body.accountId, signed)) return resumeNativePayment(current, signed, requirement);
       return response({ message: "TaskRoute cannot reserve funds for this checkout. No payment was submitted." }, 409);
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof CheckoutPaused) return checkoutPaused(true);
     return response({ message: "TaskRoute could not verify its reserve. No payment was submitted." }, 503);
   }
 

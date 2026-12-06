@@ -1,6 +1,7 @@
-import { readConditionalPolicy } from "./conditional-market";
+import { readConditionalPolicy, type ConditionalPolicy } from "./conditional-market";
+import { evmHash } from "./evm-checkout";
 
-export type OrderAccess = { orderId: string; accessToken: string };
+export type OrderAccess = { orderId: string; accessToken: string; conditionalPolicy?: ConditionalPolicy };
 export const maxReceiptBytes = 4096;
 export const orderAccessKey = "taskroute-testnet-order";
 export const pendingNativeKey = "taskroute-native-pending";
@@ -11,9 +12,10 @@ const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
 
 export function orderAccess(value: unknown): value is OrderAccess {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const { orderId, accessToken } = value as Partial<OrderAccess>;
+  const { orderId, accessToken, conditionalPolicy } = value as Partial<OrderAccess>;
   return typeof orderId === "string" && orderIdPattern.test(orderId) &&
-    typeof accessToken === "string" && tokenPattern.test(accessToken);
+    typeof accessToken === "string" && tokenPattern.test(accessToken) &&
+    (conditionalPolicy === undefined || readConditionalPolicy(conditionalPolicy) !== null);
 }
 
 export function parseOrderReceipt(text: string, currentOrigin: string): OrderAccess | null {
@@ -32,7 +34,8 @@ export function parseOrderReceipt(text: string, currentOrigin: string): OrderAcc
   if (Object.keys(parsed).some(key => !expected.has(key))) return null;
   if ("conditionalPolicy" in parsed && !readConditionalPolicy(parsed.conditionalPolicy)) return null;
   if ("origin" in parsed && parsed.origin !== currentOrigin) return null;
-  return { orderId: parsed.orderId, accessToken: parsed.accessToken };
+  const policy = readConditionalPolicy(parsed.conditionalPolicy);
+  return { orderId: parsed.orderId, accessToken: parsed.accessToken, ...(policy && { conditionalPolicy: policy }) };
 }
 
 export function restoreCheckout(storage: Pick<Storage, "getItem">) {
@@ -47,20 +50,29 @@ export function restoreCheckout(storage: Pick<Storage, "getItem">) {
   function payment(key: string, native: boolean) {
     const pending = read(key);
     if (!pending || typeof pending !== "object") return null;
-    const { path, body, header } = pending as { path?: unknown; body?: unknown; header?: unknown };
+    const { path, body, header, conditionalPolicy } = pending as {
+      path?: unknown; body?: unknown; header?: unknown; conditionalPolicy?: unknown;
+    };
+    const policy = readConditionalPolicy(conditionalPolicy);
+    if (conditionalPolicy !== undefined && !policy) return null;
     if (typeof path !== "string" || typeof body !== "string" || typeof header !== "string" ||
         Boolean(header) !== native || !path.startsWith("/api/checkout/")) return null;
     const id = path.slice("/api/checkout/".length, native ? undefined : -"/evm".length);
     if (!orderIdPattern.test(id) || (!native && !path.endsWith("/evm"))) return null;
-    if (!native) {
-      try {
-        const payload: unknown = JSON.parse(body);
-        if (!payload || typeof payload !== "object") return null;
-      } catch {
+    try {
+      const payload: unknown = JSON.parse(body);
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+      if (native) {
+        if (!("accountId" in payload) || typeof payload.accountId !== "string" ||
+            !/^0[.]0[.][1-9][0-9]*$/.test(payload.accountId)) return null;
+      } else if (!("secret" in payload) || typeof payload.secret !== "string" || !/^[a-f0-9]{64}$/.test(payload.secret) ||
+          ("hash" in payload && (typeof payload.hash !== "string" || !evmHash.test(payload.hash)))) {
         return null;
       }
+      return { path, body, header, ...(policy && { conditionalPolicy: policy }) };
+    } catch {
+      return null;
     }
-    return { path, body, header };
   }
 
   const saved = read(orderAccessKey);
@@ -73,7 +85,7 @@ export function restoreCheckout(storage: Pick<Storage, "getItem">) {
 // Opt-in, same-origin recovery. Keep each order separate if the buyer has multiple tabs open.
 const backupPrefix = "taskroute-testnet-recovery:v1:";
 const recoveryLifetime = 24 * 60 * 60 * 1000;
-export type PaymentAttempt = { path: string; body: string; header: string };
+export type PaymentAttempt = { path: string; body: string; header: string; conditionalPolicy?: ConditionalPolicy };
 type Recovery = { access: OrderAccess | null; attempt: PaymentAttempt | null };
 
 export function backupCheckout(storage: Storage, id: string, recovery: Recovery, now = Date.now()) {

@@ -24,6 +24,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
             <nav aria-label="Project and payment links">
               {sellerLink && <a href={sellerLink}>Hedera testnet seller on HashScan</a>}
               <a href="/api/readiness">Checkout status</a>
+              <Link href="/ledger">Financial ledger</Link>
               <a href="https://github.com/Anand-0037/taskroute402">Source code</a>
               <Link href="/#request">New request <span aria-hidden="true">↑</span></Link>
             </nav>

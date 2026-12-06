@@ -6,6 +6,12 @@ const hash = "0x" + "c".repeat(64);
 const amount = "0.02";
 const value = "0x" + (20_000_000_000_000_000n).toString(16);
 
+test.beforeEach(async ({ context }) => {
+  await context.route("**/api/readiness", route => route.fulfill({ json: {
+    checkoutAvailable: { testnet: true },
+  } }));
+});
+
 function quote(milliseconds: number) {
   const expiresAt = new Date(Date.now() + milliseconds).toISOString();
   return { kind: "matched", message: "Fixture checkout", quote: {
@@ -55,6 +61,10 @@ test("closing a tab after wallet approval resumes the original transfer and open
   let approvals = 0;
   let confirms = 0;
   let receiptOnline = false;
+  let checkoutOnline = true;
+  await context.route("**/api/readiness", route => route.fulfill({ json: {
+    checkoutAvailable: { testnet: checkoutOnline }, testnetCheckoutBlocker: checkoutOnline ? null : "worker",
+  } }));
   await installMetaMaskFixture(context, () => { approvals++; return hash; });
   await context.route("**/api/quote", route => route.fulfill({ json: quote(240_000) }));
   await context.route("**/api/checkout/" + id + "/evm", route => {
@@ -80,6 +90,7 @@ test("closing a tab after wallet approval resumes the original transfer and open
   await page.getByRole("button", { name: "Pay 0.02 testnet HBAR" }).click();
   await expect(page.getByRole("button", { name: "Retry the same payment" })).toBeVisible();
   await page.close();
+  checkoutOnline = false;
   const recovered = await context.newPage();
   await recovered.goto("/");
   await recovered.getByRole("button", { name: "Resume payment confirmation" }).click();
@@ -150,4 +161,87 @@ test("declining the MetaMask payment explains the reservation and clears that re
     tab: sessionStorage.getItem("taskroute-metamask-pending"),
     device: localStorage.getItem("taskroute-testnet-recovery:v1:" + "00000000-0000-4000-8000-000000000123"),
   }))).toEqual({ tab: null, device: null });
+});
+
+
+test("a confirmed MetaMask failure releases the form while a mismatched hash keeps recovery open", async ({ page }) => {
+  let requests = 0;
+  const path = "/api/checkout/" + id + "/evm";
+  await page.addInitScript(({ path, hash }) => {
+    const attempt = { path, header: "", body: JSON.stringify({ hash, secret: "f".repeat(64) }) };
+    sessionStorage.setItem("taskroute-metamask-pending", JSON.stringify(attempt));
+    const order = path.split("/")[3];
+    localStorage.setItem("taskroute-testnet-recovery:v1:" + order,
+      JSON.stringify({ access: null, attempt, expires: Date.now() + 36_000 }));
+  }, { path, hash });
+  await page.route("**" + path, route => {
+    expect(route.request().postDataJSON().hash).toBe(hash);
+    return route.fulfill({ status: 422, json: ++requests === 1
+      ? { message: "This payment reference could not be verified." }
+      : { message: "Hedera rejected this transfer. Network fees may apply.", paymentState: "failed-no-transfer" } });
+  });
+  await page.goto("/");
+  const resume = page.getByRole("button", { name: "Resume payment confirmation" });
+  await resume.click();
+  await expect(page.locator("#task")).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Edit transaction hash" })).toBeVisible();
+  await resume.click();
+  await expect(page.locator("#task")).toBeEnabled();
+  await expect(page.getByText(/Network fees may apply/)).toBeVisible();
+  expect(await page.evaluate(order => ({
+    tab: sessionStorage.getItem("taskroute-metamask-pending"),
+    device: localStorage.getItem("taskroute-testnet-recovery:v1:" + order),
+  }), id)).toEqual({ tab: null, device: null });
+});
+
+
+test("a stale worker removes the action to start a new payment from an existing quote", async ({ page }) => {
+  await page.clock.install();
+  let online = true;
+  await page.route("**/api/readiness", route => route.fulfill({ json: {
+    checkoutAvailable: { testnet: online }, testnetCheckoutBlocker: online ? null : "worker",
+  } }));
+  await page.route("**/api/quote", route => route.fulfill({ json: quote(240_000) }));
+  await page.goto("/");
+  await page.locator("#task").fill("Get the BTC/USD price");
+  await page.getByRole("button", { name: "Set a budget and deadline" }).click();
+  await page.locator("#maxPrice").fill("0.1");
+  await page.getByRole("button", { name: "Check quote", exact: true }).click();
+  const pay = page.getByRole("button", { name: "Connect wallet to pay" });
+  await expect(pay).toBeVisible();
+  online = false;
+  await page.clock.runFor(30_500);
+  await expect(page.getByText(/The order worker is temporarily unavailable/)).toBeVisible();
+  await expect(pay).toHaveCount(0);
+  await expect(page.getByText("Checkout is paused for this quote.")).toBeVisible();
+  online = true;
+  await page.getByRole("button", { name: "Refresh status" }).click();
+  await expect(pay).toBeVisible();
+});
+
+test("an operator pause keeps price preview and receipt recovery available on a phone", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 820 });
+  const paymentRequests: string[] = [];
+  page.on("request", request => {
+    if (request.url().includes("/api/checkout/")) paymentRequests.push(request.url());
+  });
+  await page.route("**/api/readiness", route => route.fulfill({ json: {
+    checkoutAvailable: { testnet: false }, workerReady: { testnet: true }, testnetCheckoutBlocker: "paused",
+  } }));
+  await page.route("**/api/quote", route => {
+    expect(route.request().postDataJSON()).toEqual({ task: "Get the BTC/USD price", network: "hedera:testnet" });
+    return route.fulfill({ json: {
+      kind: "matched", capabilityId: "market-snapshot", network: "hedera:testnet", capability: "BTC/USD market snapshot",
+      estimatedTotal: "0.015", message: "New Testnet checkout is paused.",
+    } });
+  });
+  await page.goto("/");
+  await page.locator("#task").fill("Get the BTC/USD price");
+  await expect(page.getByText("New paid orders paused", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Preview price", exact: true }).click();
+  await expect(page.getByText(/Estimated order total/)).toBeVisible();
+  await expect(page.getByRole("button", { name: /^(Connect wallet to pay|Pay )/ })).toHaveCount(0);
+  await page.getByText("Open order receipt", { exact: true }).click();
+  await expect(page.getByLabel("Choose an order receipt from your checkout")).toBeVisible();
+  expect(paymentRequests).toHaveLength(0);
 });

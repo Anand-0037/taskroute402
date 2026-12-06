@@ -7,6 +7,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
+    "release:check": "node --import tsx scripts/release-preflight.ts",
+    "checkout:control": "node --env-file-if-exists=.env.local --env-file-if-exists=.local/testnet-web.env --import tsx scripts/checkout-control.ts",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "db": "node --import tsx scripts/db-local.ts",
@@ -17,6 +19,10 @@
     "agent:buy": "node --env-file-if-exists=.local/agent-buyer.env --import tsx scripts/agent-buy.ts",
     "testnet:pay": "node --env-file-if-exists=.env.local --env-file-if-exists=.local/testnet-buyer.env --import tsx scripts/testnet-pay.ts",
     "testnet:keys": "node --import tsx scripts/testnet-keys.ts",
+    "planner:benchmark": "node --env-file-if-exists=.env.local --import tsx scripts/planner-benchmark.ts",
+    "hcs:create": "node --env-file-if-exists=.env.local --env-file-if-exists=.local/testnet-web.env --env-file-if-exists=.local/testnet-seller.env --import tsx scripts/hcs-create-topic.ts",
+    "hcs:publish": "node --env-file-if-exists=.env.local --env-file-if-exists=.local/testnet-web.env --env-file-if-exists=.local/testnet-seller.env --import tsx scripts/hcs-publish-ledger.ts",
+    "hcs:verify": "node --env-file-if-exists=.env.local --import tsx scripts/hcs-verify.ts",
     "test:browser": "playwright test"
   },
   "engines": {

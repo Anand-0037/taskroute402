@@ -2,17 +2,22 @@ import { releaseCommit } from "../server/readiness-observations";
 import { confirmFixturePayment } from "./order-fixture";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { test } from "node:test";
 import { Pool } from "pg";
-import { GET as readReadiness } from "../app/api/readiness/route";
+import { probeReadiness } from "../server/readiness-probe";
+import { createPublicReadinessReader } from "../server/public-readiness";
+
 import { POST as checkout } from "../app/api/checkout/[id]/route";
 import { GET as readOrder } from "../app/api/orders/[id]/route";
 import { accessToken, claimPayment, database, issueQuote, orderDatabasePool } from "../server/orders";
 import { quoteRequest } from "../server/quotes";
 import { refreshCatalog } from "../server/catalog";
-import { publishWorkerHeartbeat, workerHealth, workerHeartbeatSeconds, workerProtocolVersion, workerReady } from "../server/worker-readiness";
+import { orderWorkerReady, publishWorkerHeartbeat, workerHealth, workerHeartbeatSeconds, workerProtocolVersion, workerReady } from "../server/worker-readiness";
 import { orderDbStatementTimeoutMs, workerQueueProgressSeconds } from "../server/worker-timing";
 
+// Point-in-time worker assertions intentionally bypass the public display cache.
+const readReadiness = async () => Response.json(await probeReadiness());
 const databaseUrl = process.env.TASKROUTE_TEST_DATABASE_URL;
 
 test("checkout readiness distinguishes the database, worker and seller reserve", { skip: !databaseUrl }, async (t) => {
@@ -46,6 +51,17 @@ test("checkout readiness distinguishes the database, worker and seller reserve",
       body: JSON.stringify({ accountId: "0.0.4321" }),
     }), { params: Promise.resolve({ id: order.id }) });
 
+    // Simulate a dropped idle connection in the isolated database. It must never end the worker.
+    const workerPool = orderDatabasePool();
+    assert.ok(workerPool.listenerCount("error") > 0);
+    const idleClient = await workerPool.connect();
+    const { rows: [backend] } = await idleClient.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+    idleClient.release();
+    const disconnectedClient = once(workerPool, "error", { signal: AbortSignal.timeout(5_000) });
+    assert.equal((await admin.query("SELECT pg_terminate_backend($1) AS terminated", [backend.pid])).rows[0].terminated, true);
+    await disconnectedClient;
+    assert.equal((await workerPool.query("SELECT 1 AS alive")).rows[0].alive, 1);
+
     assert.equal(await workerReady(seller), false, "A configured DB without a worker must fail closed");
     const unavailable = await challenge();
     assert.equal(unavailable.status, 503);
@@ -56,7 +72,34 @@ test("checkout readiness distinguishes the database, worker and seller reserve",
     assert.equal(await workerReady(seller), false);
     await publishWorkerHeartbeat(seller);
     assert.equal(await workerReady(anotherSeller), false, "A heartbeat cannot authorize a different configured seller");
+    const observePool = t.mock.method(Pool.prototype, "query");
     assert.equal(await workerReady(seller), true);
+    const heartbeatPool = observePool.mock.calls[0]?.this as Pool;
+    observePool.mock.restore();
+    assert.notEqual(heartbeatPool, workerPool);
+    assert.ok(heartbeatPool.listenerCount("error") > 0, "The dedicated heartbeat pool must handle an idle disconnect.");
+    const heartbeatClient = await heartbeatPool.connect();
+    const { rows: [heartbeatBackend] } = await heartbeatClient.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+    heartbeatClient.release();
+    const heartbeatDisconnected = once(heartbeatPool, "error", { signal: AbortSignal.timeout(5_000) });
+    assert.equal((await admin.query("SELECT pg_terminate_backend($1) AS terminated", [heartbeatBackend.pid])).rows[0].terminated, true);
+    await heartbeatDisconnected;
+    await publishWorkerHeartbeat(seller);
+    assert.equal(await workerReady(seller), true);
+    const mixedScoutbook = { pay_to: seller, subcontract_kind: "mixed_work", supplier_provider: "scoutbook" } as const;
+    const originalScoutbookFlag = process.env.TASKROUTE_SCOUTBOOK_TESTNET;
+    try {
+      process.env.TASKROUTE_SCOUTBOOK_TESTNET = "false";
+      assert.equal(await orderWorkerReady(mixedScoutbook), false, "A mixed order must enforce Scoutbook opt-in");
+      assert.equal(await orderWorkerReady({ ...mixedScoutbook, supplier_provider: "oracle7" }), true);
+      process.env.TASKROUTE_SCOUTBOOK_TESTNET = "true";
+      assert.equal(await orderWorkerReady(mixedScoutbook), true);
+      process.env.TASKROUTE_BUILD_SHA = webBuild;
+      assert.equal(await orderWorkerReady(mixedScoutbook), false, "A mismatched worker cannot issue this checkout");
+    } finally {
+      if (originalScoutbookFlag === undefined) delete process.env.TASKROUTE_SCOUTBOOK_TESTNET;
+      else process.env.TASKROUTE_SCOUTBOOK_TESTNET = originalScoutbookFlag;
+    }
     process.env.TASKROUTE_BUILD_SHA = webBuild;
     let balance = 2_589_195;
     let mirrorAvailable = true;
@@ -141,6 +184,18 @@ test("checkout readiness distinguishes the database, worker and seller reserve",
       assert.equal(funded.checkoutAvailable.mainnet, false);
       assert.equal(funded.testnetCheckoutBlocker, null);
       assert.equal(funded.dependencies.facilitator, "ready");
+
+      const publicStatus = createPublicReadinessReader();
+      assert.equal((await publicStatus())?.checkoutAvailable.testnet, true);
+      await isolated.query("UPDATE taskroute_worker_instances SET queue_healthy=false WHERE seller=$1", [seller]);
+      try {
+        assert.equal((await publicStatus())?.checkoutAvailable.testnet, true, "The display is still within its cache window.");
+        const currentCheckout = await challenge();
+        assert.equal(currentCheckout.status, 503);
+        assert.equal(currentCheckout.headers.has("payment-required"), false, "A cached positive status cannot prepare a payment.");
+      } finally {
+        await isolated.query("UPDATE taskroute_worker_instances SET queue_healthy=true WHERE seller=$1", [seller]);
+      }
 
       mirrorAvailable = false;
       const unverified = await (await readReadiness()).json();

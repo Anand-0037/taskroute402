@@ -1,5 +1,10 @@
+import { scoutbookStepInput } from "../lib/composed-work";
+import { getScoutbookQuote, scoutbookPayTo, scoutbookResult, scoutbookTransferMatches } from "./scoutbook";
 import { setTimeout as delay } from "node:timers/promises";
 import { PrivateKey } from "@x402/hedera";
+import { buildDependentTextPrompt, buildScoutbookSummaryPrompt, dependentTextCommitment, readTextTransform, validateScoutbookSummary } from "./composed-dependency";
+import { mixedLookupsMatch, readMixedLookups } from "../lib/mixed-work";
+import { runMixedLookups } from "./mixed-work";
 import { prepareSupplierPayment, type WorkerWallet } from "./execution/executor";
 import { beginSupplierAttempt, claimBuyerReconciliation, claimConditionalOrder, claimPaidOrder, claimedSupplierOrder, failConditionalOrder, recordConditionalDecision, reconcileNativePayment, recordReconciledSupplierDebit, saveSupplierResult, holdSupplierAttempt, type Delivery } from "./orders";
 import { marketFreshnessWindowMs, marketResult, mirrorContainsSupplierTransfer, supplierNetwork, supplierPayTo, supplierTransactionKey } from "./worker-supplier";
@@ -13,7 +18,7 @@ import { supplierMirrorAttempts, supplierMirrorRetryDelayMs, supplierMirrorTimeo
 import { marketBriefPrompt, validateMarketBriefNote } from "./market-brief";
 import { supplierTransferFailed } from "./refunds";
 import { beginBriefPayment, claimBriefReconciliation, claimBriefStep, parkBriefStep,
-  recordBriefSettlement, recoverExpiredBriefs, saveBriefOutput, type BriefReconciliation } from "./subcontracts";
+  recordBriefSettlement, recoverExpiredBriefs, saveBriefOutput, type BriefReconciliation, type BriefStep } from "./subcontracts";
 
 
 const mirrorEndpoint = "https://testnet.mirrornode.hedera.com/api/v1/transactions/";
@@ -47,7 +52,7 @@ function verifiedBriefTransfer(payload: unknown, transaction: string, seller: st
 }
 
 async function confirmSupplierPayment(transaction: string, payer: string,
-  quote: Awaited<ReturnType<typeof refreshSupplierQuote | typeof readRhizoQuote>>, brief = false) {
+  quote: Awaited<ReturnType<typeof refreshSupplierQuote | typeof readRhizoQuote | typeof getScoutbookQuote>>, brief = false) {
   for (let attempt = 1; attempt <= supplierMirrorAttempts; attempt++) {
     try {
       const response = await fetch(mirrorEndpoint + transaction, {
@@ -57,8 +62,9 @@ async function confirmSupplierPayment(transaction: string, payer: string,
       });
       if (response.ok) {
         const record = await response.json();
-        const matched = brief ? verifiedBriefTransfer(record, transaction, payer, quote.payTo, quote.amount) : quote.provider === "rhizo"
-          ? mirrorContainsSupplierTransfer(record, transaction, payer, quote.payTo, quote.amount)
+        const matched = quote.provider === "scoutbook" ? scoutbookTransferMatches(record, transaction, payer, quote.amount)
+          : brief ? verifiedBriefTransfer(record, transaction, payer, quote.payTo, quote.amount)
+          : quote.provider === "rhizo" ? mirrorContainsSupplierTransfer(record, transaction, payer, quote.payTo, quote.amount)
           : supplierTransferMatches(record, transaction, payer, quote);
         if (matched) return true;
       }
@@ -73,15 +79,55 @@ async function confirmSupplierPayment(transaction: string, payer: string,
 let nextQueue = 0;
 
 export async function reconcileBriefStep(seller: string, saved: BriefReconciliation) {
-  const recipient = saved.position === 1 ? supplierPayTo : rhizoPayTo;
+  const recipient = saved.provider === "oracle7" ? supplierPayTo : saved.provider === "scoutbook" ? scoutbookPayTo : rhizoPayTo;
   const response = await fetch(mirrorEndpoint + saved.transaction, {
     cache: "no-store", redirect: "error", signal: AbortSignal.timeout(supplierMirrorTimeoutMs),
   }).catch(() => null);
   const payload: unknown = response?.ok ? await response.json().catch(() => null) : null;
-  const paid = verifiedBriefTransfer(payload, saved.transaction, seller, recipient, saved.amount);
+  const paid = saved.provider === "scoutbook" ? scoutbookTransferMatches(payload, saved.transaction, seller, saved.amount)
+    : verifiedBriefTransfer(payload, saved.transaction, seller, recipient, saved.amount);
   if (!paid && !supplierTransferFailed(payload, saved.transaction, seller, recipient)) return "unresolved";
   await recordBriefSettlement(seller, saved.id, saved.transaction, paid);
   return paid ? "confirmed-debit" : "confirmed-failure";
+}
+
+async function quoteBriefStep(step: BriefStep) {
+  if (step.kind === "market_brief") return step.position === 1
+    ? refreshSupplierQuote("oracle7", step.pair, step.budget)
+    : readRhizoQuote(marketBriefPrompt(step.pair, step.snapshot ?? ""), BigInt(step.budget));
+  if (!step.input || !step.label) throw Error("The saved composed step is incomplete.");
+  if (step.dependent_template !== null) {
+    const followup = readTextTransform(step.dependent_template);
+    const canSupplyInput = step.kind === "composed_scoutbook"
+      ? step.position === 1 && step.provider === "scoutbook" && followup?.kind === "summarize"
+      : step.provider === "rhizo";
+    if (!followup || !canSupplyInput || step.dependent_request_hash !== dependentTextCommitment(step.dependent_template)) {
+      throw Error("The saved dependent step does not match its text transform commitment.");
+    }
+  }
+  if (step.input_source !== null) {
+    if (step.input_source !== "prior_text" || step.position !== 2 || step.provider !== "rhizo" || step.prior_text === null ||
+        step.request_hash !== dependentTextCommitment(step.input)) {
+      throw Error("The saved text transform lacks its committed template or a confirmed prior result.");
+    }
+    const prompt = step.kind === "composed_scoutbook" ? buildScoutbookSummaryPrompt(step.input, step.prior_text)
+      : buildDependentTextPrompt(step.input, step.prior_text);
+    return readRhizoQuote(prompt, BigInt(step.budget));
+  }
+  if (step.provider === "scoutbook") {
+    const dependent = step.kind === "composed_scoutbook" && step.position === 1 && !!step.dependent_template;
+    const independent = step.kind === "composed_independent_scoutbook" && step.dependent_template === null;
+    if ((!dependent && !independent) || step.input !== scoutbookStepInput ||
+        step.input_source !== null || step.request_hash !== null) throw Error("The saved opportunities step is invalid.");
+    return getScoutbookQuote(step.budget);
+  }
+  if (step.provider === "oracle7" && step.request_hash === null) {
+    return refreshSupplierQuote("oracle7", step.input, step.budget);
+  }
+  if (step.provider === "rhizo" && step.request_hash === rhizoCommitment(step.input)) {
+    return readRhizoQuote(step.input, BigInt(step.budget));
+  }
+  throw Error("The saved composed step does not match its supplier and input commitment.");
 }
 
 async function runBriefOnce(wallet: WorkerWallet, supportsRhizo: boolean, progress: () => void) {
@@ -93,14 +139,14 @@ async function runBriefOnce(wallet: WorkerWallet, supportsRhizo: boolean, progre
     progress();
     return true;
   }
-  if (!supportsRhizo) return false;
-  const step = await claimBriefStep(wallet.account);
+  const step = await claimBriefStep(wallet.account, supportsRhizo);
   progress();
   if (!step) return false;
   try {
-    const quote = step.position === 1 ? await refreshSupplierQuote("oracle7", step.pair, step.budget)
-      : await readRhizoQuote(marketBriefPrompt(step.pair, step.snapshot ?? ""), BigInt(step.budget));
-    const prepared = await prepareSupplierPayment(wallet, quote, quote.provider === "rhizo" ? quote.request : { method: "GET" });
+    const quote = await quoteBriefStep(step);
+    if (quote.provider !== step.provider) throw Error("The supplier quote does not match the saved step.");
+    const prepared = await prepareSupplierPayment(wallet, quote, quote.provider === "rhizo" ? quote.request : { method: "GET" },
+      quote.provider === "scoutbook" ? 96 * 1024 : undefined);
     if (!await beginBriefPayment(step, wallet.account, prepared.id, quote.costTinybars)) {
       await parkBriefStep(step, "The subcontract is no longer eligible under the saved budget and deadline.");
       return true;
@@ -109,8 +155,25 @@ async function runBriefOnce(wallet: WorkerWallet, supportsRhizo: boolean, progre
     let delivery: string | undefined;
     try {
       const received = await prepared.submitOnce(step.deadline_at.getTime());
-      delivery = quote.provider === "rhizo" ? validateMarketBriefNote(rhizoResult(received))
-        : marketResult(quote.pair, received);
+      if (quote.provider === "rhizo") {
+        const text = rhizoResult(received);
+        if (step.dependent_template !== null) buildDependentTextPrompt(step.dependent_template, text);
+        if (step.kind === "composed_scoutbook") {
+          if (!step.input) throw Error("The saved opportunities summary instruction is missing.");
+          delivery = validateScoutbookSummary(text, step.input);
+        } else {
+          delivery = step.kind === "market_brief" ? validateMarketBriefNote(text) : text;
+        }
+      } else if (quote.provider === "scoutbook") {
+        const shortlist = scoutbookResult(received);
+        if (step.kind === "composed_scoutbook") {
+          if (!step.dependent_template) throw Error("The saved opportunities summary instruction is missing.");
+          buildScoutbookSummaryPrompt(step.dependent_template, shortlist);
+        }
+        delivery = shortlist;
+      } else {
+        delivery = marketResult(quote.pair, received);
+      }
     } catch {
       // A missing usable response says nothing about whether supplier funds moved.
     }
@@ -158,7 +221,7 @@ export async function runSupplierWorkerOnce(wallet: WorkerWallet, progress: () =
   }
   if (!order) return false;
   if (order.supplierTransaction) {
-    await holdSupplierAttempt(order.id, "A supplier payment attempt already exists. Reconcile it before any replacement purchase.");
+    await holdSupplierAttempt(order.id, "A supplier payment attempt already exists. Reconcile it before any replacement purchase.", order.mixed?.claim);
     return true;
   }
 
@@ -181,6 +244,19 @@ export async function runSupplierWorkerOnce(wallet: WorkerWallet, progress: () =
       if (decision.branch === "skip") return true;
       purchaseDecision = decision;
     }
+    let lookupResults;
+    if (order.mixed) {
+      try {
+        const lookups = readMixedLookups(order.mixed.lookups);
+        if (!lookups || !order.mixed.claim) throw Error("The saved lookup plan is incomplete.");
+        lookupResults = await runMixedLookups(lookups);
+        if (!mixedLookupsMatch(lookups, lookupResults)) throw Error("The lookup results do not match the saved plan.");
+      } catch {
+        await holdSupplierAttempt(order.id, "A required read-only lookup could not be completed. The order will be reviewed for a refund.", order.mixed.claim);
+        return true;
+      }
+      progress();
+    }
     const prompt = order.supplierProvider === "rhizo" ? rhizoPrompt(order.task) : null;
     const quote = order.supplierProvider === "rhizo"
       ? await (async () => {
@@ -189,20 +265,22 @@ export async function runSupplierWorkerOnce(wallet: WorkerWallet, progress: () =
         }
         return readRhizoQuote(prompt, BigInt(order.supplierBudget));
       })()
+      : order.supplierProvider === "scoutbook" ? await getScoutbookQuote(order.supplierBudget)
       : await refreshSupplierQuote(order.supplierProvider, order.supplierChoice, order.supplierBudget,
         order.supplierOfferAtomic ?? undefined);
     if (quote.provider === "vouch" && await vouchBalance(wallet.account) < BigInt(quote.amount)) {
       throw Error("Seller has insufficient test USDC for Vouch");
     }
-    const prepared = await prepareSupplierPayment(wallet, quote, quote.provider === "rhizo" ? quote.request : { method: "GET" });
+    const prepared = await prepareSupplierPayment(wallet, quote, quote.provider === "rhizo" ? quote.request : { method: "GET" },
+      quote.provider === "scoutbook" ? 96 * 1024 : undefined);
     const supplierTransaction = prepared.id;
 
     // Persist the exact transaction before the only HTTP request allowed to settle it.
     if (!await beginSupplierAttempt(order.id, supplierTransaction, quote.costTinybars,
-      quote.provider === "vouch" ? quote.amount : undefined, conditional?.claim)) {
+      quote.provider === "vouch" ? quote.amount : undefined, conditional?.claim ?? order.mixed?.claim, lookupResults)) {
       const message = "Order is no longer eligible for the quoted supplier purchase.";
       if (conditional) await failConditionalOrder(order.id, conditional.claim, message);
-      else await holdSupplierAttempt(order.id, message);
+      else await holdSupplierAttempt(order.id, message, order.mixed?.claim);
       return true;
     }
     started = true;
@@ -212,10 +290,15 @@ export async function runSupplierWorkerOnce(wallet: WorkerWallet, progress: () =
     try {
       const earliestMarketTime = Date.now() - marketFreshnessWindowMs;
       const output = await prepared.submitOnce(order.deadlineAt.getTime());
-      delivery = policy && purchaseDecision
-        ? conditionalOracleResult(policy, output, purchaseDecision)
-        : { kind: "text", content: quote.provider === "rhizo" ? rhizoResult(output)
-          : applyMarketTaskResult(order.marketPlan, formatSupplierResult(quote, output, earliestMarketTime), output) };
+      if (quote.provider === "scoutbook") {
+        const content = scoutbookResult(output);
+        delivery = { kind: "text", content, ...(order.mixed && { scoutbookSourceText: content }) };
+      } else {
+        delivery = policy && purchaseDecision
+          ? conditionalOracleResult(policy, output, purchaseDecision)
+          : { kind: "text", content: quote.provider === "rhizo" ? rhizoResult(output)
+            : applyMarketTaskResult(order.marketPlan, formatSupplierResult(quote, output, earliestMarketTime), output) };
+      }
     } catch {
       // Payment could have completed before the supplier lost the response.
     }
@@ -240,7 +323,7 @@ export async function runSupplierWorkerOnce(wallet: WorkerWallet, progress: () =
     }
     await holdSupplierAttempt(order.id, started
       ? "Fulfillment failed after creating a supplier payment attempt. Reconcile the recorded transaction before retrying."
-      : "Could not start a compatible supplier purchase within the order budget.");
+      : "Could not start a compatible supplier purchase within the order budget.", order.mixed?.claim);
     return true;
   }
 }

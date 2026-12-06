@@ -1,7 +1,7 @@
-import type { PaymentRequired, PaymentRequirements } from "@x402/core/types";
+import { readQualifiedChallenge } from "./execution/qualified-route";
 import { readQuoteMetadata } from "./upstream-quote";
 import { vouchMirrorTimeoutMs } from "./worker-timing";
-import { decodeX402Header, marketResult, mirrorTransferAmount, snapshotTimestamp, supplierNetwork, supplierTransactionKey, type SupplierQuote } from "./worker-supplier";
+import { marketResult, mirrorTransferAmount, snapshotTimestamp, supplierNetwork, supplierTransactionKey, type SupplierQuote } from "./worker-supplier";
 
 export const vouchAsset = "0.0.429274";
 export const vouchRecipient = "0.0.11726403";
@@ -26,22 +26,22 @@ export async function vouchBalance(seller: string) {
 }
 
 export async function getVouchQuote(maximum = maximumAtomic): Promise<SupplierQuote> {
+  const quoteStarted = Date.now();
   const response = await readQuoteMetadata(endpoint);
   const header = response.headers.get("payment-required");
   await response.body?.cancel();
   if (response.status !== 402 || !header) throw Error("Vouch did not return a payment quote");
-  const quote = decodeX402Header(header) as Partial<PaymentRequired> | null;
-  if (quote?.x402Version !== 2 || !Array.isArray(quote.accepts) ||
-    quote.resource?.url !== resource || quote.resource.mimeType !== "application/json") {
-    throw Error("Unexpected Vouch resource");
+  let approved: ReturnType<typeof readQualifiedChallenge>;
+  try {
+    approved = readQualifiedChallenge(header, {
+      endpoint, resourceUrl: resource, network: supplierNetwork, asset: vouchAsset, payTo: vouchRecipient,
+      feePayer, maxAmount: maximum < maximumAtomic ? maximum : maximumAtomic,
+      minTimeoutSeconds: 30, maxTimeoutSeconds: 300,
+    });
+  } catch (cause) {
+    throw Error("Vouch quote does not match the approved test USDC terms.", { cause });
   }
-  const requirement = quote.accepts.find((row: PaymentRequirements) => row?.network === supplierNetwork &&
-    row.scheme === "exact" && row.asset === vouchAsset && row.payTo === vouchRecipient &&
-    row.extra?.feePayer === feePayer && (row.extra.assetTransferMethod ?? "cryptoTransfer") === "cryptoTransfer" &&
-    typeof row.amount === "string" && /^[1-9]\d{0,5}$/.test(row.amount) &&
-    BigInt(row.amount) <= maximum && BigInt(row.amount) <= maximumAtomic &&
-    Number.isSafeInteger(row.maxTimeoutSeconds) && row.maxTimeoutSeconds >= 30 && row.maxTimeoutSeconds <= 300);
-  if (!requirement) throw Error("Vouch quote exceeded the approved test USDC terms");
+  const { paymentRequired, requirement } = approved;
   const { current_rate: rate } = await mirrorJson("/network/exchangerate");
   if (!Number.isSafeInteger(rate?.hbar_equivalent) || rate.hbar_equivalent <= 0 ||
     !Number.isSafeInteger(rate.cent_equivalent) || rate.cent_equivalent <= 0 ||
@@ -54,8 +54,8 @@ export async function getVouchQuote(maximum = maximumAtomic): Promise<SupplierQu
   return {
     pair: "BTC-USD", provider: "vouch", endpoint, costTinybars: ((buffered + divisor - 1n) / divisor).toString(),
     amount: requirement.amount, asset: vouchAsset, network: supplierNetwork, payTo: vouchRecipient,
-    deadlineMs: Math.min(Date.now() + requirement.maxTimeoutSeconds * 1000, rate.expiration_time * 1000),
-    paymentRequired: { ...quote, x402Version: 2, resource: quote.resource, accepts: [requirement] }, requirement,
+    deadlineMs: Math.min(quoteStarted + requirement.maxTimeoutSeconds * 1000, rate.expiration_time * 1000),
+    paymentRequired, requirement,
   };
 }
 

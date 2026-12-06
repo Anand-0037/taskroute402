@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, stat, unlink, rmdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
+import { promisify } from "node:util";
+import { createRequire } from "node:module";
 import { test } from "node:test";
 import { Wallet } from "ethers";
 import { Pool } from "pg";
 import { evmChain, evmIntentMessage, evmPaymentData } from "../lib/evm-checkout";
 import { ensureMetaMaskPaymentBalance } from "../lib/metamask";
+import { parseOrderReceipt } from "../lib/wallet-receipt";
+import { GET as getOrder } from "../app/api/orders/[id]/route";
 import { evmReceiptMessage, verifyEvmReceiptProof, inspectEvmDeposits, recoverEvmDeposit, evmCheckout, evmPaymentTerms, validEvmPreparation } from "../server/evm-checkout";
 import { claimRefundOrder, claimPayment, rejectUnsubmittedNative, findEvmIntent, issueQuote, reserveCheckout, treasuryCanQuote } from "../server/orders";
 import { publishWorkerHeartbeat, retireWorkerHeartbeat } from "../server/worker-readiness";
@@ -90,7 +98,7 @@ test("EVM checkout bounds reserve, preserves interrupted payments, and records l
   process.env.HEDERA_SELLER_ACCOUNT_ID = seller;
   process.env.ORDER_ACCESS_SECRET = "fixture-order-access-secret-only-for-test";
 
-  const payments = new Map<string, { order: string; timestamp: string; from: string }>();
+  const payments = new Map<string, { order: string; timestamp: string; from: string; reverted?: boolean; sellerCredited?: boolean }>();
   const transaction = (timestamp: string) => "0.0.7890-" + timestamp.replace(".", "-");
   let balance = 50_000_000;
   let buyerBalance = 30_000_000;
@@ -111,7 +119,8 @@ test("EVM checkout bounds reserve, preserves interrupted payments, and records l
       const payment = hash && payments.get(hash);
       if (!payment) return new Response(null, { status: 404 });
       return Response.json({
-        hash, result: "SUCCESS", status: "0x1", child: false, chain_id: evmChain, amount: Number(amount),
+        hash, result: payment.reverted ? "CONTRACT_REVERT_EXECUTED" : "SUCCESS", status: payment.reverted ? "0x0" : "0x1",
+        child: false, chain_id: evmChain, amount: Number(amount),
         function_parameters: evmPaymentData(payment.order, proof), from: payment.from, to, timestamp: payment.timestamp,
       });
     }
@@ -124,11 +133,12 @@ test("EVM checkout bounds reserve, preserves interrupted payments, and records l
     }
     if (path === "/transactions") {
       const timestamp = api.searchParams.get("timestamp")!;
+      const payment = [...payments.values()].find(entry => entry.timestamp === timestamp);
       return Response.json({ transactions: [{
-        name: "ETHEREUMTRANSACTION", result: "SUCCESS", nonce: 0, consensus_timestamp: timestamp,
-        transaction_id: transaction(timestamp), transfers: [
-          { account: seller, amount: Number(amount) },
-          { account: debitedBuyer, amount: -Number(amount) - 100 },
+        name: "ETHEREUMTRANSACTION", result: payment?.reverted ? "CONTRACT_REVERT_EXECUTED" : "SUCCESS",
+        nonce: 0, consensus_timestamp: timestamp, transaction_id: transaction(timestamp), transfers: [
+          ...(!payment?.reverted || payment.sellerCredited ? [{ account: seller, amount: Number(amount) }] : []),
+          { account: debitedBuyer, amount: payment?.reverted ? -100 : -Number(amount) - 100 },
         ],
       }] });
     }
@@ -157,6 +167,15 @@ test("EVM checkout bounds reserve, preserves interrupted payments, and records l
     assert.equal((await call(first.id, firstIntent)).status, 503);
     assert.equal((await evmPaymentTerms(first.id)).status, 503);
     await publishWorkerHeartbeat(seller);
+    const contested = await createQuote();
+    const [nativeWon, evmWon] = await Promise.all([
+      reserveCheckout(contested, "native"), reserveCheckout(contested, "evm", { buyer: from, proof }),
+    ]);
+    assert.notEqual(nativeWon, evmWon, "Exactly one payment rail can reserve the same quote.");
+    assert.equal((await findEvmIntent(contested.id))?.treasury_method, nativeWon ? "native" : "evm");
+    // Expire this isolated fixture's lease without deleting its recovery evidence.
+    await admin.query("UPDATE " + schema + ".taskroute_orders SET treasury_hold_until=now()-interval '1 second', " +
+      "evm_prepared_at=CASE WHEN treasury_method='evm' THEN now()-interval '11 minutes' END WHERE id=$1", [contested.id]);
     const terms = await evmPaymentTerms(first.id);
     assert.equal(terms.status, 200);
     assert.deepEqual(await terms.json(), { to, value: "0x" + (BigInt(amount) * 10_000_000_000n).toString(16) });
@@ -185,6 +204,19 @@ test("EVM checkout bounds reserve, preserves interrupted payments, and records l
     payments.set(wrongWallet, { order: first.id, timestamp: now, from: otherAddress });
     assert.equal((await call(first.id, { hash: wrongWallet, secret })).status, 422);
 
+    const rejectedHash = "0x" + "e".repeat(64);
+    const rejection = { order: first.id, timestamp: futureSeconds(Date.now() + 1_000), from: numericSender, reverted: true };
+    payments.set(rejectedHash, { ...rejection, sellerCredited: true });
+    const inconsistent = await call(first.id, { hash: rejectedHash, secret });
+    assert.equal(inconsistent.status, 422);
+    assert.equal((await inconsistent.json()).paymentState, undefined);
+    payments.set(rejectedHash, rejection);
+    const failed = await call(first.id, { hash: rejectedHash, secret });
+    assert.equal(failed.status, 422);
+    assert.equal((await failed.json()).paymentState, "failed-no-transfer");
+    assert.equal((await findEvmIntent(first.id))?.treasury_hold_until?.toISOString(), lease.expiresAt);
+    assert.equal((await call(first.id, { hash: primary, secret })).status, 425, "A distinct transfer still reconciles normally.");
+
     // The worker going offline must not block recording funds already transferred.
     await retireWorkerHeartbeat(seller);
     const timely = await admin.query("UPDATE " + schema + ".taskroute_orders SET evm_prepared_at=now()-interval '3 minutes', " +
@@ -203,6 +235,43 @@ test("EVM checkout bounds reserve, preserves interrupted payments, and records l
     assert.deepEqual(recovered, { kind: "order", orderId: first.id, transaction: depositId, status: "paid" });
     assert.deepEqual(await recoverEvmDeposit(seller, primary), recovered);
     assert.ok(!("accessToken" in recovered));
+    // Recover the private receipt without the browser's original payment secret.
+    const origin = "https://taskroute402.0xpay.fun";
+    const directory = await mkdtemp(resolve(tmpdir(), "taskroute-evm-receipt-test-"));
+    const privateDirectory = resolve(directory, ".local");
+    const privateReceipt = resolve(privateDirectory, "order-" + first.id + ".json");
+    const receiptScript = resolve("scripts/export-order-receipt.ts");
+    const require = createRequire(receiptScript);
+    const run = promisify(execFile);
+    const operator = (...args: string[]) => run(process.execPath, ["--import", require.resolve("tsx"), receiptScript, ...args],
+      { env: { ...process.env, TASKROUTE_ORIGIN: origin }, cwd: directory, timeout: 12_000 });
+    try {
+      const prompt = JSON.parse((await operator("--evm-message", first.id)).stdout);
+      assert.match(prompt.message, /This signature does not move funds/);
+      assert.ok(prompt.message.includes(depositId));
+      assert.ok(!("accessToken" in prompt));
+      const wrongProof = await Wallet.createRandom().signMessage(prompt.message);
+      await assert.rejects(operator("--evm-proof", first.id, prompt.issuedAt, wrongProof), { stderr: /original prepared MetaMask wallet/ });
+      await assert.rejects(stat(privateReceipt), { code: "ENOENT" });
+      const buyerProof = await wallet.signMessage(prompt.message);
+      const exported = await operator("--evm-proof", first.id, prompt.issuedAt, buyerProof);
+      assert.equal((await stat(privateReceipt)).mode & 0o777, 0o600);
+      const parsed = parseOrderReceipt(await readFile(privateReceipt, "utf8"), origin);
+      assert.ok(parsed);
+      assert.equal(parsed.orderId, first.id);
+      assert.ok(!exported.stdout.includes(parsed.accessToken));
+      const endpoint = origin + "/api/orders/" + first.id;
+      const params = { params: Promise.resolve({ id: first.id }) };
+      assert.equal((await getOrder(new Request(endpoint), params)).status, 404);
+      const opened = await getOrder(new Request(endpoint, { headers: { Authorization: "Bearer " + parsed.accessToken } }), params);
+      assert.equal(opened.status, 200);
+      assert.equal((await opened.json()).transaction, depositId);
+    } finally {
+      await unlink(privateReceipt).catch(() => undefined);
+      await rmdir(privateDirectory).catch(() => undefined);
+      await rmdir(directory);
+    }
+
     const paid = await call(first.id, { hash: primary, secret });
     assert.equal(paid.status, 200);
     const receipt = await paid.json();

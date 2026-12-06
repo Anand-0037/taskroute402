@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { catalogTaskQuery, searchCatalog } from "../server/catalog";
-import { domainLookupClarification, hasCombinedLookup, mayNeedOrderBudget, requestKind, requestNetworkHint } from "../lib/request-kind";
+import { domainLookupClarification, splitLookupRequest, mayNeedOrderBudget, requestKind, requestNetworkHint } from "../lib/request-kind";
 
 test("extracts the purpose, provider host and network from supplier questions", () => {
   assert.deepEqual(catalogTaskQuery("Does 0xpay.fun have any paid APIs?"), { query: "0xpay.fun", csv: false });
@@ -46,7 +46,7 @@ test("treats writing orders and market pairs consistently with the budget field"
   const task = "Write a poem about testnet and mainnet.";
   assert.equal(requestKind(task), "order");
   assert.equal(requestNetworkHint(task), undefined);
-  assert.equal(hasCombinedLookup(task), false);
+  assert.equal(splitLookupRequest(task), null);
 });
 
 test("searches existing listings for the matching speech direction and never fetches the supplied domain", async context => {

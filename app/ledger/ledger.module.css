@@ -1,0 +1,29 @@
+.shell { width: min(980px, calc(100% - 40px)); margin-inline: auto; min-width: 0; }
+.masthead { border-bottom: 1px solid var(--line); background: var(--lavender); padding-block: 24px 36px; }
+.masthead h1 { margin-block: 14px 10px; font-size: clamp(2.15rem, 6vw, 3.95rem); line-height: 1.12; letter-spacing: -.055em; }
+.masthead p { max-width: 62ch; }
+.note, .help { color: var(--muted); }
+.note, .topic { margin-block: 18px; }
+.card, .empty { margin-block: 20px 32px; border: 1px solid var(--line); background: var(--surface); border-radius: 12px; padding: clamp(16px, 3vw, 26px); overflow-wrap: anywhere; }
+.publicationHeader { display: flex; justify-content: space-between; gap: 8px 20px; flex-wrap: wrap; align-items: baseline; }
+.publicationHeader p { color: var(--muted); }
+.metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 12px; margin-block: 18px; }
+.metrics > div { background: var(--canvas); padding: 12px; border-radius: 6px; }
+.metrics dt, .details dt { color: var(--muted); font-size: .85rem; font-weight: 800; }
+.metrics dd, .details dd { margin: 3px 0 0; font-weight: 730; }
+.details { margin-block: 18px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.details > div:first-child, .details > div:last-child { grid-column: 1 / -1; }
+.hash { font-size: .85rem; font-weight: 600; }
+.verify, .orders { border-top: 1px solid var(--line); padding-top: 14px; margin-top: 18px; }
+.verify > a { display: inline-block; margin-block: 4px 12px; }
+.verification label { display: grid; gap: 4px; font-weight: 730; }
+.verification input { max-width: 100%; padding-block: 5px; font-weight: 500; }
+.verification p[data-result="match"] { color: #254f18; font-weight: 800; }
+.verification p[data-result="mismatch"], .verification p[data-result="error"] { color: #871a39; font-weight: 800; }
+.orders > ul { padding-left: 20px; margin-bottom: 0; }
+.orders > ul > li { margin-block: 10px; }
+.transactions { display: flex; flex-wrap: wrap; padding: 0; list-style: none; column-gap: 18px; }
+@media (max-width: 560px) {
+  .shell { width: calc(100% - 30px); }
+  .details { grid-template-columns: minmax(0, 1fr); }
+}

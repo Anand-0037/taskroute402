@@ -27,6 +27,8 @@ test("rejects conflicting network and multiple-domain discovery before calling a
   assert.equal(domains.status, 400);
   const privateInput = await post({ query: "search using api key: secret value", network: "hedera:testnet", includeWeb: true });
   assert.equal(privateInput.status, 400);
+  const privateAI = await post({ query: "search using api key: secret value", network: "hedera:testnet", useAI: true });
+  assert.equal(privateAI.status, 400);
 });
 
 test("shared discovery quotas isolate callers and preserve the daily limit under concurrency", {
@@ -60,4 +62,43 @@ test("shared discovery quotas isolate callers and preserve the daily limit under
     assert.equal(await admitExternalDiscovery(cluster[0]), true);
     assert.equal(await admitExternalDiscovery(cluster[1]), false);
   } finally { await old.end(); }
+
+  process.env.TASKROUTE_DISCOVERY_LLM_API_KEY = "test-model-key";
+  process.env.TASKROUTE_DISCOVERY_LLM_MODEL = "test-intent-model";
+  let modelCalls = 0;
+  const fixtures = [
+    { resource: "https://supplier.example/ocr", network: "hedera:mainnet" },
+    { resource: "https://other.example/ocr", network: "hedera:mainnet" },
+    { resource: "https://supplier.example/playground", network: "hedera:testnet" },
+  ];
+  const external = t.mock.method(globalThis, "fetch", async (target: RequestInfo | URL, init?: RequestInit) => {
+    const hostname = new URL(String(target)).hostname;
+    if (hostname === "api.openai.com") {
+      modelCalls++;
+      const sent = JSON.parse(String(init?.body));
+      assert.doesNotMatch(sent.input, /supplier\.example/);
+      return Response.json({ status: "completed", output: [{
+        type: "message", content: [{ type: "output_text", text: '{"terms":["optical character recognition"]}' }],
+      }] });
+    }
+    if (hostname.endsWith(".blocky402.com")) return Response.json({ pagination: { total: fixtures.length },
+      items: fixtures.map(({ resource, network }) => ({
+        resource, description: "Optical character recognition",
+        accepts: [{ network, asset: "0.0.0", amount: "7" }],
+      })),
+    });
+    return new Response(null, { status: 503 });
+  });
+  const response = await POST(new Request("https://localhost/api/discovery", { method: "POST",
+    body: JSON.stringify({ query: "read scanned invoices from supplier.example", network: "hedera:mainnet", useAI: true, includeWeb: false }),
+    headers: { "x-vercel-forwarded-for": "192.0.2.44" },
+  }));
+  const result = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(modelCalls, 1);
+  assert.equal(result.interpretation, "applied");
+  assert.deepEqual(result.web, { state: "not_requested", leads: [] });
+  assert.deepEqual(result.catalog.listings.map(({ endpoint }: { endpoint: string }) => endpoint), ["https://supplier.example/ocr"]);
+  assert.equal(external.mock.calls.some(({ arguments: [target] }) =>
+    /github|firecrawl/.test(new URL(String(target)).hostname)), false);
 });

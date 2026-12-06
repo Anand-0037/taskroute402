@@ -8,6 +8,7 @@ export const supplierQuoteTimeoutMs = 3_500;
 export const supplierQuoteAttempts = 2;
 export const vouchMirrorTimeoutMs = 4_500;
 export const rhizoQuoteTimeoutMs = 8_000;
+export const rhizoQuoteAttempts = 2;
 export const supplierPurchaseTimeoutMs = 18_000;
 export const supplierMirrorTimeoutMs = 4_000;
 export const supplierMirrorAttempts = 7;
@@ -33,7 +34,7 @@ const refundFailureWriteMs = orderDbConnectTimeoutMs + 7 * orderDbQueryTimeoutMs
 export const workerProgressPhasesMs = {
   housekeeping: workerIdleMs + identityMirrorTimeoutMs + 3 * dbOperationMs,
   buyerReconciliation: 3 * dbOperationMs + buyerMirrorTimeoutMs,
-  supplierPreparation: 3 * dbOperationMs + Math.max(rhizoQuoteTimeoutMs, oracleQuoteMs, vouchQuoteMs),
+  supplierPreparation: 3 * dbOperationMs + Math.max(rhizoQuoteAttempts * rhizoQuoteTimeoutMs, oracleQuoteMs, vouchQuoteMs),
   supplierPurchase: supplierPurchaseTimeoutMs + 2 * dbOperationMs,
   supplierObservation: supplierObservationMs,
   supplierDisposition: briefSettlementWriteMs + dbOperationMs,
