@@ -699,7 +699,7 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
             <div className="request-heading">
               <div>
                 <h2>New request</h2>
-                <p>{isFreeLookup ? "Free lookup. No wallet needed." : "Check a price before connecting a wallet."}</p>
+                <p>{isFreeLookup ? "Free lookup. No wallet needed." : "Describe the job. Checking availability is free."}</p>
               </div>
             </div>
             <form ref={formRef} onSubmit={findServices} onChange={clearResult}>

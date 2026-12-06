@@ -40,8 +40,13 @@ function utcTime(timestamp: string) {
 
 export function CatalogListings({ listings }: { listings: CatalogListing[] }) {
   if (!listings.length) return <p>Try a capability keyword or an exact supplier domain.</p>;
+  const operators = new Set(listings.map(listing => listing.operator?.trim().toLowerCase()).filter(Boolean));
+  const unnamedOffers = listings.filter(listing => !listing.operator?.trim()).length;
   return (
     <>
+    <p className={styles.hint}>{listings.length} {listings.length === 1 ? "offer" : "offers"} from {operators.size} named {operators.size === 1 ? "operator" : "operators"}
+      {unnamedOffers ? `; ${unnamedOffers} ${unnamedOffers === 1 ? "offer has" : "offers have"} no operator listed` : ""}.
+      Multiple offers from one operator are not independent suppliers.</p>
     {listings.some(listing => listing.order) && <p className={styles.hint}>A TaskRoute quote is for the finished task. TaskRoute selects the supplier when it quotes your request.</p>}
     <ul className={styles.list}>
       {listings.map(listing => {
