@@ -33,11 +33,11 @@ curl -sS "$TASKROUTE_URL/api/discovery" \
 
 TaskRoute searches indexed offers on the selected network using the request and related capability terms. A named domain stays part of all indexed filters. The response keeps the catalog evidence and CSV apart from optional public web leads. GitHub can surface public repositories without an API key. With explicit opt-in and a configured daily allowance, Firecrawl can search the broader web and an OpenAI model can suggest additional terms. External providers receive only the public research query. A discovered link never enters checkout on its own. The worker uses its existing approved suppliers and rechecks their x402 terms before payment.
 
-Keep provider keys on the server. Set `TASKROUTE_DISCOVERY_EXTERNAL_PER_DAY` to a positive cap before enabling paid providers. The shared PostgreSQL database counts admitted requests once per UTC day across web instances. Omit credentials if you only want free sources.
+Keep provider keys on the server. Paid discovery defaults to disabled. Set `TASKROUTE_DISCOVERY_EXTERNAL_PER_DAY` to a positive cap on Vercel only when ready to enable it. The shared PostgreSQL database enforces both the overall allowance and a smaller allowance per caller each UTC day. Paid discovery requires the Vercel-managed client IP header and `ORDER_ACCESS_SECRET`. PostgreSQL stores keyed caller identifiers, with IPv6 addresses grouped by network prefix. Set `TASKROUTE_DISCOVERY_EXTERNAL_PER_DAY=0` for judging to keep discovery on free sources.
 
 ## Architecture
 
-The Next.js app serves the buyer interface, quote API, checkout, and protected order results. PostgreSQL holds quotes, confirmed settlements, supplier attempts, results, and refunds. The browser and external buyer agent share the same checkout and order records. A separate Node.js seller worker reconciles interrupted checkouts against Hedera Mirror Node, claims confirmed orders, purchases the approved supplier input, and records the result. Native checkout records the submitted payment and waits for the testnet Mirror Node to confirm its reference, parties, amount, asset and order memo. A facilitator success alone cannot start fulfillment. A payment whose details cannot be verified stays pending. A failed supplier payment can proceed to refund when Hedera confirms the original transfer failed for insufficient balance and neither party moved funds. Supplier payments with missing or ambiguous evidence stay in review.
+The Next.js app serves the buyer interface, quote API, checkout, and protected order results. PostgreSQL holds quotes, confirmed settlements, supplier attempts, results, and refunds. The browser and external buyer agent share the same checkout and order records. A separate Node.js seller worker reconciles interrupted checkouts against Hedera Mirror Node, claims confirmed orders, purchases the approved supplier input, and records the result. Native checkout records the submitted payment and waits for the testnet Mirror Node to confirm its reference, parties, amount, asset and order memo. A facilitator success alone cannot start fulfillment. If native submission is interrupted, resume with the original signed payment. The server keeps the transaction ID and allows one bounded replay of an unacknowledged submission while those same signed bytes are valid. A definitive pre-submission rejection frees the buyer to request a new quote. A payment whose details cannot be verified stays pending. A failed supplier payment can proceed to refund when Hedera confirms the original transfer failed for insufficient balance and neither party moved funds. Supplier payments with missing or ambiguous evidence stay in review.
 
 The worker removes prompts and request hashes from unused expired Rhizo quotes. It removes never-prepared unpaid quotes after a day. Prepared checkouts and recorded payment evidence are kept for recovery. The quote API caps bodies at 16 KiB and can return 429 with Retry-After when quote capacity is full. Prepared MetaMask quotes retain them until their delivery deadline so a late-indexed, timely payment can still be fulfilled. Pending and paid orders retain the input for fulfillment and reconciliation.
 
@@ -85,6 +85,17 @@ Then use a signed-out browser profile to verify an authorized order through deli
 
 The wallet signs a preparation message and receives a hold lasting up to two minutes. For an interrupted payment, resume the original transaction in the same browser tab. If MetaMask returned no hash, use the original hash from its Activity view. The buyer must keep the original recovery secret private.
 
+If the buyer loses the browser and recovery data, an operator can find recent credits in the seller's Hedera testnet account. Search a UTC window of at most 24 hours. If the response reports truncation, use a narrower window. The list includes candidate credits. Recovery checks the original prepared wallet, order commitment, indexed sender, recipient, amount and consensus time before assigning a payment. It requires no buyer secret or signing key.
+
+```sh
+node --import tsx scripts/evm-reconcile.ts --find-deposits "$FROM_UTC" "$TO_UTC"
+node --import tsx scripts/evm-reconcile.ts --recover "$DEPOSIT_TX"
+```
+
+A verified timely deposit can queue the paid order. A late deposit goes to refund review. Legacy deposits without a wallet-bound preparation require manual review. Use only an existing deposit reference. Recovery itself never signs a transfer.
+
+If the original wallet holder needs a private receipt after operator recovery, run `node --import tsx scripts/export-order-receipt.ts --evm-message "$ORDER_ID"` on the operator host. Give the buyer the exact message and have them sign it with the wallet used to prepare the order. Within five minutes, run `node --import tsx scripts/export-order-receipt.ts --evm-proof "$ORDER_ID" "$ISSUED_AT" "$SIGNATURE"`. The command checks the signature against the prepared wallet and the exact order, transaction, and app origin. Send the resulting receipt privately to the verified buyer. The public transaction search never returns receipt access tokens.
+
 A verified additional deposit is stored once for operator review and reserves its principal plus a refund fee. It does not start another order. Run the following on the operator host with its database and testnet seller account configured:
 
 ```sh
@@ -125,6 +136,8 @@ Run `node --import tsx scripts/refund-review.ts inspect <order-id>` with the ope
 Try “Check if BTC/USD is below $50,000 and buy confirmation only if Kraken meets the condition.” This is a one-time test, with strict above or below comparisons. The fixed buyer quote covers the maximum Oracle7 branch. After buyer settlement, TaskRoute checks a recent, timestamped Kraken BTC/USD trade. If the rule is false, the worker delivers without buying a supplier input. If the rule is true, it saves that decision and attempts at most one Oracle7 purchase. Readings on opposite sides of the threshold produce a delivered Hold for review result. An unavailable required input follows the order's refund policy after any uncertain payment is reconciled. Oracle7 retrieval time and market observation time are reported separately.
 
 The receipt and ledger distinguish confirmed supplier spend, unused budget, seller-paid fees and contribution before operating costs. A skipped order can earn a testnet receipt but provides no evidence of a paid supplier input. The order exporter keeps buyer classification and on-chain evidence separate.
+
+The buyer CLI checks both the quote and delivery against the threshold in the original request. Its private payment and receipt files keep that threshold for recovery. For an earlier or browser-exported conditional receipt with no saved threshold, add `--expected-condition` with the original task text to the read-only `--receipt` command.
 
 ## Economics and evidence
 

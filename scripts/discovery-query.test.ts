@@ -29,7 +29,7 @@ test("rejects conflicting network and multiple-domain discovery before calling a
   assert.equal(privateInput.status, 400);
 });
 
-test("a shared database admits only the configured number of paid searches concurrently", {
+test("shared discovery quotas isolate callers and preserve the daily limit under concurrency", {
   skip: !process.env.TASKROUTE_TEST_DATABASE_URL,
 }, async t => {
   const url = new URL(process.env.TASKROUTE_TEST_DATABASE_URL!);
@@ -41,11 +41,23 @@ test("a shared database admits only the configured number of paid searches concu
   process.env.DATABASE_URL = url.href;
   process.env.TASKROUTE_FIRECRAWL_API_KEY = "test-fixture-key";
   process.env.TASKROUTE_DISCOVERY_EXTERNAL_PER_DAY = "2";
-  const admissions = await Promise.all(Array.from({ length: 8 }, () => admitExternalDiscovery()));
-  assert.equal(admissions.filter(Boolean).length, 2);
+  process.env.ORDER_ACCESS_SECRET = "discovery-test-order-token-secret";
+  const request = (address: string) => new Request("https://localhost/api/discovery",
+    { headers: { "x-vercel-forwarded-for": address } });
+  delete process.env.VERCEL;
+  assert.equal(await admitExternalDiscovery(request("192.0.2.20")), false);
+  process.env.VERCEL = "1";
+  assert.equal(await admitExternalDiscovery(request("192.0.2.20, 192.0.2.21")), false);
+  const cluster = Array.from({ length: 4 }, (_, index) => request("2001:db8:1::" + (index + 1)));
+  const admissions = await Promise.all(cluster.map(caller => admitExternalDiscovery(caller)));
+  assert.equal(admissions.filter(Boolean).length, 1);
+  assert.equal(await admitExternalDiscovery(request("192.0.2.20")), true);
+  assert.equal(await admitExternalDiscovery(request("192.0.2.21")), false);
   const old = new Pool({ connectionString: url.href });
   try {
     await old.query("UPDATE taskroute_discovery_budget SET quota_day = (statement_timestamp() AT TIME ZONE 'UTC')::date - 1");
-    assert.equal(await admitExternalDiscovery(), true);
+    await old.query("UPDATE taskroute_discovery_callers SET quota_day = (statement_timestamp() AT TIME ZONE 'UTC')::date - 1");
+    assert.equal(await admitExternalDiscovery(cluster[0]), true);
+    assert.equal(await admitExternalDiscovery(cluster[1]), false);
   } finally { await old.end(); }
 });

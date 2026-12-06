@@ -7,9 +7,10 @@ import { conditionalMarketExample, meetsThreshold } from "../lib/conditional-mar
 import { conditionalOracleResult, planConditionalMarketTask } from "../server/market-task";
 import { krakenReading } from "../server/kraken";
 import { beginSupplierAttempt, buyerOrderView, claimConditionalOrder, claimPaidOrder, claimRefundOrder, findOrder,
-  issueQuote, pruneUnusedQuotes, QuoteCapacityReached, recordConditionalDecision } from "../server/orders";
+  issueQuote, listSupplierReviews, pruneUnusedQuotes, QuoteCapacityReached, recordConditionalDecision } from "../server/orders";
 import { inspectCheckout } from "../server/checkout-readiness";
 import { runSupplierWorkerOnce } from "../server/worker";
+import { reconcileSupplierReview } from "../server/refunds";
 import { supplierPayTo, supplierTransactionKey } from "../server/worker-supplier";
 import { quoteRequest } from "../server/quotes";
 import { encode, facilitator, paymentRequirement } from "../server/hedera-payments";
@@ -321,6 +322,17 @@ test("conditional orders enforce the saved branch through concurrent claims, rec
       assert.notEqual(refundCandidate.id, ambiguous, "An unknown supplier settlement blocks a refund.");
       assert.equal((await findOrder(ambiguous))?.status, "needs_review");
       withheld = false;
+      const [lostOutput] = await listSupplierReviews(seller, ambiguous);
+      assert.ok(lostOutput);
+      assert.equal(await reconcileSupplierReview(seller, lostOutput), "confirmed-debit");
+      const reconciled = (await findOrder(ambiguous))!;
+      assert.equal(reconciled.supplier_cost, "1000000");
+      assert.equal(reconciled.supplier_tx, waiting.supplier_tx);
+      assert.equal(reconciled.result, null);
+      assert.equal(reconciled.status, "needs_review");
+      await db.query("UPDATE " + schema + ".taskroute_orders SET updated_at=now()-interval '1 hour' WHERE id=$1", [ambiguous]);
+      assert.equal((await claimRefundOrder(seller))?.id, ambiguous, "An indexed debit without usable output permits refund handling.");
+      assert.equal(signedRequests, 3, "Reconciling a lost result cannot start a replacement purchase.");
       oraclePrice = 49000;
       oracleAgeSeconds = 125;
       const { id: staleConfirmation } = await settled(10);

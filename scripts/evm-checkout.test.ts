@@ -5,8 +5,8 @@ import { Wallet } from "ethers";
 import { Pool } from "pg";
 import { evmChain, evmIntentMessage, evmPaymentData } from "../lib/evm-checkout";
 import { ensureMetaMaskPaymentBalance } from "../lib/metamask";
-import { evmCheckout, evmPaymentTerms, validEvmPreparation } from "../server/evm-checkout";
-import { claimRefundOrder, findEvmIntent, issueQuote, reserveCheckout, treasuryCanQuote } from "../server/orders";
+import { evmReceiptMessage, verifyEvmReceiptProof, inspectEvmDeposits, recoverEvmDeposit, evmCheckout, evmPaymentTerms, validEvmPreparation } from "../server/evm-checkout";
+import { claimRefundOrder, claimPayment, rejectUnsubmittedNative, findEvmIntent, issueQuote, reserveCheckout, treasuryCanQuote } from "../server/orders";
 import { publishWorkerHeartbeat, retireWorkerHeartbeat } from "../server/worker-readiness";
 
 const secret = "1".repeat(64);
@@ -35,6 +35,21 @@ test("MetaMask preparation binds the quote, budget, proof and wallet", async () 
   assert.equal(validEvmPreparation(id, amount, { ...payload, from: to }), null);
   assert.equal(validEvmPreparation(id, amount, { ...payload, proof: "b".repeat(64) }), null);
   assert.equal(validEvmPreparation(id, amount, { prepare: true }), null);
+});
+
+test("wallet receipt recovery requires a fresh signature bound to the original order and origin", async () => {
+  const wallet = Wallet.createRandom();
+  const other = Wallet.createRandom();
+  const origin = "https://taskroute402.0xpay.fun";
+  const order = "f76a6ea5-1750-4b07-8f08-b0a9ea7e8c29";
+  const transaction = "0.0.111-1796400000-000000001";
+  const now = Date.now();
+  const issued = new Date(now).toISOString();
+  const signature = await wallet.signMessage(evmReceiptMessage(origin, order, transaction, issued));
+  assert.equal(verifyEvmReceiptProof(wallet.address, origin, order, transaction, issued, signature, now), true);
+  assert.equal(verifyEvmReceiptProof(other.address, origin, order, transaction, issued, signature, now), false);
+  assert.equal(verifyEvmReceiptProof(wallet.address, origin, order, transaction + "1", issued, signature, now), false);
+  assert.equal(verifyEvmReceiptProof(wallet.address, origin, order, transaction, issued, signature, now + 300_000), false);
 });
 
 test("MetaMask preflight includes estimated gas in the balance needed for the exact payment", async () => {
@@ -91,13 +106,21 @@ test("EVM checkout bounds reserve, preserves interrupted payments, and records l
     }
     if (path === "/accounts/" + otherAddress) return Response.json({ account: "0.0.4444", deleted: false });
     if (path.startsWith("/contracts/results/")) {
-      const hash = path.split("/").at(-1)!;
-      const payment = payments.get(hash);
+      const lookup = path.split("/").at(-1)!;
+      const hash = payments.has(lookup) ? lookup : [...payments].find(([, entry]) => transaction(entry.timestamp) === lookup)?.[0];
+      const payment = hash && payments.get(hash);
       if (!payment) return new Response(null, { status: 404 });
       return Response.json({
         hash, result: "SUCCESS", status: "0x1", child: false, chain_id: evmChain, amount: Number(amount),
         function_parameters: evmPaymentData(payment.order, proof), from: payment.from, to, timestamp: payment.timestamp,
       });
+    }
+    if (path === "/transactions" && api.searchParams.get("account.id") === seller) {
+      assert.equal(api.searchParams.get("type"), "credit");
+      return Response.json({ links: { next: null }, transactions: Array.from(payments.values(), entry => ({
+        name: "ETHEREUMTRANSACTION", result: "SUCCESS", nonce: 0, consensus_timestamp: entry.timestamp,
+        transaction_id: transaction(entry.timestamp), transfers: [{ account: seller, amount: Number(amount) }],
+      })) });
     }
     if (path === "/transactions") {
       const timestamp = api.searchParams.get("timestamp")!;
@@ -152,6 +175,9 @@ test("EVM checkout bounds reserve, preserves interrupted payments, and records l
     const resumedLease = await resumedPreparation.json();
     assert.equal(resumedPreparation.status, 200, JSON.stringify(resumedLease));
     assert.equal(resumedLease.expiresAt, lease.expiresAt);
+    assert.equal(await rejectUnsubmittedNative(first, "Native rejection must not affect a prepared MetaMask order."), false);
+    assert.equal(await claimPayment(first.id, buyer, "0.0.7777-1796400000-000000077", "native-fixture"), null);
+    assert.equal((await findEvmIntent(first.id))?.evm_buyer, from);
     assert.equal((await call(second.id, await preparation(second.id))).status, 409);
     assert.equal((await call(first.id, { hash: primary, secret })).status, 425);
 
@@ -169,6 +195,14 @@ test("EVM checkout bounds reserve, preserves interrupted payments, and records l
     debitedBuyer = "0.0.4444";
     assert.equal((await call(first.id, { hash: primary, secret })).status, 422);
     debitedBuyer = buyer;
+    const depositId = transaction(timely.rows[0].consensus);
+    const deposits = await inspectEvmDeposits(seller, "2026-12-05T00:00:00Z", "2026-12-06T00:00:00Z");
+    assert.ok(deposits.deposits.some(entry => entry.transaction === depositId && entry.amountTinybars === amount));
+    await assert.rejects(recoverEvmDeposit(seller, wrongWallet), /prepared wallet/);
+    const recovered = await recoverEvmDeposit(seller, depositId);
+    assert.deepEqual(recovered, { kind: "order", orderId: first.id, transaction: depositId, status: "paid" });
+    assert.deepEqual(await recoverEvmDeposit(seller, primary), recovered);
+    assert.ok(!("accessToken" in recovered));
     const paid = await call(first.id, { hash: primary, secret });
     assert.equal(paid.status, 200);
     const receipt = await paid.json();
@@ -202,6 +236,9 @@ test("EVM checkout bounds reserve, preserves interrupted payments, and records l
     const expired = await admin.query("UPDATE " + schema + ".taskroute_orders SET treasury_hold_until=now()-interval '1 second' WHERE id=$1 " +
       "RETURNING EXTRACT(EPOCH FROM now())::numeric(20,9)::text AS consensus", [second.id]);
     payments.set(late, { order: second.id, timestamp: expired.rows[0].consensus, from });
+    const indexedLate = await recoverEvmDeposit(seller, late);
+    assert.equal(indexedLate.kind, "order");
+    assert.equal(indexedLate.status, "needs_review");
     const lateResponse = await call(second.id, { hash: late, secret });
     assert.equal(lateResponse.status, 200);
     assert.equal((await lateResponse.json()).status, "needs_review");

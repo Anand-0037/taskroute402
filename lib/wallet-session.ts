@@ -22,7 +22,9 @@ const initial = {
 let snapshot = initial;
 let clientPromise: Promise<SignClient> | undefined;
 let activeTopic: string | null = null;
-let pairingAttempt = 0;
+let pendingPairing: { dismissed: boolean } | null = null;
+let dismissedPairings = 0;
+const dismissedWalletTopics = new Set<string>();
 let stopMetaMask: (() => void) | undefined;
 const listeners = new Set<() => void>();
 
@@ -136,13 +138,18 @@ export async function connectWalletConnect() {
     return;
   }
 
-  const attempt = ++pairingAttempt;
+  const attempt = { dismissed: false };
+  pendingPairing = attempt;
   update({ connecting: true, message: "Preparing WalletConnect…" });
   try {
     const client = await loadClient();
-    if (attempt !== pairingAttempt) return;
-    for (const session of client.session.getAll()) {
-      if (session.expiry > Date.now() / 1000 && activate(session.topic, session.namespaces.hedera)) return;
+    if (pendingPairing !== attempt) return;
+    // A dismissed approval can briefly exist in the SDK session store before we disconnect it.
+    if (!dismissedPairings) {
+      for (const session of client.session.getAll()) {
+        if (!dismissedWalletTopics.has(session.topic) && session.expiry > Date.now() / 1000 &&
+            activate(session.topic, session.namespaces.hedera)) return;
+      }
     }
 
     const { uri, approval } = await client.connect({
@@ -150,37 +157,59 @@ export async function connectWalletConnect() {
         hedera: { chains: [testnet], methods: [signMethod], events: [] },
       },
     });
-    if (uri && attempt === pairingAttempt) {
-      const { default: QRCode } = await import("qrcode");
-      const qr = await QRCode.toDataURL(uri, { width: 240, margin: 2 });
-      if (attempt === pairingAttempt) update({ pairing: { uri, qr }, message: "" });
+    const approved = approval().catch(() => null);
+    if (uri && pendingPairing === attempt) {
+      try {
+        const { default: QRCode } = await import("qrcode");
+        const qr = await QRCode.toDataURL(uri, { width: 240, margin: 2 });
+        if (pendingPairing === attempt) update({ pairing: { uri, qr }, message: "" });
+      } catch {
+        if (pendingPairing === attempt) update({ message: "Could not display the pairing code. Close WalletConnect and retry." });
+      }
+    } else if (pendingPairing === attempt) {
+      update({ message: "Approve the connection in your wallet." });
     }
-    if (!uri && attempt === pairingAttempt) update({ message: "Approve the connection in your wallet." });
-    const session = await approval();
-    if (attempt !== pairingAttempt) {
+    const session = await approved;
+    if (!session) throw Error("WalletConnect approval failed.");
+    if (pendingPairing !== attempt) {
       if (session.topic !== activeTopic) {
+        dismissedWalletTopics.add(session.topic);
         await client.disconnect({ topic: session.topic, reason: { code: 6000, message: "Pairing cancelled" } }).catch(() => {});
       }
       return;
     }
     if (!activate(session.topic, session.namespaces.hedera)) {
       await client.disconnect({ topic: session.topic, reason: { code: 6000, message: "Testnet signing required" } }).catch(() => {});
-      update({ message: "The wallet did not authorize Hedera testnet transaction signing. Select a compatible testnet account and try again." });
+      if (pendingPairing === attempt) {
+        update({ message: "The wallet did not authorize Hedera testnet transaction signing. Select a compatible testnet account and try again." });
+      }
     }
   } catch {
-    if (attempt === pairingAttempt) update({ message: "WalletConnect did not finish pairing. Try again with your wallet open." });
+    if (pendingPairing === attempt) update({ message: "WalletConnect did not finish pairing. Try again with your wallet open." });
   } finally {
-    if (attempt === pairingAttempt) update({ connecting: false, pairing: null });
+    if (attempt.dismissed) dismissedPairings--;
+    if (pendingPairing === attempt) {
+      pendingPairing = null;
+      update({ connecting: false, pairing: null });
+    }
   }
 }
 
+function dismissWalletConnect() {
+  if (!pendingPairing) return false;
+  pendingPairing.dismissed = true;
+  pendingPairing = null;
+  dismissedPairings++;
+  return true;
+}
+
 export function backToWallets() {
-  pairingAttempt++;
-  update({ connecting: false, pairing: null, message: "" });
+  if (dismissWalletConnect()) update({ connecting: false, pairing: null, message: "" });
 }
 
 export function closeWallet() {
-  update({ open: false });
+  const dismissed = dismissWalletConnect();
+  update(dismissed ? { open: false, connecting: false, pairing: null, message: "" } : { open: false });
 }
 
 export async function disconnectWallet() {

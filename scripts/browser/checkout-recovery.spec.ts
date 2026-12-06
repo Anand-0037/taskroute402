@@ -28,11 +28,8 @@ test("expired quote refreshes without opening a wallet or approving a payment", 
   expect(quotes).toBe(2);
 });
 
-test("closing a tab after wallet approval resumes the original transfer and opens the receipt", async ({ page, context }) => {
-  let approvals = 0;
-  let confirms = 0;
-  let receiptOnline = false;
-  await context.exposeBinding("fixtureBroadcast", () => { approvals++; return hash; });
+async function installMetaMaskFixture(context: import("@playwright/test").BrowserContext, broadcast: () => string) {
+  await context.exposeBinding("fixtureBroadcast", broadcast);
   await context.addInitScript(() => {
     Object.defineProperty(window, "ethereum", { value: {
       isMetaMask: true,
@@ -43,11 +40,22 @@ test("closing a tab after wallet approval resumes the original transfer and open
         if (method === "eth_gasPrice") return "0x2540be400";
         if (method === "eth_estimateGas") return "0x55f0";
         if (method === "personal_sign") return "0x" + "3".repeat(130);
-        if (method === "eth_sendTransaction") return (window as unknown as { fixtureBroadcast(): Promise<string> }).fixtureBroadcast();
+        if (method === "eth_sendTransaction") {
+          const result = await (window as unknown as { fixtureBroadcast(): Promise<string> }).fixtureBroadcast();
+          if (result === "declined") throw Object.assign(Error("User declined"), { code: 4001 });
+          return result;
+        }
         throw Error("Unexpected fixture RPC method");
       },
     } });
   });
+}
+
+test("closing a tab after wallet approval resumes the original transfer and opens the receipt", async ({ page, context }) => {
+  let approvals = 0;
+  let confirms = 0;
+  let receiptOnline = false;
+  await installMetaMaskFixture(context, () => { approvals++; return hash; });
   await context.route("**/api/quote", route => route.fulfill({ json: quote(240_000) }));
   await context.route("**/api/checkout/" + id + "/evm", route => {
     if (route.request().method() === "GET") return route.fulfill({ json: { to, value } });
@@ -84,4 +92,62 @@ test("closing a tab after wallet approval resumes the original transfer and open
   expect(confirms).toBe(2);
   await recovered.getByRole("button", { name: "Forget saved recovery on this device" }).click();
   await expect(recovered.getByRole("button", { name: "Forget saved recovery on this device" })).toHaveCount(0);
+});
+
+test("native rejection unlocks the form only after the server confirms no payment was submitted", async ({ page }) => {
+  const checkout = "/api/checkout/" + id;
+  const signature = "fixture-signed-payment";
+  let requests = 0;
+  await page.addInitScript(({ path, header }) => {
+    sessionStorage.setItem("taskroute-native-pending", JSON.stringify({ path, body: '{"accountId":"0.0.3"}', header }));
+  }, { path: checkout, header: signature });
+  await page.route("**" + checkout, route => {
+    expect(route.request().headers()["payment-signature"]).toBe(signature);
+    const definitive = ++requests > 1;
+    return route.fulfill({ status: 422, json: definitive
+      ? { message: "The facilitator rejected this signature.", paymentState: "not-submitted" }
+      : { message: "Unable to confirm the original submission." } });
+  });
+  await page.route("**/api/quote", route => route.fulfill({ json: quote(240_000) }));
+  await page.goto("/");
+  const retry = page.getByRole("button", { name: "Resume payment confirmation" });
+  await retry.click();
+  await expect(page.locator("#task")).toBeDisabled();
+  await expect(page.getByText(/Retrying here resends the same signed payment/)).toBeVisible();
+  await retry.click();
+  await expect(page.locator("#task")).toBeEnabled();
+  await expect(page.getByText(/Check a new quote when you're ready/)).toBeVisible();
+  expect(await page.evaluate(() => sessionStorage.getItem("taskroute-native-pending"))).toBeNull();
+  await page.locator("#task").fill("Get the BTC/USD price");
+  await page.locator("#request form button[type=submit]").click();
+  await expect(page.getByRole("button", { name: "Connect wallet to pay" })).toBeVisible();
+});
+
+test("declining the MetaMask payment explains the reservation and clears that recovery attempt", async ({ page, context }) => {
+  let prepares = 0;
+  await installMetaMaskFixture(context, () => "declined");
+  await context.route("**/api/quote", route => route.fulfill({ json: quote(240_000) }));
+  await context.route("**/api/checkout/" + id + "/evm", route => {
+    if (route.request().method() === "GET") return route.fulfill({ json: { to, value } });
+    expect(route.request().postDataJSON().prepare).toBe(true);
+    prepares++;
+    return route.fulfill({ json: { to, value, expiresAt: new Date(Date.now() + 90_000).toISOString() } });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Connect wallet", exact: true }).first().click();
+  await page.getByRole("button", { name: "MetaMask", exact: true }).click();
+  await page.locator("#task").fill("Get the BTC/USD price");
+  await page.getByRole("button", { name: "Set a budget and deadline" }).click();
+  await page.locator("#maxPrice").fill("0.1");
+  await page.locator("#request form button[type=submit]").click();
+  await page.getByRole("checkbox", { name: /Recover this checkout/ }).check();
+  await page.getByRole("button", { name: "Pay 0.02 testnet HBAR" }).click();
+  await expect(page.getByText(/declined the MetaMask payment.*reservation expires in about/)).toBeVisible();
+  await expect(page.locator("#task")).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Retry the same payment" })).toHaveCount(0);
+  expect(prepares).toBe(1);
+  expect(await page.evaluate(() => ({
+    tab: sessionStorage.getItem("taskroute-metamask-pending"),
+    device: localStorage.getItem("taskroute-testnet-recovery:v1:" + "00000000-0000-4000-8000-000000000123"),
+  }))).toEqual({ tab: null, device: null });
 });

@@ -33,6 +33,32 @@ export function meetsThreshold(priceUsd: string, policy: ConditionalPolicy) {
   return policy.direction === "above" ? price > threshold : price < threshold;
 }
 
+export function parseConditionalPolicy(task: string): ConditionalPolicy | null {
+  const text = task.trim().replace(/[‘’]/g, "'").replace(/\s+/g, " ")
+    .replace(/ (?:on|for) hedera testnet(?=[.!?]?$)/i, "");
+  const match = /^(?:please )?(?:check|tell me|verify) (?:if |whether )?(?:btc|bitcoin)(?:\s*[/ -]\s*usd)? (?:is )?(above|below|over|under|higher than|lower than) (?:\$\s*)?((?:\d{1,3}(?:,\d{3}){1,3}|\d{1,12})(?:\.\d{1,2})?)(?: (?:usd|(?:us )?dollars))? (?:and )?(?:buy (?:an? )?(?:oracle7 )?confirmation|confirm (?:it )?with oracle7) only (?:if|when) kraken (?:(?:meets the condition|agrees|triggers)|is (?:also )?(above|below|over|under|higher than|lower than))[.?!]?$/i.exec(text);
+  if (!match || !/\$|\busd\b|\bdollars\b/i.test(text)) return null;
+  const thresholdUsd = match[2].replaceAll(",", "");
+  if (usdAtomic(thresholdUsd) === null) return null;
+  const above = (direction: string) => /^(?:above|over|higher than)$/i.test(direction);
+  const direction = above(match[1]) ? "above" : "below";
+  if (match[3] && above(match[1]) !== above(match[3])) return null;
+  return { direction, thresholdUsd };
+}
+
+export function readConditionalPolicy(value: unknown): ConditionalPolicy | null {
+  if (typeof value !== "object" || value === null) return null;
+  const { direction, thresholdUsd } = value as Partial<ConditionalPolicy>;
+  return (direction === "above" || direction === "below") &&
+    typeof thresholdUsd === "string" && usdAtomic(thresholdUsd) !== null ? { direction, thresholdUsd } : null;
+}
+
+export function matchesConditionalPolicy(expected: ConditionalPolicy, value: unknown) {
+  const received = readConditionalPolicy(value);
+  return received !== null && expected.direction === received.direction &&
+    usdAtomic(expected.thresholdUsd) === usdAtomic(received.thresholdUsd);
+}
+
 export function acceptsConditionalTask(task: string) {
   return /\b(?:confirm(?:ation)?|oracle7)\b.*\bonly (?:if|when) kraken\b/i.test(task);
 }

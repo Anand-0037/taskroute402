@@ -1,3 +1,5 @@
+import { readConditionalPolicy } from "./conditional-market";
+
 export type OrderAccess = { orderId: string; accessToken: string };
 export const maxReceiptBytes = 4096;
 export const orderAccessKey = "taskroute-testnet-order";
@@ -26,8 +28,9 @@ export function parseOrderReceipt(text: string, currentOrigin: string): OrderAcc
       !("network" in parsed) || parsed.network !== "hedera:testnet") {
     return null;
   }
-  const expected = new Set(["version", "network", "orderId", "accessToken", "origin"]);
+  const expected = new Set(["version", "network", "orderId", "accessToken", "origin", "conditionalPolicy"]);
   if (Object.keys(parsed).some(key => !expected.has(key))) return null;
+  if ("conditionalPolicy" in parsed && !readConditionalPolicy(parsed.conditionalPolicy)) return null;
   if ("origin" in parsed && parsed.origin !== currentOrigin) return null;
   return { orderId: parsed.orderId, accessToken: parsed.accessToken };
 }

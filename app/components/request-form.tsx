@@ -8,7 +8,7 @@ import { OrderReceipt, type OrderStatus } from "./order-receipt";
 import { CatalogFilter, CatalogListings, CatalogResultActions } from "./catalog-results";
 import type { CatalogListing } from "@/lib/catalog-listing";
 import { openWallet, useWallet } from "@/lib/wallet-session";
-import { estimateMetaMaskTotal, payWithMetaMask } from "@/lib/metamask";
+import { estimateMetaMaskTotal, MetaMaskPaymentDeclined, payWithMetaMask } from "@/lib/metamask";
 import { evmHash } from "@/lib/evm-checkout";
 import { signCheckout, type FixedQuote } from "@/lib/wallet-payment";
 import { backupCheckout, forgetCheckout, receiptPollDelay, remainingQuoteSeconds, restoreBackup, evmAttemptKey, maxReceiptBytes, orderAccess, orderAccessKey, parseOrderReceipt, pendingNativeKey, restoreCheckout, type OrderAccess } from "@/lib/wallet-receipt";
@@ -419,13 +419,19 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
         response = await submit();
       }
       const next: unknown = await response.json();
+      const body = next && typeof next === "object" ? next as {
+        message?: unknown; error?: unknown; paymentState?: unknown;
+      } : {};
       if (response.status === 425 && !submitted.header) throw Error("Hedera is still indexing the payment.");
-      if (response.status === 410 && submitted.header) {
+      if (submitted.header && [400, 409, 410, 422].includes(response.status) && body.paymentState === "not-submitted") {
         try { forgetCheckout(localStorage, orderId); } catch { /* Storage is optional. */ }
         try { sessionStorage.removeItem(pendingNativeKey); } catch { /* Storage is optional. */ }
         attempt.current = null;
         setResult(null);
-        throw new Error("This unpaid quote expired. Check services again.");
+        setPayment("idle");
+        setPaymentMessage((typeof body.message === "string" ? body.message : "Payment was not submitted.") +
+          " Check a new quote when you're ready.");
+        return;
       }
       if (!submitted.header && response.status === 409 && next && typeof next === "object" &&
           "kind" in next && next.kind === "unmatched" && "transaction" in next && typeof next.transaction === "string") {
@@ -439,7 +445,6 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
         return;
       }
       if (!response.ok || !orderAccess(next)) {
-        const body = next && typeof next === "object" ? next as { message?: unknown; error?: unknown } : {};
         const message = typeof body.message === "string" ? body.message : body.error;
         throw new Error(typeof message === "string" ? message : "Checkout has not returned an order yet.");
       }
@@ -453,7 +458,7 @@ export function RequestForm({ heroCopy, snapshotReady, rhizoReady, conditionalRe
       setRememberCheckout(false);
       setResult(null);
     } catch (error) {
-      if (!attempt.current && mode === "metamask") {
+      if (!attempt.current && mode === "metamask" && !(error instanceof MetaMaskPaymentDeclined)) {
         try { attempt.current = restoreCheckout(sessionStorage).attempt; } catch { /* Try the device copy. */ }
         if (!attempt.current && rememberCheckout && result?.quote) {
           try {

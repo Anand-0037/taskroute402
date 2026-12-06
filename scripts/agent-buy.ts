@@ -5,7 +5,8 @@ import { parseArgs } from "node:util";
 import { AccountId, Hbar, PrivateKey, TransactionId, TransferTransaction } from "@hiero-ledger/sdk";
 import { x402Client, x402HTTPClient } from "@x402/core/client";
 import { isCapabilityNetwork, marketBrief, marketSnapshot, rhizoChat } from "../lib/capabilities";
-import { conditionalMarketId, evaluateConditionalDelivery } from "../lib/conditional-market";
+import { conditionalMarketId, evaluateConditionalDelivery, matchesConditionalPolicy, parseConditionalPolicy,
+  readConditionalPolicy, type ConditionalPolicy } from "../lib/conditional-market";
 import { saveOrderReceipt } from "./order-receipt";
 
 const network = "hedera:testnet";
@@ -17,7 +18,7 @@ const positiveAtomic = /^[1-9]\d{0,17}$/;
 const http = new x402HTTPClient(new x402Client());
 
 type PaymentAttempt = {
-  origin: string; quoteId: string; task: string; capability?: string; buyer: string; signature: string; amount: string;
+  origin: string; quoteId: string; task: string; capability?: string; buyer: string; signature: string; amount: string; conditionalPolicy?: ConditionalPolicy;
 };
 
 function tinybars(hbar: string) {
@@ -79,7 +80,8 @@ function readSubcontractSteps(input: unknown): SubcontractStep[] | undefined {
   }));
 }
 
-async function poll(origin: URL, id: string, token: string, expectedCapability?: string) {
+async function poll(origin: URL, id: string, token: string, expectedCapability?: string,
+  expectedPolicy?: ConditionalPolicy | null) {
   if (typeof id !== "string" || !uuid.test(id) || typeof token !== "string" || !orderToken.test(token)) {
     throw Error("Invalid order receipt.");
   }
@@ -101,6 +103,10 @@ async function poll(origin: URL, id: string, token: string, expectedCapability?:
     }
     if (order.status === "delivered" && (order.capabilityId === conditionalMarketId || expectedCapability === conditionalMarketId)) {
       const receipt = order.conditionalReceipt;
+      if (!expectedPolicy) throw Error("This receipt has no saved buyer threshold. Supply the original request with --expected-condition.");
+      if (!matchesConditionalPolicy(expectedPolicy, receipt?.policy)) {
+        throw Error("The conditional receipt does not match the buyer's original threshold.");
+      }
       const outcome = receipt && evaluateConditionalDelivery(receipt.policy, receipt, receipt.confirmation);
       if (!outcome || receipt.outcome !== outcome.outcome ||
           !["skipped", "purchased"].includes(receipt.spendStatus) ||
@@ -134,25 +140,27 @@ async function poll(origin: URL, id: string, token: string, expectedCapability?:
   throw Error("Order still pending. Use --receipt with the saved receipt to check again.");
 }
 
-async function submit(origin: URL, attempt: PaymentAttempt, paymentFile: string) {
-  let accepted;
-  try {
-    accepted = await result(await post(checkoutUrl(origin, attempt.quoteId), { accountId: attempt.buyer },
-      { "PAYMENT-SIGNATURE": attempt.signature }), "Payment confirmation");
-  } catch {
-    throw Error("Payment was not confirmed. Keep " + paymentFile + " and rerun the same command to reconcile this attempt.");
+async function submit(origin: URL, attempt: PaymentAttempt, paymentFile: string, expectedPolicy: ConditionalPolicy | null) {
+  const retry = "Payment was not confirmed. Keep " + paymentFile + " and rerun the same command to reconcile this attempt.";
+  const response = await post(checkoutUrl(origin, attempt.quoteId), { accountId: attempt.buyer },
+    { "PAYMENT-SIGNATURE": attempt.signature }).catch(() => null);
+  if (!response) throw Error(retry);
+  const accepted = await response.json().catch(() => null);
+  if (!response.ok && [400, 409, 410, 422].includes(response.status) && accepted?.paymentState === "not-submitted") {
+    throw Error("The payment was not submitted. Keep " + paymentFile + " for your records and use a new payment file for a fresh quote.");
   }
+  if (!response.ok || !accepted) throw Error(retry);
   if (accepted.orderId !== attempt.quoteId || typeof accepted.accessToken !== "string" ||
       !orderToken.test(accepted.accessToken)) throw Error("No valid order access returned. Keep the payment file and reconcile this attempt.");
-  console.log("Saved private order receipt: " + await saveOrderReceipt(accepted.orderId, accepted.accessToken, origin.origin));
-  await poll(origin, accepted.orderId, accepted.accessToken, attempt.capability);
+  console.log("Saved private order receipt: " + await saveOrderReceipt(accepted.orderId, accepted.accessToken, origin.origin, expectedPolicy ?? undefined));
+  await poll(origin, accepted.orderId, accepted.accessToken, attempt.capability, expectedPolicy);
 }
 
 async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     url: { type: "string" }, capability: { type: "string", default: "market-snapshot" }, network: { type: "string" },
     "max-hbar": { type: "string" }, challenge: { type: "boolean" }, pay: { type: "boolean" },
-    "payment-file": { type: "string" }, receipt: { type: "string" },
+    "payment-file": { type: "string" }, receipt: { type: "string" }, "expected-condition": { type: "string" },
   } });
   const origin = new URL(values.url ?? "http://127.0.0.1:3000");
   if (origin.href !== origin.origin + "/" || origin.username || origin.password ||
@@ -170,13 +178,25 @@ async function main() {
     if (receipt.origin === undefined ? !local : receipt.origin !== origin.origin) {
       throw Error("Use the original TaskRoute origin recorded in this private receipt.");
     }
-    await poll(origin, receipt.orderId, receipt.accessToken);
+    const storedPolicy = readConditionalPolicy(receipt.conditionalPolicy);
+    const originalRequest = values["expected-condition"];
+    const suppliedPolicy = originalRequest === undefined ? null : parseConditionalPolicy(originalRequest);
+    if ((receipt.conditionalPolicy !== undefined && !storedPolicy) || (originalRequest !== undefined && !suppliedPolicy)) {
+      throw Error("Use a valid original conditional request.");
+    }
+    if (storedPolicy && suppliedPolicy && !matchesConditionalPolicy(storedPolicy, suppliedPolicy)) {
+      throw Error("The original request does not match the threshold saved in this receipt.");
+    }
+    const policy = storedPolicy ?? suppliedPolicy;
+    await poll(origin, receipt.orderId, receipt.accessToken, policy ? conditionalMarketId : undefined, policy);
     return;
   }
+  if (values["expected-condition"] !== undefined) throw Error("Use --expected-condition with --receipt.");
   const task = positionals.join(" ");
   const capability = values.capability;
   const free = capability === "x402-directory" || capability === "network-exchange-rate";
   if (!task) throw Error("Provide a quoted task string.");
+  const expectedPolicy = capability === conditionalMarketId ? parseConditionalPolicy(task) : null;
   if (free && (values.pay || values.challenge || values["payment-file"])) {
     throw Error("Free discovery does not use --pay, --challenge, or --payment-file.");
   }
@@ -198,11 +218,13 @@ async function main() {
           saved.buyer !== buyer ||
           saved.seller !== seller || saved.feePayer !== feePayer ||
           typeof saved.amount !== "string" || !/^[1-9]\d{0,13}$/.test(saved.amount) || BigInt(saved.amount) > cap ||
-          typeof saved.signature !== "string" || !/^[A-Za-z0-9+/]{1,12000}={0,2}$/.test(saved.signature)) {
+          typeof saved.signature !== "string" || !/^[A-Za-z0-9+/]{1,12000}={0,2}$/.test(saved.signature) ||
+          (capability === conditionalMarketId && (!expectedPolicy || (saved.conditionalPolicy !== undefined &&
+            !matchesConditionalPolicy(expectedPolicy, saved.conditionalPolicy))))) {
         throw Error("Saved attempt does not match this origin, task, wallet, accounts or spend cap.");
       }
       console.log("Resuming the saved payment attempt.");
-      await submit(origin, saved, paymentFile);
+      await submit(origin, saved, paymentFile, expectedPolicy);
       return;
     }
   }
@@ -246,6 +268,9 @@ async function main() {
     (typeof quoted.capability === "string" && /^[A-Z0-9]+-USD market snapshot$/.test(quoted.capability) ? marketSnapshot.id
       : quoted.capability === "Rhizo chat" ? rhizoChat.id : undefined);
   if (returnedCapability !== capability) throw Error("The quote does not match the requested capability.");
+  if (capability === conditionalMarketId && (!expectedPolicy || !matchesConditionalPolicy(expectedPolicy, quoted.conditionalPolicy))) {
+    throw Error("The quote does not match the buyer's original threshold.");
+  }
   if (!quote || quoted.kind === "budget") {
     if (values.pay || values.challenge) throw Error("Checkout unavailable. " + message);
     console.log(JSON.stringify({ capability, kind: quoted.kind, checkoutAvailable: false, estimatedTotal: quoted.estimatedTotal,
@@ -298,10 +323,11 @@ async function main() {
   });
   const signature = new Headers(headers).get("PAYMENT-SIGNATURE");
   if (!signature) throw Error("The SDK did not produce a payment signature.");
-  const attempt = { origin: origin.origin, quoteId: quote.id, task, capability, buyer, seller, feePayer, signature, amount: amount.toString() };
+  const attempt = { origin: origin.origin, quoteId: quote.id, task, capability, buyer, seller, feePayer, signature,
+    amount: amount.toString(), conditionalPolicy: expectedPolicy ?? undefined };
   await mkdir(dirname(paymentFile), { recursive: true, mode: 0o700 });
   await writeFile(paymentFile, JSON.stringify(attempt) + "\n", { flag: "wx", mode: 0o600 });
-  await submit(origin, attempt, paymentFile);
+  await submit(origin, attempt, paymentFile, expectedPolicy);
 }
 
 main().catch((error: unknown) => {

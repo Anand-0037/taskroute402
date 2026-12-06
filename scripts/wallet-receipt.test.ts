@@ -10,6 +10,10 @@ const legacy = { version: 1, network: "hedera:testnet", ...access };
 test("imports legacy receipts and CLI receipts issued for this origin only", () => {
   assert.deepEqual(parseOrderReceipt(JSON.stringify(legacy), origin), access);
   assert.deepEqual(parseOrderReceipt(JSON.stringify({ ...legacy, origin }), origin), access);
+  assert.deepEqual(parseOrderReceipt(JSON.stringify({ ...legacy, origin,
+    conditionalPolicy: { direction: "below", thresholdUsd: "45000" } }), origin), access);
+  assert.equal(parseOrderReceipt(JSON.stringify({ ...legacy, origin,
+    conditionalPolicy: { direction: "below", thresholdUsd: "0" } }), origin), null);
   assert.equal(parseOrderReceipt(JSON.stringify({ ...legacy, origin }), "https://other.example"), null);
   assert.equal(parseOrderReceipt(JSON.stringify({ ...legacy, extra: true }), origin), null);
 });

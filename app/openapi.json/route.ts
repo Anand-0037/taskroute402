@@ -22,6 +22,8 @@ const object = (properties: Record<string, Schema>, required = Object.keys(prope
 const json = (schema: Schema, example?: object) => ({ "application/json": { schema, example } });
 const body = (schema: Schema, example?: object) => ({ required: true, content: json(schema, example) });
 const message = object({ message: string });
+const nativePaymentError = object({ message: string, paymentState: { ...string, const: "not-submitted",
+  description: "Definitive pre-submission rejection. Save this attempt for records and start a fresh quote." } }, ["message"]);
 const reply = (description: string, schema: Schema = message, example?: object) => ({ description, content: json(schema, example) });
 const header = (description: string, required = false) => ({ description, required, schema: string });
 const id = (description: string, schema: Schema = { ...string, format: "uuid" }) =>
@@ -196,6 +198,8 @@ const spec = {
             }, ["state", "leads"]),
           }, ["network", "query", "terms", "interpreted", "paymentRequired", "catalog", "web"])),
           "400": reply("Invalid network or public research query"),
+          "408": reply("Discovery request body did not arrive in time"),
+          "413": reply("Discovery request body exceeded its size limit"),
           "503": { description: "No requested source is currently available. The body includes source status." },
         },
       },
@@ -257,6 +261,9 @@ const spec = {
             quoteProblem("unavailable"),
           ] }, exampleQuote),
           "400": reply("Invalid input", quoteProblem("invalid")),
+          "408": reply("Quote request body did not arrive in time", quoteProblem("invalid")),
+          "413": reply("Quote request body exceeded its size limit", quoteProblem("invalid")),
+          "429": { ...reply("Quote capacity temporarily reached", quoteProblem("unavailable")), headers: { "Retry-After": header("Wait time in seconds.") } },
           "503": reply("Could not prepare a live quote", quoteProblem("unavailable")),
         },
       },
@@ -278,15 +285,17 @@ const spec = {
             headers: { "PAYMENT-RESPONSE": header("Base64 JSON settlement response when returned by a fresh settlement.") },
           },
           "202": reply("Settlement pending. Poll the order with the returned token.", orderAccess, exampleOrderAccess),
-          "400": reply("Invalid account or payment mismatch"),
+          "400": reply("Invalid account or payment mismatch", nativePaymentError),
+          "408": reply("Checkout request body did not arrive in time"),
           "402": {
             ...reply("A signed payment is required"),
             headers: { "PAYMENT-REQUIRED": header("Base64 JSON x402 v2 challenge. Read its resource and exact native HBAR requirements.", true) },
           },
           "404": reply("Quote not found"),
-          "409": reply("An existing payment attempt conflicts, or a challenge was requested after payment began"),
-          "410": reply("Unpaid quote expired"),
-          "422": reply("Facilitator rejected the payment"),
+          "409": reply("An existing payment attempt conflicts, or a challenge was requested after payment began", nativePaymentError),
+          "410": reply("Unpaid quote or unsubmitted signed payment expired", nativePaymentError),
+          "413": reply("Checkout request body exceeded its size limit"),
+          "422": reply("Facilitator rejected the payment", nativePaymentError),
           "503": reply("Checkout, verification, or order access unavailable"),
         },
       },
@@ -330,6 +339,8 @@ const spec = {
             { ...orderAccess, properties: { ...orderAccess.properties, accessToken: { type: ["string", "null"] } } },
           ] }, evmPreparation),
           "400": reply("Malformed proof"),
+          "408": reply("Checkout request body did not arrive in time"),
+          "413": reply("Checkout request body exceeded its size limit"),
           "404": reply("Quote not found"),
           "409": reply("Reservation unavailable, conflicting payment, or an additional payment recorded for review"),
           "410": reply("Quote is no longer payable during preparation"),

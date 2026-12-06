@@ -1,3 +1,5 @@
+import { readBoundedBody } from "./request-json";
+
 const requestHeaders = ["authorization", "content-type", "payment-signature", "user-agent"] as const;
 const responseHeaders = ["payment-required", "payment-response", "retry-after"] as const;
 const uuid = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
@@ -33,11 +35,11 @@ export async function relayCheckout(path: string, request?: Request, body?: stri
     if (value) headers.set(key, value);
   }
   if (!headers.has("content-type") && method === "POST") headers.set("content-type", "application/json");
-  if (method === "POST" && body === undefined) {
-    if (Number(request?.headers.get("content-length")) > 16_384) {
-      return Response.json({ message: "Checkout request is too large." }, { status: 413 });
-    }
-    body = await request?.text();
+  if (method === "POST" && request && body === undefined) {
+    const parsed = await readBoundedBody(request);
+    if (parsed.status !== 200) return Response.json({ message: parsed.message },
+      { status: parsed.status, headers: { "Cache-Control": "no-store" } });
+    body = parsed.value;
   }
   if (body !== undefined && Buffer.byteLength(body) > 16_384) {
     return Response.json({ message: "Checkout request is too large." }, { status: 413 });

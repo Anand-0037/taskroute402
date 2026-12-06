@@ -25,6 +25,7 @@ test("the buyer rejects a changed seller and replays the exact saved payment aft
   let origin = "";
   let recipient = "0.0.2004";
   let settled = false;
+  let rejectSignature = false;
 
   const server = createServer((request, response) => {
     const path = request.url ?? "";
@@ -41,6 +42,10 @@ test("the buyer rejects a changed seller and replays the exact saved payment aft
       case checkout: {
         const signature = request.headers["payment-signature"];
         if (typeof signature === "string") {
+          if (rejectSignature) {
+            response.statusCode = 422;
+            return json({ message: "Payment verification failed", paymentState: "not-submitted" });
+          }
           signatures.push(signature);
           settled = true;
           if (signatures.length === 1) return response.destroy();
@@ -84,6 +89,11 @@ test("the buyer rejects a changed seller and replays the exact saved payment aft
     await assert.rejects(stat(resolve(directory, "one-payment.json")), { code: "ENOENT" });
 
     recipient = "0.0.2002";
+    rejectSignature = true;
+    await assert.rejects(buy(["--pay", "--payment-file", "not-submitted.json"]), { stderr: /not submitted.*fresh quote/ });
+    assert.ok((await stat(resolve(directory, "not-submitted.json"))).isFile());
+    rejectSignature = false;
+
     await assert.rejects(buy(paid), { stderr: /Payment was not confirmed/ });
     const attempt = JSON.parse(await readFile(resolve(directory, "one-payment.json"), "utf8"));
     assert.equal(attempt.signature, signatures[0]);
@@ -181,12 +191,104 @@ test("the agent rejects a different paid capability and preserves both subcontra
     duplicateDebit = true;
     await assert.rejects(invoke("--receipt", receiptPath), { stderr: /missing distinct confirmed supplier payments/ });
     conditionalOutcome = "hold-for-review";
-    const review = JSON.parse((await invoke("--receipt", receiptPath)).stdout);
+    await assert.rejects(invoke("--receipt", receiptPath), { stderr: /no saved buyer threshold/ });
+    const conditionalRequest = "Check if BTC/USD is below $50,000 and buy confirmation only if Kraken meets the condition.";
+    const recovered = ["--receipt", receiptPath, "--expected-condition", conditionalRequest];
+    const review = JSON.parse((await invoke(...recovered)).stdout);
     assert.equal(review.conditionalReceipt.outcome, "hold-for-review");
     assert.equal(review.supplierTransaction, first);
     conditionalOutcome = "both-reported-trigger";
-    await assert.rejects(invoke("--receipt", receiptPath), { stderr: /does not match its confirmed supplier spend and market evidence/ });
+    await assert.rejects(invoke(...recovered), { stderr: /does not match its confirmed supplier spend and market evidence/ });
 
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("conditional checkout pins the requested rule before signing and across payment and receipt recovery", async () => {
+  const directory = await mkdtemp(resolve(tmpdir(), "taskroute-conditional-client-test-"));
+  const capability = "conditional-market-verification";
+  const task = "Check if BTC/USD is below $45,000 and buy confirmation only if Kraken meets the condition.";
+  const checkout = "/api/checkout/" + id;
+  const paths: string[] = [];
+  const signatures: string[] = [];
+  let origin = "";
+  let quotedThreshold = "42000";
+  let deliveredThreshold = "42000";
+  const server = createServer((request, response) => {
+    const path = request.url ?? "";
+    paths.push(path);
+    const json = (body: object) => response.setHeader("Content-Type", "application/json").end(JSON.stringify(body));
+    if (path === "/llms.txt") return response.end("- [Capabilities API](/api/capabilities)\n");
+    if (path === "/api/capabilities") return json({ network: "hedera:testnet", currency: "HBAR", quoteEndpoint: "/api/quote",
+      capabilities: [{ id: capability }] });
+    if (path === "/api/quote") return json({ kind: "matched", capabilityId: capability,
+      conditionalPolicy: { direction: "below", thresholdUsd: quotedThreshold },
+      quote: { id, amount: "0.02", currency: "HBAR", network: "hedera:testnet",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(), checkoutPath: checkout } });
+    if (path === checkout) {
+      const signature = request.headers["payment-signature"];
+      if (typeof signature === "string") {
+        signatures.push(signature);
+        if (signatures.length === 1) return response.destroy();
+        return json({ orderId: id, status: "paid", accessToken });
+      }
+      response.statusCode = 402;
+      response.setHeader("PAYMENT-REQUIRED", Buffer.from(JSON.stringify({
+        x402Version: 2, resource: { url: origin + checkout },
+        accepts: [{ scheme: "exact", network: "hedera:testnet", asset: "0.0.0", amount: "2000000", payTo: "0.0.2002",
+          maxTimeoutSeconds: 120, extra: { feePayer: "0.0.2003", assetTransferMethod: "cryptoTransfer" } }],
+      })).toString("base64"));
+      return response.end();
+    }
+    if (path === "/api/orders/" + id && request.headers.authorization === "Bearer " + accessToken) {
+      const observedAt = "2026-12-04T18:00:04.000Z";
+      const bought = deliveredThreshold === "45000";
+      return json({ id, status: "delivered", capabilityId: capability, result: { kind: "text", content: "Conditional fixture" },
+        supplierTransaction: bought ? "0.0.2003-1796400000-000000001" : undefined,
+        conditionalReceipt: { policy: { direction: "below", thresholdUsd: deliveredThreshold },
+          branch: bought ? "purchase" : "skip", spendStatus: bought ? "purchased" : "skipped",
+          outcome: bought ? "hold-for-review" : "no-trigger", maximumSupplierTinybars: "1000000",
+          actualSupplierTinybars: bought ? "1000000" : "0", unusedSupplierTinybars: bought ? "0" : "1000000",
+          primary: { source: "Kraken BTC/USD spot trade", priceUsd: "43247.70", observedAt, retrievedAt: observedAt },
+          confirmation: bought ? { source: "Oracle7 (Coinbase)", priceUsd: "43000", observedAt: null,
+            retrievedAt: observedAt } : undefined } });
+    }
+    response.statusCode = 404;
+    return response.end();
+  });
+
+  try {
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    origin = "http://127.0.0.1:" + address.port;
+    const env = { ...process.env, NODE_USE_ENV_PROXY: "0", HEDERA_BUYER_ACCOUNT_ID: "0.0.2001",
+      HEDERA_SELLER_ACCOUNT_ID: "0.0.2002", HEDERA_X402_FEE_PAYER_ACCOUNT_ID: "0.0.2003",
+      HEDERA_BUYER_PRIVATE_KEY: PrivateKey.generateED25519().toStringDer() };
+    const invoke = (...args: string[]) => run(process.execPath, ["--import", loader, client, "--url", origin, ...args],
+      { env, cwd: directory, timeout: 12000 });
+    const buy = ["--capability", capability, "--max-hbar", "0.02", "--pay", "--payment-file", "payment.json", task];
+    await assert.rejects(invoke(...buy), { stderr: /quote does not match the buyer's original threshold/ });
+    assert.ok(!paths.includes(checkout));
+    assert.equal(signatures.length, 0);
+    await assert.rejects(stat(resolve(directory, "payment.json")), { code: "ENOENT" });
+
+    quotedThreshold = "45000.00";
+    await assert.rejects(invoke(...buy), { stderr: /Payment was not confirmed/ });
+    const saved = JSON.parse(await readFile(resolve(directory, "payment.json"), "utf8"));
+    assert.deepEqual(saved.conditionalPolicy, { direction: "below", thresholdUsd: "45000" });
+    await assert.rejects(invoke(...buy), { stderr: /receipt does not match the buyer's original threshold/ });
+    assert.deepEqual(signatures, [saved.signature, saved.signature]);
+    const receiptPath = resolve(directory, ".local/order-" + id + ".json");
+    const receipt = JSON.parse(await readFile(receiptPath, "utf8"));
+    assert.deepEqual(receipt.conditionalPolicy, saved.conditionalPolicy);
+    await assert.rejects(invoke("--receipt", receiptPath), { stderr: /receipt does not match the buyer's original threshold/ });
+    deliveredThreshold = "45000";
+    const replay = JSON.parse((await invoke("--receipt", receiptPath)).stdout);
+    assert.equal(replay.conditionalReceipt.outcome, "hold-for-review");
+    assert.equal(signatures.length, 2);
   } finally {
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
     await rm(directory, { recursive: true, force: true });

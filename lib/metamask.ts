@@ -109,6 +109,8 @@ export async function estimateMetaMaskTotal(quote: FixedQuote, account: string) 
   return ensureMetaMaskPaymentBalance(provider, transaction);
 }
 
+export class MetaMaskPaymentDeclined extends Error {}
+
 export async function payWithMetaMask(quote: FixedQuote, account: string, persist?: (attempt: PaymentAttempt | null) => void) {
   const provider = findMetaMask();
   if (!provider) throw Error("Open this site in a browser with MetaMask.");
@@ -153,7 +155,11 @@ export async function payWithMetaMask(quote: FixedQuote, account: string, persis
   } catch (error) {
     if ((error as { code?: number })?.code === 4001) {
       try { sessionStorage.removeItem(evmAttemptKey); } catch { /* This tab may have disabled storage. */ }
-      persist?.(null);
+      try { persist?.(null); } catch { /* A disabled storage backend cannot change the wallet's rejection. */ }
+      const remaining = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+      throw new MetaMaskPaymentDeclined("You declined the MetaMask payment." + (remaining
+        ? " The checkout reservation expires in about " + remaining + " seconds. If a fresh checkout is blocked, try again after it expires."
+        : ""));
     }
     throw error;
   }

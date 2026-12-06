@@ -4,7 +4,7 @@ import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { Pool, type PoolClient } from "pg";
 import type { MarketTaskPlan } from "./market-task";
 import type { SupplierDecision } from "./supplier-routing";
-import { mirrorPayment, network } from "./hedera-payments";
+import { mirrorPayment, network, type NativePaymentObservation } from "./hedera-payments";
 import { buyerReceiptDetails } from "./buyer-receipt-details";
 import { nativeObservationWindowMs } from "./native-payment-evidence";
 import { vouchBalance } from "./vouch";
@@ -41,6 +41,9 @@ export type StoredOrder = {
   payment_fingerprint: string | null;
   settlement_verified: boolean;
   payment_claimed_at?: Date | null;
+  native_payment_valid_until?: Date | null;
+  native_payment_submissions?: number | null;
+  native_payment_acknowledged_at?: Date | null;
   buyer_payment_resolution?: "failed" | "operator_review" | null;
   delivered_at?: Date | null;
   supplier_tx: string | null;
@@ -128,6 +131,11 @@ const schema = `
     WHERE settlement_verified AND (status IN ('delivered','refunded') OR supplier_cost>0);
   ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS payment_checked_at timestamptz;
   ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS payment_claimed_at timestamptz;
+  ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS native_payment_valid_until timestamptz;
+  ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS native_payment_submissions smallint
+    CHECK (native_payment_submissions BETWEEN 0 AND 2);
+  ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS native_payment_last_submitted_at timestamptz;
+  ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS native_payment_acknowledged_at timestamptz;
   ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS buyer_payment_resolution text
     CHECK (buyer_payment_resolution IN ('failed','operator_review'));
   ALTER TABLE taskroute_orders ADD COLUMN IF NOT EXISTS delivered_at timestamptz;
@@ -427,11 +435,14 @@ export async function findEvmIntent(id: string) {
   return result.rows[0] ?? null;
 }
 
-export async function claimPayment(id: string, buyer: string, transaction: string, fingerprint: string) {
+export async function claimPayment(id: string, buyer: string, transaction: string, fingerprint: string, validUntil?: Date) {
   try {
     const result = await (await database()).query<StoredOrder>(
-      `UPDATE taskroute_orders SET status='settling',buyer_account=$2,payment_tx=$3,payment_fingerprint=$4,payment_claimed_at=now(),updated_at=now()
-       WHERE id=$1 AND status='quoted' AND expires_at>now() RETURNING *`, [id, buyer, transaction, fingerprint],
+      `UPDATE taskroute_orders SET status='settling',buyer_account=$2,payment_tx=$3,payment_fingerprint=$4,payment_claimed_at=now(),
+       native_payment_valid_until=$5::timestamptz,
+       native_payment_submissions=CASE WHEN $5::timestamptz IS NOT NULL THEN 0 END,updated_at=now()
+       WHERE id=$1 AND status='quoted' AND expires_at>now() AND ($5::timestamptz IS NULL OR $5>now())
+       AND treasury_method IS DISTINCT FROM 'evm' AND evm_prepared_at IS NULL RETURNING *`, [id, buyer, transaction, fingerprint, validUntil ?? null],
     );
     return result.rows[0] ?? null;
   } catch (error) {
@@ -440,11 +451,56 @@ export async function claimPayment(id: string, buyer: string, transaction: strin
   }
 }
 
-export async function reconcileNativePayment(order: StoredOrder, operatorReview = false) {
+
+// Legacy claims have a NULL attempt count and remain reconcile-only.
+export async function beginNativeSubmission(order: StoredOrder) {
+  const { rows: [current] } = await (await database()).query<StoredOrder>(
+    "UPDATE taskroute_orders SET native_payment_submissions=native_payment_submissions+1," +
+    "native_payment_last_submitted_at=clock_timestamp() WHERE id=$1 AND payment_tx=$2 AND payment_fingerprint=$3 " +
+    "AND status='settling' AND NOT settlement_verified AND buyer_payment_resolution IS NULL " +
+    "AND native_payment_acknowledged_at IS NULL AND native_payment_submissions<2 " +
+    "AND native_payment_valid_until>clock_timestamp() AND deadline_at>clock_timestamp() " +
+    "AND (native_payment_submissions=0 OR native_payment_last_submitted_at<=clock_timestamp()-interval '15 seconds') RETURNING *",
+    [order.id, order.payment_tx, order.payment_fingerprint],
+  );
+  return current ?? null;
+}
+
+export async function acknowledgeNativeSubmission(order: StoredOrder) {
+  await (await database()).query(
+    "UPDATE taskroute_orders SET native_payment_acknowledged_at=clock_timestamp() WHERE id=$1 AND payment_tx=$2 " +
+    "AND payment_fingerprint=$3 AND native_payment_submissions>0 AND native_payment_acknowledged_at IS NULL",
+    [order.id, order.payment_tx, order.payment_fingerprint],
+  );
+}
+
+export async function rejectUnsubmittedNative(order: StoredOrder, reason: string) {
+  const { rowCount } = await (await database()).query(
+    "UPDATE taskroute_orders SET status='needs_review',buyer_payment_resolution='failed',failure=$4,updated_at=now(), " +
+    "task=CASE WHEN supplier_provider='rhizo' THEN '' ELSE task END, " +
+    "supplier_request_hash=CASE WHEN supplier_provider='rhizo' THEN NULL ELSE supplier_request_hash END " +
+    "WHERE id=$1 AND NOT settlement_verified AND treasury_method IS DISTINCT FROM 'evm' AND evm_prepared_at IS NULL " +
+    "AND ((status='quoted' AND payment_tx IS NULL) OR " +
+    "(status IN ('settling','needs_review') AND buyer_payment_resolution IS DISTINCT FROM 'failed' " +
+    "AND payment_tx=$2 AND payment_fingerprint=$3 AND native_payment_submissions=0 " +
+    "AND (native_payment_valid_until<=clock_timestamp() OR deadline_at<=clock_timestamp())))",
+    [order.id, order.payment_tx, order.payment_fingerprint, reason],
+  );
+  return rowCount === 1;
+}
+
+export async function reconcileNativePayment(order: StoredOrder, operatorReview = false, observation?: NativePaymentObservation) {
   if (order.settlement_verified || !["settling", "needs_review"].includes(order.status) ||
-      order.buyer_payment_resolution === "failed" ||
-      (order.buyer_payment_resolution === "operator_review" && !operatorReview)) return order;
-  const observed = await mirrorPayment(order);
+      order.buyer_payment_resolution === "failed") return order;
+  if (order.native_payment_submissions === 0 &&
+      ((order.native_payment_valid_until?.getTime() ?? Infinity) <= Date.now() || order.deadline_at.getTime() <= Date.now())) {
+    const rejected = await rejectUnsubmittedNative(order, "The signed payment expired before it was submitted.");
+    const current = await findOrder(order.id) ?? order;
+    if (rejected || current.buyer_payment_resolution === "failed" || current.settlement_verified) return current;
+    order = current;
+  }
+  if (order.buyer_payment_resolution === "operator_review" && !operatorReview) return order;
+  const observed = observation ?? await mirrorPayment(order);
   const windowElapsed = Date.now() - (order.payment_claimed_at ?? order.updated_at).getTime() >= nativeObservationWindowMs;
   if (observed !== "confirmed" && observed !== "failed" && (!windowElapsed || operatorReview)) return order;
 
@@ -495,7 +551,8 @@ export async function claimBuyerReconciliation(seller: string) {
      WHERE id=(
        SELECT id FROM taskroute_orders WHERE pay_to=$1 AND NOT settlement_verified
          AND status IN ('settling','needs_review') AND payment_tx IS NOT NULL AND buyer_account IS NOT NULL
-         AND buyer_payment_resolution IS NULL
+         AND (buyer_payment_resolution IS NULL OR (buyer_payment_resolution='operator_review'
+           AND native_payment_submissions=0 AND (native_payment_valid_until<=now() OR deadline_at<=now())))
          AND (payment_checked_at IS NULL OR payment_checked_at < now()-interval '30 seconds')
        ORDER BY payment_checked_at ASC NULLS FIRST, updated_at, id
        FOR UPDATE SKIP LOCKED LIMIT 1

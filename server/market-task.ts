@@ -1,5 +1,5 @@
 import type { Delivery } from "./orders";
-import { evaluateConditionalDelivery, usdAtomic, type ConditionalDecision, type ConditionalPolicy } from "../lib/conditional-market";
+import { evaluateConditionalDelivery, parseConditionalPolicy, type ConditionalDecision, type ConditionalPolicy } from "../lib/conditional-market";
 import { marketPairs } from "../lib/capabilities";
 import { pickMarketPair, requestedMarketPairs, snapshotTimestamp, type MarketPair } from "./worker-supplier";
 
@@ -78,17 +78,11 @@ export function planMarketTask(task: string): MarketTaskPlan | null {
 }
 
 export function planConditionalMarketTask(task: string): MarketTaskPlan | null {
-  const text = normalizeMarketRequest(task);
-  const match = /^(?:please )?(?:check|tell me|verify) (?:if |whether )?(?:btc|bitcoin)(?:\s*[/ -]\s*usd)? (?:is )?(above|below|over|under|higher than|lower than) (?:\$\s*)?((?:\d{1,3}(?:,\d{3}){1,3}|\d{1,12})(?:\.\d{1,2})?)(?: (?:usd|(?:us )?dollars))? (?:and )?(?:buy (?:an? )?(?:oracle7 )?confirmation|confirm (?:it )?with oracle7) only (?:if|when) kraken (?:(?:meets the condition|agrees|triggers)|is (?:also )?(above|below|over|under|higher than|lower than))[.?!]?$/i.exec(text);
-  if (!match || !/\$|\busd\b|\bdollars\b/i.test(text)) return null;
-  const thresholdUsd = match[2].replaceAll(",", "");
-  if (usdAtomic(thresholdUsd) === null) return null;
-  const above = (direction: string) => /^(?:above|over|higher than)$/i.test(direction);
-  const direction = above(match[1]) ? "above" : "below";
-  if (match[3] && above(match[1]) !== above(match[3])) return null;
+  const policy = parseConditionalPolicy(task);
+  if (!policy) return null;
   return {
     pair: "BTC-USD",
-    conditionalVerification: { direction, thresholdUsd },
+    conditionalVerification: policy,
     deliverable: "BTC/USD threshold check with conditional confirmation",
     steps: ["Check the latest timestamped Kraken trade", "Buy Oracle7 only if the Kraken reading meets your condition",
       "Deliver the reported result or flag disagreement for review"],

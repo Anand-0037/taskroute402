@@ -11,7 +11,7 @@ import { buyerMirrorTimeoutMs } from "./worker-timing";
 
 export const network = paymentNetwork;
 export const asset = "0.0.0";
-export const facilitator = new HTTPFacilitatorClient({ url: "https://api.testnet.blocky402.com" });
+export const facilitator = new HTTPFacilitatorClient({ url: "https://api.testnet.blocky402.com", timeoutMs: 8_000 });
 const accountId = /^0\.0\.[1-9]\d*$/;
 let supported: { payer: string; cacheUntil: number } | undefined;
 let pendingFeePayer: Promise<string> | undefined;
@@ -85,7 +85,13 @@ export function assertPayment(header: string, requirement: PaymentRequirements, 
 
   const transaction = supplierTransactionKey(id.toString());
   if (!transaction) throw Error("Payment has no valid transaction reference.");
-  return { payload, transaction, fingerprint: createHash("sha256").update(bytes).digest("hex") };
+  const started = id.validStart?.toDate().getTime() ?? NaN;
+  const duration = transfer.transactionValidDuration;
+  if (!Number.isFinite(started) || !Number.isInteger(duration) || duration < 1 || duration > requirement.maxTimeoutSeconds) {
+    throw Error("Payment has an invalid validity window.");
+  }
+  return { payload, transaction, validUntil: new Date(started + duration * 1_000),
+    fingerprint: createHash("sha256").update(bytes).digest("hex") };
 }
 
 export type NativePaymentObservation = "confirmed" | "failed" | "unseen" | "unavailable" | "mismatch";

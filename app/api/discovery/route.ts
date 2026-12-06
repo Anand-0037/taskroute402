@@ -4,34 +4,16 @@ import { catalogListingsCsv, searchCatalog } from "@/server/catalog";
 import { admitExternalDiscovery } from "@/server/discovery-budget";
 import { interpretDiscoveryQuery } from "@/server/discovery-intent";
 import { buildDiscoveryQuery } from "@/server/discovery-query";
+import { readBoundedJson } from "@/server/request-json";
 import { searchDiscoveryWeb } from "@/server/discovery-web";
 
 export const runtime = "nodejs";
 const headers = { "Cache-Control": "no-store" };
 
-async function readInput(request: Request): Promise<Record<string, unknown>> {
-  const reader = request.body?.getReader();
-  if (!reader) throw Error("Missing request");
-  const decoder = new TextDecoder();
-  let length = 0;
-  let text = "";
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      length += value.byteLength;
-      if (length > 2048) throw Error("Request exceeds limit");
-      text += decoder.decode(value, { stream: true });
-    }
-    const data: unknown = JSON.parse(text + decoder.decode());
-    return data && typeof data === "object" && !Array.isArray(data) ? data as Record<string, unknown> : {};
-  } finally {
-    await reader.cancel().catch(() => undefined);
-  }
-}
-
 export async function POST(request: Request) {
-  const input = await readInput(request).catch(() => ({} as Record<string, unknown>));
+  const parsed = await readBoundedJson(request, 2048);
+  if (parsed.status !== 200) return Response.json({ message: parsed.message }, { headers, status: parsed.status });
+  const input = parsed.value;
   const query = typeof input.query === "string" ? input.query.trim() : "";
   const network = input.network;
   if (query.length < 2 || query.length > 240 || !isCapabilityNetwork(network) ||
@@ -48,7 +30,7 @@ export async function POST(request: Request) {
     return Response.json({ message: "Search one public domain and keep credentials and private text out of supplier searches." }, { headers, status: 400 });
   }
   const optedIn = input.includeWeb === true;
-  const paid = optedIn && await admitExternalDiscovery();
+  const paid = optedIn && await admitExternalDiscovery(request);
   const webQuery = [scope.task, scope.domain && "site:" + scope.domain].filter(Boolean).join(" ");
   const [intent, webResult] = await Promise.all([
     paid && !scope.compound && scope.task ? interpretDiscoveryQuery(scope.task) : null,

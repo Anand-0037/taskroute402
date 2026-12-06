@@ -1,3 +1,4 @@
+import { inspectEvmDeposits, recoverEvmDeposit } from "../server/evm-checkout";
 import { database } from "../server/orders";
 import { refundReceipt } from "../server/refunds";
 import { supplierTransactionKey } from "../server/worker-supplier";
@@ -16,11 +17,21 @@ async function main() {
   const seller = process.env.HEDERA_SELLER_ACCOUNT_ID ?? "";
   if (!/^0[.]0[.][1-9][0-9]*$/.test(seller)) throw Error("Set the Hedera testnet seller account.");
   const [action, deposit, refund, ...rest] = process.argv.slice(2);
-  if (rest.length || (action !== "--list" && action !== "--confirm-refund")) {
-    throw Error("Use --list or --confirm-refund <deposit transaction ID> <confirmed refund transaction ID>.");
+  if (rest.length || !["--list", "--find-deposits", "--recover", "--confirm-refund"].includes(action)) {
+    throw Error("Use --list, --find-deposits <from UTC> <to UTC>, --recover <transaction ID or hash>, or --confirm-refund <deposit ID> <refund ID>.");
+  }
+  if (action === "--find-deposits") {
+    if (!deposit || !refund) throw Error("Specify the beginning and end of the UTC search window.");
+    console.log(JSON.stringify(await inspectEvmDeposits(seller, deposit, refund), null, 2));
+    return;
   }
   const db = await database();
   try {
+    if (action === "--recover") {
+      if (!deposit || refund) throw Error("Specify one original transaction ID or hash.");
+      console.log(JSON.stringify(await recoverEvmDeposit(seller, deposit), null, 2));
+      return;
+    }
     if (action === "--list" && !deposit && !refund) {
       const { rows } = await db.query<Transfer>(
         "SELECT transaction_id,evm_hash,order_id,buyer,amount,consensus_at,refund_tx FROM taskroute_evm_unmatched " +

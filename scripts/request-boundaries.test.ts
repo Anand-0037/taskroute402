@@ -1,3 +1,5 @@
+import { readBoundedJson } from "../server/request-json";
+import { evmCheckout } from "../server/evm-checkout";
 import { POST as quotePost } from "../app/api/quote/route";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -74,6 +76,12 @@ test("the checkout relay retains x402 headers and stops at the pinned host", asy
     assert.equal(paused.status, 503);
     assert.equal(paused.headers.get("retry-after"), "10");
     assert.equal((await paused.json()).message, "No payment was submitted.");
+    const forwardedCount = upstream.mock.callCount();
+    const oversized = new Request("https://taskroute402.0xpay.fun" + path, {
+      method: "POST", body: " ".repeat(16_385), headers: { "Content-Length": "1" },
+    });
+    assert.equal((await relayCheckout(path, oversized)).status, 413);
+    assert.equal(upstream.mock.callCount(), forwardedCount);
     process.env.TASKROUTE_CHECKOUT_UPSTREAM = "https://example.org";
     assert.equal(checkoutUpstream(), null);
     await assert.rejects(relayCheckout(path), /unavailable/);
@@ -139,4 +147,37 @@ test("rejects oversized quote bodies before parsing them", async () => {
     method: "POST", body: "{",
   }));
   assert.equal(invalid.status, 400);
+});
+
+test("oversized MetaMask requests are stopped before looking up the quote", async () => {
+  const result = await evmCheckout(new Request("http://localhost/api/checkout/unused/evm", {
+    method: "POST", body: " ".repeat(16_385),
+  }), "unused");
+  assert.equal(result.status, 413);
+});
+
+test("bounded JSON cancels an incomplete stream and handles a split UTF-8 body", async () => {
+  const url = "http://localhost/api/checkout/unused";
+  let cancelled = false;
+  const incomplete = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new TextEncoder().encode('{"accountId":')); },
+    cancel() { cancelled = true; },
+  });
+  const options = { method: "POST", body: incomplete, duplex: "half" } as const;
+  const interrupted = await readBoundedJson(new Request(url, options), 16_384, 5);
+  assert.equal(interrupted.status, 408);
+  assert.equal(cancelled, true);
+
+  const sample = new TextEncoder().encode(JSON.stringify({ task: "€" }));
+  const euroOffset = sample.indexOf(0xe2);
+  const split = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(sample.slice(0, euroOffset + 1));
+      controller.enqueue(sample.slice(euroOffset + 1));
+      controller.close();
+    },
+  });
+  const splitOptions = { method: "POST", body: split, duplex: "half" } as const;
+  assert.deepEqual(await readBoundedJson(new Request(url, splitOptions), sample.length),
+    { status: 200, value: { task: "€" } });
 });
