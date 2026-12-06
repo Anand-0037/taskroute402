@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { catalogTaskQuery, searchCatalog } from "../server/catalog";
-import { domainLookupClarification, splitLookupRequest, mayNeedOrderBudget, requestKind, requestNetworkHint } from "../lib/request-kind";
+import { domainLookupClarification, splitLookupRequest, splitTaskCommands, mayNeedOrderBudget, requestKind, requestNetworkHint } from "../lib/request-kind";
 
 test("extracts the purpose, provider host and network from supplier questions", () => {
   assert.deepEqual(catalogTaskQuery("Does 0xpay.fun have any paid APIs?"), { query: "0xpay.fun", csv: false });
@@ -13,6 +13,8 @@ test("extracts the purpose, provider host and network from supplier questions", 
   assert.deepEqual(catalogTaskQuery("Which APIs support transcription?"), { query: "transcription", csv: false });
   const speechAgents = "Find me three Hedera x402 agents that can generate speech and compare their prices";
   assert.equal(requestKind(speechAgents), "catalog");
+  assert.equal(splitTaskCommands(speechAgents), null);
+  assert.equal(splitLookupRequest(speechAgents), null);
   assert.deepEqual(catalogTaskQuery(speechAgents), { query: "speech", csv: false });
   assert.equal(mayNeedOrderBudget(speechAgents), false);
   assert.equal(requestNetworkHint("Which suppliers offer speech to text on testnet?"), "hedera:testnet");

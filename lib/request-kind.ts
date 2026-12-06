@@ -137,6 +137,9 @@ const lookupSeparator = /,?\s+(?:and(?:\s+(?:then|also))?|then|also|plus)\s+(?=(
 
 export function splitTaskCommands(task: string) {
   if (isRhizoRequest(task) || passageTask(task)) return null;
+  // Comparing the prices of found suppliers remains part of one catalog lookup.
+  if (requestKind(task) === "catalog" &&
+      /\b(?:and|then|also)\s+compare\s+(?:their|the|these)\s+(?:prices?|costs?|fees?)\b/i.test(task)) return null;
   const parts = task.trim().split(lookupSeparator).map(part => part.trim());
   if (parts.length < 2 || !parts.every(part => part.length >= 2)) return null;
   const steps = parts.map((text, index) => {
