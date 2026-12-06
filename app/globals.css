@@ -248,7 +248,7 @@ textarea::placeholder, .price-field input::placeholder { color: #725e83; opacity
 .find-button { width: 100%; justify-content: space-between; margin-top: .75rem; }
 .checkout-notice button { border: 0; padding: .2rem .3rem; background: transparent; color: inherit; text-decoration: underline; text-underline-offset: .18em; cursor: pointer; }
 .checkout-notice { padding: .55rem .7rem; border: 1px solid var(--line); border-radius: 8px; background: var(--lavender); }
-.result {
+.result { min-width: 0; overflow-wrap: anywhere;
   margin-top: 16px;
   padding: 14px 15px;
   background: #f4eefb;
