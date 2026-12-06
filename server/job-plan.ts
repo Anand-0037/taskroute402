@@ -8,8 +8,9 @@ import { networkExchangeRate } from "./network-exchange-rate";
 // orchestration, validation, assembly and refund risk across several suppliers.
 export const jobMarginRate = 0.35;
 export const jobMinimumMarginUsd = 0.05;
-const clipsPerAd = 3; // A 15-second ad is assembled from three 5-second clips.
-const voiceoverCharacters = 1000; // Speech is priced per 1,000 characters; a 30-second read fits in one unit.
+const secondsPerClip = 5;
+const defaultVideoSeconds = 15;
+const voiceoverCharacters = 1000; // Speech is priced per 1,000 characters; short ad reads fit in one unit.
 const researchEstimateUsd = 0.005; // Firecrawl search on TaskRoute's API account (metered credits).
 
 const networkLabels: Record<string, string> = {
@@ -17,6 +18,12 @@ const networkLabels: Record<string, string> = {
 };
 
 const micro = (value: number) => Math.round(value * 1e6) / 1e6;
+
+export function videoDurationSeconds(task: string) {
+  const durations = [...task.matchAll(/\b(\d{1,2})\s*[- ]?\s*(?:seconds?|secs?|s)\b/gi)]
+    .map(match => Number(match[1])).filter(seconds => seconds >= 5 && seconds <= 60);
+  return durations.length ? Math.max(...durations) : defaultVideoSeconds;
+}
 
 type Snapshot = { testnet: CatalogListing[]; mainnet: CatalogListing[] };
 
@@ -82,17 +89,20 @@ export async function planJob(task: string): Promise<JobPlan | null> {
     networkExchangeRate("hedera:mainnet").catch(() => networkExchangeRate("hedera:testnet")).catch(() => null),
   ]);
   const usdPerHbar = rate ? Number(rate.usdPerHbar) : null;
+  const videoSeconds = videoDurationSeconds(task);
+  const clipsPerAd = Math.ceil(videoSeconds / secondsPerClip);
+  const rhizoReady = process.env.TASKROUTE_RHIZO_TESTNET === "true";
   const steps: (JobStep | null)[] = [researchStep(subject)];
   const script = cheapest(snapshot.testnet, scriptModel, usdPerHbar);
 
   if (template.id === "ugc-video") {
     steps.push(
-      catalogStep({ id: "script", title: "Script", output: "30-second script with a 3-second hook, scenes and call to action" },
-        script, usdPerHbar, true),
+      catalogStep({ id: "script", title: "Script", output: videoSeconds + "-second script with a 3-second hook, scenes and call to action" },
+        script, usdPerHbar, rhizoReady),
       catalogStep({ id: "voiceover", title: "Voiceover", output: "Natural voice read of the script (MP3)" },
         cheapest(snapshot.mainnet, rhizoModel("audio/speech"), usdPerHbar), usdPerHbar, false, Math.ceil(voiceoverCharacters / 1000), " per 1,000 characters"),
       video ? {
-        id: "video", title: "Video clips", output: clipsPerAd + " vertical 5-second 720p clips for a 15-second ad",
+        id: "video", title: "Video clips", output: clipsPerAd + " vertical 5-second 720p clips toward a " + videoSeconds + "-second ad",
         agent: "x402video", model: "seedance-fast 5s 720p", endpoint: "https://api.x402video.com/generate/seedance-fast/5s-720p",
         network: video.network, networkLabel: networkLabels[video.network], costUsd: micro(Number(video.amountAtomic) / 1e6 * clipsPerAd),
         priceLabel: clipsPerAd + " clips × $" + (Number(video.amountAtomic) / 1e6).toFixed(2), status: "live-agent",
@@ -101,13 +111,13 @@ export async function planJob(task: string): Promise<JobPlan | null> {
       catalogStep({ id: "thumbnail", title: "Cover frame", output: "Scroll-stopping thumbnail image" },
         cheapest(snapshot.mainnet, rhizoModel("images/generations"), usdPerHbar), usdPerHbar, false, 1, " per image"),
       catalogStep({ id: "captions", title: "Captions", output: "Timed on-screen captions (SRT) from the final script" },
-        script, usdPerHbar, true),
+        script, usdPerHbar, rhizoReady),
     );
   } else {
     steps.push(
       catalogStep({ id: "positioning", title: "Positioning and launch copy", output: "Tagline, value proposition and launch announcement" },
-        script, usdPerHbar, true),
-      catalogStep({ id: "social", title: "Social posts", output: "Five platform-ready posts" }, script, usdPerHbar, true),
+        script, usdPerHbar, rhizoReady),
+      catalogStep({ id: "social", title: "Social posts", output: "Five platform-ready posts" }, script, usdPerHbar, rhizoReady),
       catalogStep({ id: "visuals", title: "Launch visuals", output: "Hero image for the launch" },
         cheapest(snapshot.mainnet, rhizoModel("images/generations"), usdPerHbar), usdPerHbar, false, 1, " per image"),
       catalogStep({ id: "voice", title: "Audio teaser", output: "Short voiced teaser (MP3)" },
@@ -124,10 +134,10 @@ export async function planJob(task: string): Promise<JobPlan | null> {
   const readySteps = staffed.filter(step => step.status === "ready");
   const covered = staffed.length;
   const verdict = covered === expected
-    ? "TaskRoute found listings for every proposed step of this " + template.title + ". The combined job is not available for checkout or delivery yet."
-    : "TaskRoute found listings for " + covered + " of " + expected + " proposed steps. The combined job is not available for checkout or delivery yet.";
+    ? "Not available for purchase yet. TaskRoute found " + expected + " listed steps, but cannot execute and assemble the full job."
+    : "Not available for purchase yet. TaskRoute found only " + covered + " of " + expected + " required supplier steps.";
   const readyTask = template.id === "ugc-video"
-    ? "Ask Rhizo: Write a 30-second UGC video ad script for " + subject + ". Include a 3-second hook, three short scenes with on-screen captions, and a clear call to action. Plain text, under 150 words."
+    ? "Ask Rhizo: Write a " + videoSeconds + "-second UGC video ad script for " + subject + ". Include a 3-second hook, short scenes with on-screen captions, and a clear call to action. Plain text, under " + Math.min(150, Math.max(30, Math.round(videoSeconds * 2.5))) + " words."
     : "Ask Rhizo: Write launch copy for " + subject + ": a tagline, a two-sentence value proposition and three short social posts. Plain text, under 150 words.";
 
   return {

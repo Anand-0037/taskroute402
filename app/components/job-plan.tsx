@@ -1,20 +1,22 @@
 import { usd, type JobPlan } from "@/lib/job-plan";
 import styles from "./job-plan.module.css";
 
-const statusLabel = { ready: "Listed text route", "live-agent": "Listed x402 offer", account: "API account estimate" } as const;
+const statusLabel = { ready: "Available for a separate quote", "live-agent": "Listed offer · checkout unavailable", account: "API account estimate" } as const;
 
 export function JobPlanView({ plan }: { plan: JobPlan }) {
   const direct = plan.supplierCostUsd;
   return (
     <section className={styles.plan} aria-label="Multi-agent job plan">
       <div className={styles.verdict} data-complete={false}>
-        <span aria-hidden="true">✓</span>
+        <span aria-hidden="true">!</span>
         <div>
           <strong>{plan.title}</strong>
           <p>{plan.verdict}</p>
         </div>
       </div>
 
+      <details className={styles.stepDetails}>
+        <summary>See {plan.steps.length} proposed supplier steps</summary>
       <ol className={styles.steps}>
         {plan.steps.map((step, index) => (
           <li key={step.id} className={styles.step}>
@@ -39,6 +41,7 @@ export function JobPlanView({ plan }: { plan: JobPlan }) {
           </li>
         ))}
       </ol>
+      </details>
 
       <dl className={styles.totals}>
         <div><dt>Indicative supplier costs</dt><dd>{usd(direct)}</dd></div>
@@ -53,7 +56,7 @@ export function JobPlanView({ plan }: { plan: JobPlan }) {
         <a className="primary-button" href={"/?" + new URLSearchParams({ task: plan.readyNow.task, network: "hedera:testnet" }) + "#request"}>
           {plan.readyNow.label} <span aria-hidden="true">→</span>
         </a>
-        <p>This starts a separate short-text quote for the script alone. It does not order the full video or launch package.</p>
+        <p>This quotes {plan.templateId === "ugc-video" ? "a script" : "launch copy"} separately. It does not order the full {plan.templateId === "ugc-video" ? "video" : "launch kit"}.</p>
       </div>}
       <p className={styles.checked}>Supplier data checked <time dateTime={plan.checkedAt}>{new Date(plan.checkedAt).toLocaleTimeString()}</time>
         {plan.usdPerHbar && <> · 1 HBAR = ${Number(plan.usdPerHbar).toFixed(4)} (Hedera network rate)</>}</p>

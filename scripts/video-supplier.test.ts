@@ -51,7 +51,7 @@ test("video pricing requires one exact offer from the expected resource, network
 });
 
 test("a buyer's video request shows public supplier terms and cannot create a payable quote", async t => {
-  const task = "Make a vertical product video for my unannounced product";
+  const task = "Make a 15-second UGC video ad for my unannounced product";
   let probes = 0;
   t.mock.method(globalThis, "fetch", async (url: string | URL, options: RequestInit) => {
     if (String(url) !== endpoint) {
@@ -75,6 +75,7 @@ test("a buyer's video request shows public supplier terms and cannot create a pa
   assert.equal(ordinary.quote, undefined);
   assert.doesNotMatch(JSON.stringify(ordinary.plan.steps.map((step: { agent: string; endpoint: string }) => [step.agent, step.endpoint])), /unannounced/i);
   assert.equal(ordinary.plan.steps.find((step: { id: string }) => step.id === "video")?.costUsd, 3.15);
+  assert.match(ordinary.plan.steps.find((step: { id: string }) => step.id === "video")?.output ?? "", /15-second ad/);
   assert.ok(probes <= 1);
   const [testnet, mainnet, spec, plan] = await Promise.all([
     quoteRequest({ task, maxPrice: "1000", deadline: "hour", checkVideoSupplier: true }).then(response => response.json()),
@@ -97,4 +98,8 @@ test("a buyer's video request shows public supplier terms and cannot create a pa
   const variants = spec.paths["/api/quote"].post.responses["200"].content["application/json"].schema.oneOf;
   const unavailable = variants.find((item: { properties?: { kind?: { const?: string } } }) => item.properties?.kind?.const === "unavailable");
   assert.deepEqual(Object.keys(unavailable.properties.videoSupplierOffer.properties).sort(), Object.keys(testnet.videoSupplierOffer).sort());
+  const longer = await (await quoteRequest({ task: "Create a 30-second UGC video ad for my unannounced product" })).json();
+  assert.equal(longer.kind, "job-plan");
+  assert.equal(longer.plan.steps.find((step: { id: string }) => step.id === "video")?.costUsd, 6.3);
+  assert.match(longer.plan.steps.find((step: { id: string }) => step.id === "video")?.output ?? "", /30-second ad/);
 });

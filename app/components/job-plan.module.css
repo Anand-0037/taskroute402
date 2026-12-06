@@ -5,6 +5,10 @@
 .verdict[data-complete="false"] > span { background: #c98a00; }
 .verdict strong { display: block; color: var(--purple); font-size: 1.05rem; }
 .verdict p { margin-top: 2px; color: #2e4a0c; }
+.stepDetails { min-width: 0; }
+.stepDetails summary { cursor: pointer; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); color: var(--purple); font-weight: 800; }
+.stepDetails[open] summary { margin-bottom: 8px; }
+.stepDetails summary:focus-visible { outline: 3px solid var(--purple); outline-offset: 2px; }
 .steps { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin: 0; padding: 0; list-style: none; }
 .step { min-width: 0; display: grid; grid-template-columns: 30px minmax(0, 1.25fr) minmax(0, 1.1fr) minmax(0, .7fr); gap: 12px; align-items: start; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
 .index { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; background: var(--lavender); color: var(--purple); font-size: .82rem; font-weight: 900; }
